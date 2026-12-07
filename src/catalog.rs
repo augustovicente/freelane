@@ -243,10 +243,16 @@ fn assemble(
                 free_count += 1;
             }
             let price = spec.and_then(|spec| prices.resolve(spec, model));
+            // Provider `/models` wins; models.dev is the fallback for the
+            // completion clamp as well as the price.
+            let mut resolved_model = model.clone();
+            if resolved_model.max_output_tokens.is_none() {
+                resolved_model.max_output_tokens = prices.output_limit(&provider.id, &model.id);
+            }
             catalog.endpoints.push(Endpoint {
                 provider_index: provider.index,
                 provider_id: provider.id.clone(),
-                model: model.clone(),
+                model: resolved_model,
                 free,
                 price,
             });
@@ -332,6 +338,8 @@ mod tests {
             models: vec![UpstreamModel {
                 id: "m".to_owned(),
                 context_length: Some(4_096),
+                max_output_tokens: None,
+                text_output: true,
                 pricing: None,
                 supported_parameters: Vec::new(),
                 capabilities: Capabilities::default(),
@@ -358,6 +366,8 @@ mod tests {
             model: UpstreamModel {
                 id: "m".to_owned(),
                 context_length: None,
+                max_output_tokens: None,
+                text_output: true,
                 pricing: Some(Pricing {
                     prompt: 0.0,
                     completion: 0.0,

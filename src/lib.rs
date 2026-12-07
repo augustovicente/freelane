@@ -1,8 +1,9 @@
 //! lanemux — a local, OpenAI-compatible gateway with selectable cost modes.
 //!
 //! M1 is the provider-agnostic skeleton. M2 makes availability, quota, spend
-//! and prices measured, persisted and used by eligibility. Scoring,
-//! stickiness, hedging and degradation arrive in M3.
+//! and prices measured, persisted and used by eligibility. M3 adds the
+//! normalizer, the three objectives, session stickiness, cost-gated hedging
+//! and the degradation ladder.
 
 pub mod catalog;
 pub mod clock;
@@ -12,9 +13,11 @@ pub mod model;
 pub mod presets;
 pub mod pricing;
 pub mod provider;
+pub mod quality;
 pub mod router;
 pub mod secret;
 pub mod server;
+pub mod sha256;
 pub mod spec;
 pub mod state;
 pub mod store;

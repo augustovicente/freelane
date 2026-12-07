@@ -102,6 +102,18 @@ impl Config {
                 .map_err(|err| ConfigError::Invalid(format!("invalid `[quality]` table: {err}")))?,
             None => HashMap::new(),
         };
+        for (family, score) in &quality {
+            if family.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "`[quality]` family names must not be empty".to_owned(),
+                ));
+            }
+            if !score.is_finite() || !(0.0..=1.0).contains(score) {
+                return Err(ConfigError::Invalid(format!(
+                    "quality `{family}` must be between 0.0 and 1.0 (got {score})"
+                )));
+            }
+        }
 
         let providers = parse_providers(document.get("providers"))?;
         let pricing_overrides = parse_pricing_overrides(document.get("pricing"))?;
@@ -604,7 +616,7 @@ impl RawMode {
 }
 
 fn parse_modes(value: Option<&toml::Value>) -> Result<Vec<Mode>, ConfigError> {
-    let mut modes = vec![Mode::free(), Mode::low()];
+    let mut modes = vec![Mode::free(), Mode::low(), Mode::best()];
     let Some(value) = value else {
         return Ok(modes);
     };
@@ -1124,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_table_is_loaded_but_unused() {
+    fn quality_table_is_loaded() {
         let config = Config::parse(
             r#"
             [quality]

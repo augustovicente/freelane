@@ -79,7 +79,30 @@ value   : score = 0.55·√(quality·cost_score) + 0.35·health + 0.10·affinity
 - `cost` never trades below the floor: candidates under `min_quality` were already removed by eligibility. Among what remains, cheapest wins unless it is visibly unreliable.
 - `value` is the interesting one: it prefers a $0.30 model at quality 0.85 over a $0.05 model at 0.56, which is usually what people mean by "low cost".
 
-Ties break on: cheaper, then more headroom, then fewer recent switches, then alphabetical (deterministic output is a debugging feature).
+The three health terms are measured, never curated:
+
+```
+reliability = 1 − error rate over the breaker's last 20 outcomes
+latency     = 1 / (1 + EWMA first-token ms / 1000)      // 1 s TTFT scores 0.5
+headroom    = min remaining/limit across the provider's quota windows, or 1 when nothing is metered
+```
+
+Ties break on: cheaper, then more headroom, then fewer recent switches (last 5 minutes), then id. Scores within 1e-12 count as tied, so deterministic output is a debugging feature rather than a float accident.
+
+### Quality table
+
+Quality is a property of the model **family**, shipped with the code and overridable in `[quality]`:
+
+| Family | Score | | Family | Score |
+| --- | --- | --- | --- | --- |
+| claude | 0.93 | | deepseek | 0.84 |
+| gpt | 0.92 | | qwen | 0.80 |
+| gemini | 0.91 | | llama | 0.78 |
+| glm | 0.88 | | nemotron | 0.76 |
+| kimi | 0.87 | | mistral | 0.75 |
+| grok | 0.86 | | gemma | 0.72 |
+
+An unknown family scores `quality.default` (0.55) and logs one warning per family. Quality never moves with traffic; reliability, latency and headroom do. `mistral` also covers `mixtral`/`codestral`, and `gpt` covers the `o1`/`o3`/`o4` families.
 
 ## 4. Session stickiness
 
@@ -89,7 +112,7 @@ Ties break on: cheaper, then more headroom, then fewer recent switches, then alp
 | 2 | `sha256(system prompt ‖ first user message)` |
 | 3 | none → stateless routing |
 
-A pin holds for `sticky_ttl_minutes` (default 30) and refreshes on success. It survives failure only if the failure happened before the first token; otherwise the loop keeps its model and the client decides.
+A pin holds for `sticky_ttl_minutes` (default 30) and refreshes on success. It survives failure only if the failure happened before the first token; otherwise the loop keeps its model and the client decides. The in-memory cache is bounded at 4,096 sessions (LRU), and the derived key is `sha256(system prompt ‖ first user message)` so it is stable across processes without storing either string.
 
 Stickiness also bounds cost: without it, every turn of a conversation could land on a different model at a different price, and no budget forecast survives that.
 
@@ -108,6 +131,8 @@ Only the **pre-first-token** window is hedged, because that is the only window w
 
 The cost gate is what keeps hedging from becoming a money leak. Racing two paid models on every slow request could triple a bill without a single visible symptom — so paid arms race only when the budget can absorb the duplicate, and `free` arms race freely because the duplicate costs nothing.
 
+Hedging applies to streamed requests. A non-streaming upstream has no observable pre-first-token window — `provider.chat` settles only when the whole body is available — so racing there would duplicate work with nothing to win. Both dispatched arms take quota at dispatch; the loser is aborted and its request is logged as `hedge_lost`.
+
 ## 6. Degradation
 
 When the ideal is unavailable, relax in order, and say so:
@@ -121,7 +146,9 @@ When the ideal is unavailable, relax in order, and say so:
 | 5 | on-device, if text-only and it fits ~3.8k | `degraded=on-device` |
 | 6 | `503` + `Retry-After` = soonest quota reset, body listing every excluded endpoint and why | — |
 
-Step 3 is conditional on purpose. Dropping tools mid-loop produces a model that *talks about* calling a function instead of calling it — the worst failure mode, because it looks like success.
+Step 3 is conditional on purpose. Dropping tools mid-loop produces a model that *talks about* calling a function instead of calling it — the worst failure mode, because it looks like success. The same rule applies to step 5: an on-device model is skipped when the history contains tool calls or tool results.
+
+An already-exhausted mode budget is detected before scoring and jumps to step 4. Otherwise `low` would happily serve a zero-priced endpoint under the exhausted `low` policy and never emit `degraded=budget`, hiding the fact that the budget is gone. On-device is skipped entirely when no `apple` provider is configured; it is never faked.
 
 Step 4 is the reason modes are worth having: a script on `low` in the last week of the month gets slower and cheaper instead of failing, and the header tells it why.
 
@@ -135,7 +162,7 @@ Per endpoint, sliding window of the last 20 outcomes.
 | `429` | `Retry-After`, min 30 s |
 | `402` | 15 min — out of credit, and retrying spends nothing but annoys everyone |
 | `401 / 403` | 10 min — credential or entitlement, never transient |
-| repeated malformed tool arguments | open 5 min for `tools` requests only |
+| repeated malformed tool arguments | open 5 min for `tools` requests only (M3b: detection needs the admission tool probes) |
 | half-open trial succeeds | close, reset window |
 
 `401/402/403` get long cooldowns because they never fix themselves in 30 seconds, and hammering a dead key is both useless and rude to the provider.
@@ -149,8 +176,8 @@ mode low: max_price {in 0.50, out 1.50}/Mtok, max_request_cost 0.02, floor 0.55
 
 worst_case = 42k·p_in + 4096·p_out
   groq/llama-3.3-70b      p .59/1.79  worst .0103  q .78  → admitted
-  cerebras/qwen-3-32b     p .40/0.80  worst .0069  q .72  → admitted
-  openrouter/mistral-small p .20/0.60 worst .0045  q .61  → admitted
+  cerebras/qwen-3-32b     p .40/0.80  worst .0069  q .80  → admitted
+  openrouter/mistral-small p .20/0.60 worst .0045  q .75  → admitted
   openrouter/llama-4-scout p .08/0.30 worst .0033  q .49  → REJECTED, under floor
 
 health: groq .93 · cerebras .88 · openrouter .71
@@ -164,7 +191,7 @@ score (objective=cost):
 rank: openrouter .675 · cerebras .668 · groq .592
 hedge? top two within .8×best and duplicate cost .0113 < 20% of 6.40 → yes
 dispatch openrouter; first token in 700ms → settle
-header: provider=openrouter/mistral-small score=.675 mode=low why=cost,headroom
+header: X-Lanemux-Decision: openrouter/mistral-small mode=low score=0.675 why=cost,headroom
 ```
 
 Note what happened: the cheapest model was rejected for being below the quality floor, and the winner was *not* the cheapest survivor. That is the whole design in one example.

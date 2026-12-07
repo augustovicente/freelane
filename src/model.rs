@@ -54,6 +54,11 @@ impl Pricing {
 pub struct UpstreamModel {
     pub id: String,
     pub context_length: Option<u64>,
+    /// The model's own completion ceiling, the clamp for `max_tokens`.
+    pub max_output_tokens: Option<u64>,
+    /// False for text-to-audio/image generators: a chat completion must not
+    /// be routed into them, however cheap they are.
+    pub text_output: bool,
     pub pricing: Option<Pricing>,
     pub supported_parameters: Vec<String>,
     pub capabilities: Capabilities,
@@ -67,6 +72,8 @@ impl UpstreamModel {
         Self {
             id: id.into(),
             context_length: None,
+            max_output_tokens: None,
+            text_output: true,
             pricing: None,
             supported_parameters: Vec::new(),
             capabilities: Capabilities::default(),
@@ -102,6 +109,28 @@ fn parse_model(value: &Value) -> Option<UpstreamModel> {
 
     let pricing = object.get("pricing").and_then(parse_pricing);
 
+    let max_output_tokens = [
+        "max_output_tokens",
+        "max_completion_tokens",
+        "output_token_limit",
+    ]
+    .iter()
+    .find_map(|key| object.get(*key).and_then(as_u64))
+    .or_else(|| {
+        object
+            .get("top_provider")
+            .and_then(|value| value.get("max_completion_tokens"))
+            .and_then(as_u64)
+    })
+    .or_else(|| {
+        object
+            .get("limit")
+            .and_then(|value| value.get("output"))
+            .and_then(as_u64)
+    });
+
+    let text_output = parse_text_output(object);
+
     let supported_parameters = object
         .get("supported_parameters")
         .and_then(Value::as_array)
@@ -117,10 +146,46 @@ fn parse_model(value: &Value) -> Option<UpstreamModel> {
     Some(UpstreamModel {
         id,
         context_length,
+        max_output_tokens,
+        text_output,
         pricing,
         capabilities: Capabilities::from_supported_parameters(&supported_parameters),
         supported_parameters,
     })
+}
+
+/// A model without explicit modality metadata is assumed to answer in text.
+fn parse_text_output(object: &serde_json::Map<String, Value>) -> bool {
+    let outputs = object
+        .get("output_modalities")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            object
+                .get("architecture")
+                .and_then(|value| value.get("output_modalities"))
+                .and_then(Value::as_array)
+        });
+
+    if let Some(outputs) = outputs {
+        return outputs
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|modality| modality.eq_ignore_ascii_case("text"));
+    }
+
+    if let Some(modality) = object
+        .get("architecture")
+        .and_then(|value| value.get("modality"))
+        .and_then(Value::as_str)
+    {
+        if let Some((_, output)) = modality.split_once("->") {
+            return output
+                .split('+')
+                .any(|part| part.trim().eq_ignore_ascii_case("text"));
+        }
+    }
+
+    true
 }
 
 fn parse_pricing(value: &Value) -> Option<Pricing> {
@@ -192,6 +257,22 @@ mod tests {
         let models =
             parse_model_list(r#"[{"id":"a"},{"id":"b","context_length":1}]"#).expect("models");
         assert_eq!(models.len(), 2);
+    }
+
+    #[test]
+    fn output_limit_and_output_modality_are_parsed() {
+        let body = r#"{"data":[
+            {"id":"chat","limit":{"output":4096},"architecture":{"modality":"text->text"}},
+            {"id":"audio","top_provider":{"max_completion_tokens":2048},
+             "architecture":{"output_modalities":["audio"]}},
+            {"id":"audio-style","architecture":{"modality":"text->audio+text"}}
+        ]}"#;
+        let models = parse_model_list(body).expect("models");
+        assert_eq!(models[0].max_output_tokens, Some(4_096));
+        assert!(models[0].text_output);
+        assert_eq!(models[1].max_output_tokens, Some(2_048));
+        assert!(!models[1].text_output);
+        assert!(models[2].text_output);
     }
 
     #[test]

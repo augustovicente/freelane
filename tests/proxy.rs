@@ -63,7 +63,7 @@ async fn non_stream_passthrough_is_byte_identical() {
         .to_str()
         .expect("header text")
         .to_owned();
-    assert_eq!(decision, "acme/fake-model mode=pin why=pinned");
+    assert_eq!(decision, "acme/fake-model mode=pin score=1.000 why=pinned");
 
     let body = response.bytes().await.expect("response body");
     assert_eq!(&body[..], FIXED_BODY);
@@ -315,8 +315,10 @@ free = {{ kind = "pricing_zero" }}
         .and_then(|value| value.to_str().ok())
         .expect("low decision")
         .to_owned();
+    // `low` ranks by expected cost, so the free model wins even though the
+    // paid model fits the ceiling.
     assert!(
-        low_decision.starts_with("acme/a-paid-model mode=low "),
+        low_decision.starts_with("acme/z-free-model mode=low "),
         "{low_decision}"
     );
 
@@ -479,7 +481,7 @@ async fn pinned_model_on_a_dead_upstream_returns_a_clear_error() {
             .headers()
             .get("x-lanemux-decision")
             .and_then(|value| value.to_str().ok()),
-        Some("dead/model-x mode=pin why=pinned")
+        Some("dead/model-x mode=pin score=1.000 why=pinned")
     );
 
     let body: Value = response.json().await.expect("JSON error");
