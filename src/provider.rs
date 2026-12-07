@@ -155,6 +155,7 @@ impl HttpProvider {
         let mut builder = match &self.spec.auth {
             AuthStrategy::None => builder,
             AuthStrategy::Bearer(secret) => builder.bearer_auth(secret.expose()),
+            AuthStrategy::Resolved(secret) => builder.bearer_auth(secret.expose()),
             AuthStrategy::Header(headers) => {
                 for (name, value) in headers {
                     builder = builder.header(name, value);

@@ -148,6 +148,20 @@ lanemux doctor
     ...
 ```
 
+## Implementation notes (M4)
+
+These are deliberate bounds on the spec above:
+
+- **Admission context probe** is capped at 32k prompt tokens. It still catches a wildly overstated window, and it keeps a fresh install from spending a million tokens per 1M-context model. Models advertising less than 32k skip the probe entirely.
+- **Admission is bounded per run** to 64 models per provider and is skipped for a provider whose ledger headroom is below 25%. `init` probes free models; the running gateway queues every model without complete evidence, including models that appear during catalog sync.
+- **Evidence is keyed by a model fingerprint** (id, context, output limit, price, declared capabilities, supported parameters), so a price or context change invalidates it automatically. It is stored as `provider/model/version/probe` rows in `model_evidence`.
+- **Copilot and Apple are detected, then skipped** with an explicit reason until the Copilot token exchange and the Apple bridge land (M4b/M4c). Detection is still read-only and still shows the masked source.
+- **OpenCode wiring** patches the `providers.lanemux` block, backs up `opencode.jsonc` to `opencode.jsonc.bak`, and prints the block and diff before writing. `--yes` is the explicit yes; without it the file is untouched.
+- **`--dry-run` still verifies, admits and smokes**, because those are reads. It writes no config, no client patch, no service unit and no evidence.
+- **Linux credentials** use `secret-tool` (Secret Service) with the same `keychain:` references. macOS uses `security add-generic-password -s lanemux/<provider>`.
+- **`--no-probe`** skips admission during `init`; a gateway started later probes the missing models before it serves them, so the first request never routes blind. The cost is moved to startup instead of the first request.
+- **Doctor** checks the service, bind, config validity, database, provider auth, quota/health counters and the last three non-OK requests. A rejected key is unhealthy and exits non-zero; a missing service is reported but not fatal.
+
 ## Failure philosophy
 
 Setup never leaves the machine in a half state that looks finished. Either a provider is verified and written, or it is reported and skipped. `--yes` is allowed to end with zero providers, in which case it exits non-zero and says exactly what to set.

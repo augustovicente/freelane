@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use lanemux::catalog::{Catalog, Endpoint, ProviderStatus};
+use lanemux::catalog::{AdmissionStatus, Catalog, Endpoint, ProviderStatus};
 use lanemux::clock::{Clock, ManualClock};
 use lanemux::mode::{Mode, Objective, OnBudgetEnd, PriceCeiling};
 use lanemux::model::{Capabilities, Pricing, UpstreamModel};
@@ -59,6 +59,8 @@ fn endpoint(
             pricing,
             source: PriceSource::Provider,
         }),
+        admission: AdmissionStatus::Passed,
+        observed: None,
     }
 }
 

@@ -5,6 +5,7 @@
 //! normalizer, the three objectives, session stickiness, cost-gated hedging
 //! and the degradation ladder.
 
+pub mod admission;
 pub mod catalog;
 pub mod clock;
 pub mod config;
@@ -17,6 +18,7 @@ pub mod quality;
 pub mod router;
 pub mod secret;
 pub mod server;
+pub mod setup;
 pub mod sha256;
 pub mod spec;
 pub mod state;

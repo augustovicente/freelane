@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use crate::model::UpstreamModel;
 use crate::pricing::PricePreference;
-use crate::secret::SecretRef;
+use crate::secret::{Secret, SecretRef};
 
 /// How to authenticate an upstream request.
 ///
@@ -21,8 +21,13 @@ use crate::secret::SecretRef;
 pub enum AuthStrategy {
     None,
     Bearer(SecretRef),
+    /// A credential resolved by setup/doctor, never written to config. This is
+    /// how `init` verifies a key before it reaches the Keychain.
+    Resolved(Secret),
     Header(HeaderMap),
-    GitHubCopilot { token: SecretRef },
+    GitHubCopilot {
+        token: SecretRef,
+    },
 }
 
 impl AuthStrategy {
@@ -36,6 +41,7 @@ impl fmt::Debug for AuthStrategy {
         match self {
             Self::None => f.write_str("None"),
             Self::Bearer(reference) => f.debug_tuple("Bearer").field(reference).finish(),
+            Self::Resolved(_) => f.write_str("Resolved(<redacted>)"),
             Self::Header(headers) => {
                 let names = headers.keys().map(|name| name.as_str()).collect::<Vec<_>>();
                 f.debug_tuple("Header").field(&names).finish()

@@ -202,7 +202,7 @@ A sync can be forced by a burst of `404 model_not_found` or `402`, which usually
 
 Providers overstate capabilities. A model that advertises tools but emits malformed `tool_calls` breaks an agent loop in a way that looks like user error.
 
-Before a model is routable it runs four tiny probes, once per model version, a few hundred tokens total:
+Before a model is routable it runs four probes, once per model version. Smoke/tools/json are a few hundred tokens; the context probe is capped at 32k prompt tokens so a large advertised window is tested without spending a million tokens:
 
 | Probe | Passes when |
 | --- | --- |
