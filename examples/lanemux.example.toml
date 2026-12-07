@@ -59,6 +59,13 @@ preset = "ollama"
 # [providers.openrouter]
 # preset = "openrouter"
 
+# GitHub Copilot, after `gh auth login`. The default refuses the direct-token
+# fallback because that path presents the GitHub credential as the VS Code
+# Copilot client. Enable it only if you accept that terms-of-service call.
+# [providers.copilot]
+# preset = "copilot"
+# direct_token_fallback = false
+
 # Anything OpenAI-compatible works with no code and no preset.
 # [providers.myllm]
 # base_url = "http://127.0.0.1:8081/v1"

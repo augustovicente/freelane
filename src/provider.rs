@@ -183,11 +183,15 @@ pub struct HttpProvider {
 impl HttpProvider {
     pub fn new(spec: ProviderSpec, client: reqwest::Client) -> Self {
         let copilot = match &spec.auth {
-            AuthStrategy::GitHubCopilot { token } => Some(Arc::new(CopilotAuth::new(
-                crate::secret::Secret::new(token.expose()),
-                client.clone(),
-                Arc::new(SystemClock),
-            ))),
+            AuthStrategy::GitHubCopilot { token } => {
+                Some(Arc::new(CopilotAuth::with_endpoints_and_fallback(
+                    crate::secret::Secret::new(token.expose()),
+                    client.clone(),
+                    Arc::new(SystemClock),
+                    crate::copilot::CopilotEndpoints::from_env(),
+                    spec.direct_token_fallback,
+                )))
+            }
             _ => None,
         };
         Self {
@@ -444,6 +448,12 @@ impl Provider for HttpProvider {
         request: ChatRequest,
     ) -> ProviderFuture<'_, Result<ChatResponse, UpstreamError>> {
         Box::pin(self.chat_inner(request))
+    }
+
+    fn is_available(&self) -> bool {
+        self.copilot
+            .as_ref()
+            .is_none_or(|copilot| copilot.is_available())
     }
 
     fn auth_note(&self) -> Option<String> {

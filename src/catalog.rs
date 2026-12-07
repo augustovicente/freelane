@@ -444,6 +444,7 @@ mod tests {
             limits: Default::default(),
             headers: HeaderMap::new(),
             pricing: Default::default(),
+            direct_token_fallback: false,
         }))
     }
 

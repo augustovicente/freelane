@@ -673,6 +673,7 @@ async fn verify_one(detected: DetectedProvider, client: reqwest::Client) -> Veri
             preference: detected.pricing,
             overrides: HashMap::new(),
         },
+        direct_token_fallback: false,
     };
     let provider = HttpProvider::new(spec, client);
     match timeout(VERIFY_TIMEOUT, provider.list_models()).await {
@@ -752,6 +753,7 @@ pub fn render_config(providers: &[VerifiedProvider], allow_paid: bool) -> String
             )),
             DetectedAuth::GitHubCopilot => {
                 out.push_str("auth = { type = \"github_copilot\", token = \"gh:cli\" }\n");
+                out.push_str("direct_token_fallback = false\n");
             }
             DetectedAuth::None => out.push_str("auth = { type = \"none\" }\n"),
         }
@@ -1924,6 +1926,7 @@ fn build_runtime_providers(
                     limits: detected.limits.clone(),
                     headers: Default::default(),
                     pricing: Default::default(),
+                    direct_token_fallback: false,
                 };
                 return Arc::new(UnavailableProvider::new(
                     spec,
@@ -1944,6 +1947,7 @@ fn build_runtime_providers(
                     preference: detected.pricing,
                     overrides: HashMap::new(),
                 },
+                direct_token_fallback: false,
             };
             Arc::new(HttpProvider::new(spec, client.clone())) as Arc<dyn Provider>
         })
@@ -2217,6 +2221,7 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
     ));
     for spec in &config.providers {
         let mut auth_note = None;
+        let mut auth_error = None;
         let auth = if spec.is_local_transport() {
             "none".to_owned()
         } else {
@@ -2228,6 +2233,7 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
                 }
                 Ok(Err(error)) => {
                     provider_ok = false;
+                    auth_error = Some(error.to_string());
                     error_kind(&error).to_string()
                 }
                 Err(_) => {
@@ -2249,7 +2255,10 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
             spec.id, auth, quota, admission, health
         ));
         if let Some(note) = auth_note {
-            report.lines.push(format!("  {:<16} {}", "", note));
+            report.lines.push(format!("  {}: {}", spec.id, note));
+        }
+        if let Some(error) = auth_error {
+            report.lines.push(format!("  {}: {}", spec.id, error));
         }
     }
     if config.providers.is_empty() {
@@ -2281,6 +2290,11 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
 
 fn error_kind(error: &UpstreamError) -> &'static str {
     match error {
+        UpstreamError::Auth { message }
+            if message.contains("Copilot token exchange is not available") =>
+        {
+            "unavailable"
+        }
         UpstreamError::Auth { .. } => "401 rejected",
         UpstreamError::Quota { .. } => "402 exhausted",
         UpstreamError::NotFound { .. } => "404 wrong base URL",

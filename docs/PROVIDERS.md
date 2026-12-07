@@ -43,7 +43,7 @@ Every provider defines "free" differently, so it is data:
 | `openrouter` | `https://openrouter.ai/api/v1` | bearer | `pricing_zero` | widest free pool; `/models` is public so sync costs nothing |
 | `opencode` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | promotions rotate out without notice |
 | `opencode-go` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | plan windows; verify base URL in M0 |
-| `copilot` | account host from `/copilot_internal/user` (this account: `https://api.individual.githubcopilot.com`) | `github_copilot` | `all` | monthly allowance, not a rate limit; token refresh 5 min before expiry |
+| `copilot` | account host from `/copilot_internal/user` (this account: `https://api.individual.githubcopilot.com`) | `github_copilot` | `all` | monthly allowance, not a rate limit; token refresh 5 min before expiry; direct fallback opt-in |
 | `apple` | `stdio://lanemux-apple` | none | `all` | on-device, ~4k context, last resort |
 | `groq` | `https://api.groq.com/openai/v1` | bearer | `pricing_zero` | very fast; free tier is per-model |
 | `cerebras` | `https://api.cerebras.ai/v1` | bearer | `pricing_zero` | fast |
@@ -107,9 +107,8 @@ The awkward one, and the most valuable, because free-tier Copilot includes stron
   before any response bytes reach the client.
 - The exchange endpoint is not available to every GitHub OAuth app. On
   individual plans it answers `404` for the GitHub CLI client while
-  `/copilot_internal/user` stays healthy and the API accepts the GitHub token
-  directly. lanemux falls back to that direct credential, using the account
-  host from `/user`, and records it as `direct` rather than `exchanged`.
+  `/copilot_internal/user` stays healthy. The direct-credential path is
+  **off by default**; see the next subsection.
 - `/models` is entitlement-scoped. The catalog keeps only models whose
   `policy.state` is not `disabled`, whose capability type is `chat`, and which
   support `/chat/completions`. Disabled premium entries never reach the router.
@@ -151,6 +150,37 @@ The token response carries `token`, `expires_at`, `refresh_in`, `sku`,
 `chat_enabled` and `endpoints.api`; `expires_at` is Unix seconds. `/user`
 supplies `chat_enabled`, `access_type_sku`, `copilot_plan`, the account API
 host and the chat quota.
+
+#### Direct-credential fallback is opt-in
+
+```toml
+[providers.copilot]
+preset = "copilot"
+direct_token_fallback = false   # default
+```
+
+By default, an account whose exchange returns `404` gets a clean unavailable
+provider. `init` and `doctor` report:
+
+```
+the Copilot token exchange is not available for this GitHub client; see docs/PROVIDERS.md#github-copilot
+```
+
+No request reaches the Copilot API host, so no identity is assumed.
+
+Setting `direct_token_fallback = true` allows the GitHub OAuth token itself to
+be sent as the Copilot API bearer. That is **not** "use my own account": the
+request carries the VS Code Copilot client identity measured above
+(`Copilot-Integration-Id: vscode-chat`, `Editor-Version: vscode/1.104.1`,
+`Editor-Plugin-Version: copilot-chat/0.48.1`,
+`User-Agent: GitHubCopilotChat/0.48.1`). It is a terms-of-service judgement
+the user makes knowingly, so it is never selected implicitly and cannot be
+enabled from an environment variable. When enabled, startup logs a one-time
+warning naming that header set, and `doctor` labels the provider
+`direct credential (client identity assumed: vscode-chat)`.
+
+Do not enable it for a shared or production gateway unless you have made that
+call for the account.
 
 ### Apple Intelligence
 

@@ -30,7 +30,9 @@ struct Fixture {
     now_ms: i64,
     seq: Arc<AtomicU64>,
     exchange_calls: Arc<AtomicU64>,
+    models_calls: Arc<AtomicU64>,
     chat_calls: Arc<AtomicU64>,
+    exchange_ok: bool,
     chat_unauthorized_times: u64,
     last_auth: Arc<Mutex<Option<String>>>,
 }
@@ -44,7 +46,9 @@ impl Fixture {
             now_ms: 1_700_000_000_000,
             seq: Arc::new(AtomicU64::new(0)),
             exchange_calls: Arc::new(AtomicU64::new(0)),
+            models_calls: Arc::new(AtomicU64::new(0)),
             chat_calls: Arc::new(AtomicU64::new(0)),
+            exchange_ok: true,
             chat_unauthorized_times: 0,
             last_auth: Arc::new(Mutex::new(None)),
         }
@@ -57,6 +61,11 @@ impl Fixture {
 
     fn with_chat_failures(mut self, times: u64) -> Self {
         self.chat_unauthorized_times = times;
+        self
+    }
+
+    fn without_exchange(mut self) -> Self {
+        self.exchange_ok = false;
         self
     }
 
@@ -97,6 +106,9 @@ async fn exchange(State(fixture): State<Fixture>, headers: HeaderMap) -> Respons
             Json(json!({"message": "no copilot access"})),
         )
             .into_response();
+    }
+    if !fixture.exchange_ok {
+        return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response();
     }
 
     let sequence = fixture.seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -140,7 +152,8 @@ async fn user(State(fixture): State<Fixture>) -> Response {
     .into_response()
 }
 
-async fn models() -> Json<Value> {
+async fn models(State(fixture): State<Fixture>) -> Json<Value> {
+    fixture.models_calls.fetch_add(1, Ordering::SeqCst);
     Json(json!({
         "data": [
             {
@@ -219,6 +232,7 @@ fn provider(base: &str, auth: Arc<CopilotAuth>) -> HttpProvider {
         limits: Limits::default(),
         headers: Default::default(),
         pricing: ProviderPricing::default(),
+        direct_token_fallback: false,
     };
     HttpProvider::with_copilot(
         spec,
@@ -422,6 +436,93 @@ auth = { type = "none" }
 }
 
 #[tokio::test]
+async fn exchange_failure_without_opt_in_is_unavailable_and_touches_no_account_host() {
+    let fixture = Fixture::new(true, 1_800).without_exchange();
+    let base = spawn_fixture(fixture.clone()).await;
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let auth = Arc::new(CopilotAuth::with_endpoints(
+        Secret::new(GH_TOKEN),
+        lanemux::provider::build_client().expect("client"),
+        clock,
+        endpoints(&base),
+    ));
+    let provider = provider(&base, auth);
+
+    let error = match provider.list_models().await {
+        Ok(_) => panic!("exchange failure must leave the provider unavailable"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("not available for this GitHub client"),
+        "{error}"
+    );
+    assert!(!provider.is_available());
+    assert_eq!(fixture.models_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.chat_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn direct_token_fallback_is_opt_in_and_warns_exactly_once() {
+    let fixture = Fixture::new(true, 1_800).without_exchange();
+    let base = spawn_fixture(fixture.clone()).await;
+    let logs = init_logs();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let auth = Arc::new(CopilotAuth::with_endpoints_and_fallback(
+        Secret::new(GH_TOKEN),
+        lanemux::provider::build_client().expect("client"),
+        clock,
+        endpoints(&base),
+        true,
+    ));
+    let provider = provider(&base, auth.clone());
+
+    let before = warning_count(&logs);
+    auth.announce_direct_fallback();
+    auth.announce_direct_fallback();
+    assert_eq!(warning_count(&logs) - before, 1);
+
+    let models = provider
+        .list_models()
+        .await
+        .expect("direct fallback models");
+    assert_eq!(models.len(), 1);
+    assert_eq!(fixture.models_calls.load(Ordering::SeqCst), 1);
+    assert!(provider.is_available());
+    assert_eq!(auth.exchange_attempts(), 1);
+}
+
+#[test]
+fn direct_token_fallback_is_not_read_from_ambient_env() {
+    unsafe {
+        std::env::set_var("LANEMUX_COPILOT_DIRECT_TOKEN_FALLBACK", "true");
+        std::env::set_var("LANEMUX_DIRECT_TOKEN_FALLBACK", "true");
+        std::env::set_var("COPILOT_TEST_ENV_TOKEN", GH_TOKEN);
+    }
+    let config = lanemux::config::Config::parse(
+        r#"
+[providers.copilot]
+base_url = "https://api.githubcopilot.com"
+auth = { type = "github_copilot", token = "env:COPILOT_TEST_ENV_TOKEN" }
+"#,
+    )
+    .expect("config");
+    assert!(!config.providers[0].direct_token_fallback);
+
+    let config = lanemux::config::Config::parse(
+        r#"
+[providers.copilot]
+base_url = "https://api.githubcopilot.com"
+auth = { type = "github_copilot", token = "env:COPILOT_TEST_ENV_TOKEN" }
+direct_token_fallback = true
+"#,
+    )
+    .expect("config");
+    assert!(config.providers[0].direct_token_fallback);
+}
+
+#[tokio::test]
 async fn the_derived_token_never_reaches_logs_health_decisions_or_the_database() {
     let _guard = env_lock().lock().await;
     let logs = init_logs();
@@ -591,6 +692,93 @@ async fn init_reports_the_exchange_result_without_the_token() {
 }
 
 #[tokio::test]
+async fn doctor_reports_unavailable_by_default_and_labels_the_opt_in_path() {
+    let _guard = env_lock().lock().await;
+    let fixture = Fixture::new(true, 1_800).without_exchange();
+    let base = spawn_fixture(fixture.clone()).await;
+    unsafe {
+        std::env::set_var(
+            "LANEMUX_COPILOT_EXCHANGE_URL",
+            format!("{base}/copilot_internal/v2/token"),
+        );
+        std::env::set_var(
+            "LANEMUX_COPILOT_USER_URL",
+            format!("{base}/copilot_internal/user"),
+        );
+        std::env::set_var("LANEMUX_COPILOT_BASE_URL", &base);
+        std::env::set_var("COPILOT_DOCTOR_TOKEN", GH_TOKEN);
+    }
+
+    let home = unique_store_path("copilot-doctor").with_extension("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let env = lanemux::setup::SetupEnv {
+        home: home.clone(),
+        env: std::collections::HashMap::new(),
+        runner: Arc::new(NoCommands),
+        client: lanemux::provider::build_client().expect("client"),
+        clock: Arc::new(ManualClock::new(1_700_000_000_000)),
+        base_urls: std::collections::HashMap::new(),
+        local_urls: std::collections::HashMap::new(),
+        commands_enabled: false,
+        interactive: false,
+        lanemux_bin: std::path::PathBuf::from("/usr/local/bin/lanemux"),
+        config_path: home.join("lanemux.toml"),
+        state_dir: home.join("state"),
+    };
+    lanemux::store::Database::open(&env.db_path()).expect("db");
+
+    let base_config = format!(
+        r#"
+[providers.copilot]
+base_url = "{base}"
+auth = {{ type = "github_copilot", token = "env:COPILOT_DOCTOR_TOKEN" }}
+free = {{ kind = "all" }}
+"#
+    );
+    std::fs::write(&env.config_path, &base_config).expect("config");
+    let report = lanemux::setup::run_doctor(&env).await.expect("doctor");
+    assert!(!report.healthy, "{:?}", report.lines);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("not available for this GitHub client")),
+        "{:?}",
+        report.lines
+    );
+
+    std::fs::write(
+        &env.config_path,
+        format!("{base_config}\ndirect_token_fallback = true\n"),
+    )
+    .expect("opt-in config");
+    let report = lanemux::setup::run_doctor(&env).await.expect("doctor");
+    assert!(
+        report.lines.iter().any(|line| line
+            .contains("copilot: direct credential (client identity assumed: vscode-chat)")),
+        "{:?}",
+        report.lines
+    );
+}
+
+struct NoCommands;
+
+impl lanemux::setup::CommandRunner for NoCommands {
+    fn run(
+        &self,
+        _program: &str,
+        _args: &[String],
+        _stdin: Option<&str>,
+    ) -> Result<lanemux::setup::CommandOutput, String> {
+        Ok(lanemux::setup::CommandOutput {
+            status: 1,
+            stdout: String::new(),
+            stderr: "commands disabled".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
 async fn the_provider_factory_no_longer_reports_copilot_as_unimplemented() {
     let spec = ProviderSpec {
         id: "copilot".to_owned(),
@@ -602,6 +790,7 @@ async fn the_provider_factory_no_longer_reports_copilot_as_unimplemented() {
         limits: Limits::default(),
         headers: Default::default(),
         pricing: ProviderPricing::default(),
+        direct_token_fallback: false,
     };
     let provider =
         lanemux::server::build_provider(spec, lanemux::provider::build_client().expect("client"));
@@ -654,6 +843,12 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
     fn make_writer(&'a self) -> Self::Writer {
         self.clone()
     }
+}
+
+fn warning_count(logs: &Arc<Mutex<Vec<u8>>>) -> usize {
+    String::from_utf8_lossy(&logs.lock().expect("logs lock"))
+        .matches("Copilot direct-token fallback is enabled")
+        .count()
 }
 
 fn init_logs() -> Arc<Mutex<Vec<u8>>> {

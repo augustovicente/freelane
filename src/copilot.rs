@@ -193,7 +193,9 @@ pub enum CopilotError {
     #[error("no Copilot Chat entitlement on this account ({detail})")]
     NoEntitlement { detail: String },
 
-    #[error("GitHub Copilot token exchange is unavailable for this account: {detail}")]
+    #[error(
+        "the Copilot token exchange is not available for this GitHub client; see docs/PROVIDERS.md#github-copilot ({detail})"
+    )]
     ExchangeUnavailable { detail: String },
 
     #[error("GitHub Copilot token exchange failed: {detail}")]
@@ -249,6 +251,11 @@ pub struct CopilotAuth {
     exchange_lock: tokio::sync::Mutex<()>,
     exchange_attempts: AtomicU64,
     refreshes: AtomicU64,
+    /// Off by default: using the GitHub token as the API credential presents
+    /// it as the VS Code Copilot client, which is the owner's ToS decision.
+    direct_token_fallback: bool,
+    available: std::sync::atomic::AtomicBool,
+    warned: std::sync::atomic::AtomicBool,
 }
 
 impl CopilotAuth {
@@ -262,6 +269,16 @@ impl CopilotAuth {
         clock: Arc<dyn Clock>,
         endpoints: CopilotEndpoints,
     ) -> Self {
+        Self::with_endpoints_and_fallback(github_token, client, clock, endpoints, false)
+    }
+
+    pub fn with_endpoints_and_fallback(
+        github_token: Secret,
+        client: reqwest::Client,
+        clock: Arc<dyn Clock>,
+        endpoints: CopilotEndpoints,
+        direct_token_fallback: bool,
+    ) -> Self {
         Self {
             github_token,
             client,
@@ -271,7 +288,35 @@ impl CopilotAuth {
             exchange_lock: tokio::sync::Mutex::new(()),
             exchange_attempts: AtomicU64::new(0),
             refreshes: AtomicU64::new(0),
+            direct_token_fallback,
+            available: std::sync::atomic::AtomicBool::new(true),
+            warned: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn direct_token_fallback(&self) -> bool {
+        self.direct_token_fallback
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.available.load(Ordering::SeqCst)
+    }
+
+    /// Called once at startup when the opt-in fallback is enabled. The warning
+    /// names every identity header, because this is the part a user must
+    /// knowingly accept.
+    pub fn announce_direct_fallback(&self) {
+        if !self.direct_token_fallback || self.warned.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let identity = COPILOT_IDENTITY_HEADERS
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::warn!(
+            "Copilot direct-token fallback is enabled: requests present the GitHub credential with the VS Code Copilot identity ({identity}). This is a terms-of-service judgement; disable direct_token_fallback unless you accept it."
+        );
     }
 
     pub fn cached(&self) -> Option<Arc<CopilotToken>> {
@@ -316,7 +361,7 @@ impl CopilotAuth {
         let token = self.cached()?;
         let label = match token.source() {
             CopilotSource::Exchanged => "Copilot token",
-            CopilotSource::Direct => "GitHub token (direct)",
+            CopilotSource::Direct => "direct credential (client identity assumed: vscode-chat)",
         };
         let plan = token.sku().unwrap_or("unknown plan");
         let quota = token
@@ -402,6 +447,7 @@ impl CopilotAuth {
     /// Refresh five minutes before expiry, on a background task. The task is
     /// started by `serve`, not by tests, so fixtures stay deterministic.
     pub fn start_background_refresh(self: &Arc<Self>) {
+        self.announce_direct_fallback();
         let auth = self.clone();
         tokio::spawn(async move {
             loop {
@@ -477,20 +523,25 @@ impl CopilotAuth {
         let (status, body) = self.get(&self.endpoints.exchange_url).await?;
         if status.is_success() {
             let user = self.fetch_user().await.ok().flatten();
-            return self.parse_exchange(&body, now, user);
+            let token = self.parse_exchange(&body, now, user)?;
+            self.available.store(true, Ordering::SeqCst);
+            return Ok(token);
         }
 
-        // The exchange is only available to Copilot clients. On individual
-        // plans (and with a GitHub CLI OAuth token in particular) the endpoint
-        // answers 404/403 while `/user` is still healthy and the API accepts
-        // the GitHub token directly. Fall back only after confirming the
-        // account actually has Chat enabled.
+        // The exchange is only available to Copilot clients. `/user` is on the
+        // GitHub API, not the account API host, so asking it whether Chat is
+        // enabled does not touch the Copilot endpoint. Using the GitHub token
+        // as the Copilot API credential, however, presents it as the VS Code
+        // Copilot client; that is opt-in and never implicit.
         let user = self.fetch_user().await;
         match user {
-            Ok(Some(user)) if !user.chat_enabled => Err(CopilotError::NoEntitlement {
-                detail: user.detail(),
-            }),
-            Ok(Some(user)) => Ok(CopilotToken {
+            Ok(Some(user)) if !user.chat_enabled => {
+                self.available.store(false, Ordering::SeqCst);
+                Err(CopilotError::NoEntitlement {
+                    detail: user.detail(),
+                })
+            }
+            Ok(Some(user)) if self.direct_token_fallback => Ok(CopilotToken {
                 token: self.github_token.clone(),
                 expires_at: now + DIRECT_TOKEN_TTL_MS,
                 refresh_at: now + DIRECT_TOKEN_TTL_MS - REFRESH_MARGIN_MS,
@@ -503,13 +554,25 @@ impl CopilotAuth {
                 quota: user.quota,
                 source: CopilotSource::Direct,
             }),
-            Ok(None) => Err(CopilotError::ExchangeUnavailable {
-                detail: format!(
-                    "HTTP {} from {}; the account endpoint did not report entitlement",
-                    status.as_u16(),
-                    self.endpoints.exchange_url
-                ),
-            }),
+            Ok(Some(user)) => {
+                self.available.store(false, Ordering::SeqCst);
+                Err(CopilotError::ExchangeUnavailable {
+                    detail: format!(
+                        "{}; set `direct_token_fallback = true` only if you accept presenting the credential as the VS Code Copilot client",
+                        user.detail()
+                    ),
+                })
+            }
+            Ok(None) => {
+                self.available.store(false, Ordering::SeqCst);
+                Err(CopilotError::ExchangeUnavailable {
+                    detail: format!(
+                        "HTTP {} from {}; the account endpoint did not report entitlement",
+                        status.as_u16(),
+                        self.endpoints.exchange_url
+                    ),
+                })
+            }
             Err(error) => Err(error),
         }
     }

@@ -269,6 +269,7 @@ fn build_provider(
         return Ok(None);
     }
 
+    let direct_token_fallback = raw.direct_token_fallback.unwrap_or(false);
     let preset = match raw.preset.as_deref() {
         Some(name) => Some(
             presets::get(name).ok_or_else(|| ConfigError::UnknownPreset {
@@ -348,6 +349,12 @@ fn build_provider(
             }
         },
     };
+
+    if direct_token_fallback && !matches!(&auth, AuthStrategy::GitHubCopilot { .. }) {
+        return Err(ConfigError::Invalid(format!(
+            "provider `{id}` sets direct_token_fallback but its auth is not `github_copilot`"
+        )));
+    }
 
     let free = match raw.free {
         Some(free) => free.into_rule(),
@@ -467,6 +474,7 @@ fn build_provider(
         limits,
         headers,
         pricing,
+        direct_token_fallback,
     }))
 }
 
@@ -700,6 +708,8 @@ struct RawProvider {
     headers: Option<BTreeMap<String, String>>,
     pricing: Option<RawProviderPricing>,
     enabled: Option<bool>,
+    /// GitHub Copilot only, default false. Never read from the environment.
+    direct_token_fallback: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]

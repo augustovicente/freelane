@@ -3,8 +3,9 @@
 ## Unreleased
 
 - GitHub Copilot: token exchange with a five-minute proactive refresh, a
-  `401` retry before the first byte, entitlement-filtered `/models`, a monthly
-  allowance window, and a direct-credential fallback for individual accounts.
+  `401` retry before the first byte, entitlement-filtered `/models`, and a
+  monthly allowance window. The direct-credential fallback is opt-in via
+  `direct_token_fallback = true` and off by default.
 - Packaging: four-target release automation, Homebrew tap formula, root
   `install.sh`, crates.io publish, and `docs/RELEASING.md`.
 
