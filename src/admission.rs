@@ -27,17 +27,60 @@ pub const CONTEXT_PROBE_MIN: u64 = 32_768;
 /// The context probe is capped at 32k prompt tokens: enough to catch a wildly
 /// overstated window without spending a million tokens on a 1M model.
 pub const CONTEXT_PROBE_MAX_TOKENS: u64 = 32_768;
-/// A model's probes cost a handful of requests. Cap concurrent work at four.
-pub const ADMISSION_CONCURRENCY: usize = 4;
+/// A model's probes cost a handful of requests. Two in flight is enough to
+/// stay fast without spraying a cold provider; local runtimes get three.
+pub const ADMISSION_CONCURRENCY: usize = 2;
+pub const ADMISSION_CONCURRENCY_LOCAL: usize = 3;
 /// Leave this fraction of the quota window untouched for real traffic.
 pub const ADMISSION_MIN_HEADROOM: f64 = 0.25;
 pub const DEFAULT_MAX_MODELS_PER_PROVIDER: usize = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeStatus {
+    Passed,
+    Failed,
+    Inconclusive,
+}
+
+impl ProbeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "passed" => Self::Passed,
+            "inconclusive" => Self::Inconclusive,
+            _ => Self::Failed,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Probe {
-    pub passed: bool,
+    pub status: ProbeStatus,
     pub detail: Option<String>,
     pub at: i64,
+    /// Absolute wall-clock time from `Retry-After`, if any.
+    pub retry_at: Option<i64>,
+}
+
+impl Probe {
+    pub fn passed(&self) -> bool {
+        self.status == ProbeStatus::Passed
+    }
+
+    pub fn failed(&self) -> bool {
+        self.status == ProbeStatus::Failed
+    }
+
+    pub fn inconclusive(&self) -> bool {
+        self.status == ProbeStatus::Inconclusive
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -50,19 +93,91 @@ pub struct ProbeSet {
 
 impl ProbeSet {
     pub fn smoke_passed(&self) -> bool {
-        self.smoke.as_ref().is_some_and(|probe| probe.passed)
+        self.smoke.as_ref().is_some_and(|probe| probe.passed())
+    }
+
+    pub fn smoke_status(&self) -> Option<ProbeStatus> {
+        self.smoke.as_ref().map(|probe| probe.status)
+    }
+
+    pub fn smoke_failed(&self) -> bool {
+        self.smoke.as_ref().is_some_and(|probe| probe.failed())
+    }
+
+    pub fn smoke_inconclusive(&self) -> bool {
+        self.smoke
+            .as_ref()
+            .is_some_and(|probe| probe.inconclusive())
+    }
+
+    pub fn smoke_detail(&self) -> Option<&str> {
+        self.smoke
+            .as_ref()
+            .and_then(|probe| probe.detail.as_deref())
     }
 
     pub fn tools_passed(&self) -> bool {
-        self.tools.as_ref().is_some_and(|probe| probe.passed)
+        self.tools.as_ref().is_some_and(|probe| probe.passed())
+    }
+
+    pub fn tools_failed(&self) -> bool {
+        self.tools.as_ref().is_some_and(|probe| probe.failed())
+    }
+
+    pub fn tools_inconclusive(&self) -> bool {
+        self.tools
+            .as_ref()
+            .is_some_and(|probe| probe.inconclusive())
     }
 
     pub fn json_passed(&self) -> bool {
-        self.json.as_ref().is_some_and(|probe| probe.passed)
+        self.json.as_ref().is_some_and(|probe| probe.passed())
+    }
+
+    pub fn json_failed(&self) -> bool {
+        self.json.as_ref().is_some_and(|probe| probe.failed())
+    }
+
+    pub fn json_inconclusive(&self) -> bool {
+        self.json.as_ref().is_some_and(|probe| probe.inconclusive())
     }
 
     pub fn context_passed(&self) -> bool {
-        self.context.as_ref().is_none_or(|probe| probe.passed)
+        self.context.as_ref().is_none_or(|probe| probe.passed())
+    }
+
+    pub fn context_failed(&self) -> bool {
+        self.context.as_ref().is_some_and(|probe| probe.failed())
+    }
+
+    pub fn context_inconclusive(&self) -> bool {
+        self.context
+            .as_ref()
+            .is_some_and(|probe| probe.inconclusive())
+    }
+
+    pub fn unproven_reason(&self) -> Option<String> {
+        if self.smoke_inconclusive() {
+            return Some(
+                self.smoke_detail()
+                    .unwrap_or("smoke probe was inconclusive")
+                    .to_owned(),
+            );
+        }
+        for probe in [&self.tools, &self.json, &self.context]
+            .into_iter()
+            .flatten()
+        {
+            if probe.inconclusive() {
+                return Some(
+                    probe
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| "probe was inconclusive".to_owned()),
+                );
+            }
+        }
+        None
     }
 
     pub fn observed(&self) -> ObservedCaps {
@@ -74,18 +189,36 @@ impl ProbeSet {
         }
     }
 
+    pub fn retry_blocked(&self, now: i64) -> bool {
+        [&self.smoke, &self.tools, &self.json, &self.context]
+            .into_iter()
+            .flatten()
+            .any(|probe| {
+                probe.status == ProbeStatus::Inconclusive
+                    && probe.retry_at.is_some_and(|retry| retry > now)
+            })
+    }
+
     pub fn is_complete(&self, model: &UpstreamModel) -> bool {
-        // Once smoke has a verdict the model version is admitted or excluded;
-        // a failed smoke is not retried on every sync, only with `--all`.
-        if self.smoke.is_none() {
+        // A definitive verdict is final for this model version. An
+        // inconclusive probe (429/402/5xx/network) is retried later.
+        let Some(smoke) = &self.smoke else {
             return false;
-        }
-        if !self.smoke_passed() {
+        };
+        if smoke.failed() {
             return true;
         }
-        self.tools.is_some()
-            && self.json.is_some()
-            && (model.context_length.unwrap_or(0) < CONTEXT_PROBE_MIN || self.context.is_some())
+        if smoke.inconclusive() {
+            return false;
+        }
+        let definitive = |probe: &Option<Probe>| {
+            probe
+                .as_ref()
+                .is_some_and(|probe| probe.status != ProbeStatus::Inconclusive)
+        };
+        definitive(&self.tools)
+            && definitive(&self.json)
+            && (model.context_length.unwrap_or(0) < CONTEXT_PROBE_MIN || definitive(&self.context))
     }
 
     fn records(&self, provider: &str, model: &str, version: &str) -> Vec<EvidenceRecord> {
@@ -102,8 +235,10 @@ impl ProbeSet {
                     model: model.to_owned(),
                     version: version.to_owned(),
                     probe: name.to_owned(),
-                    passed: probe.passed,
+                    status: probe.status.as_str().to_owned(),
+                    passed: probe.passed(),
                     at: probe.at,
+                    retry_at: probe.retry_at,
                     detail: probe.detail.clone(),
                 });
             }
@@ -125,9 +260,10 @@ impl Evidence {
             let key = (record.provider, record.model, record.version);
             let probes = evidence.entries.entry(key).or_default();
             let probe = Probe {
-                passed: record.passed,
+                status: ProbeStatus::parse(&record.status),
                 detail: record.detail,
                 at: record.at,
+                retry_at: record.retry_at,
             };
             match record.probe.as_str() {
                 SMOKE_PROBE => probes.smoke = Some(probe),
@@ -150,6 +286,17 @@ impl Evidence {
             (provider.to_owned(), model.to_owned(), version.to_owned()),
             probes,
         );
+    }
+
+    pub fn retry_blocked(&self, provider: &str, model: &str, version: &str, now: i64) -> bool {
+        self.get(provider, model, version).is_some_and(|probes| {
+            [&probes.smoke, &probes.tools, &probes.json, &probes.context]
+                .into_iter()
+                .flatten()
+                .any(|probe| {
+                    probe.inconclusive() && probe.retry_at.is_some_and(|until| until > now)
+                })
+        })
     }
 
     pub fn is_complete(
@@ -221,6 +368,8 @@ pub struct AdmissionOutcome {
     pub model: String,
     pub version: String,
     pub probes: ProbeSet,
+    /// A sweep stopped after an inconclusive result before this model ran.
+    pub skipped: bool,
 }
 
 /// A stable fingerprint of the fields that change model behaviour. A price or
@@ -272,6 +421,7 @@ pub async fn run(
     let mut seen = HashSet::new();
     let mut per_provider: HashMap<String, usize> = HashMap::new();
     let mut work = Vec::new();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let now = runtime.map(RuntimeState::now_ms).unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -281,6 +431,9 @@ pub async fn run(
     let since = now - 3_600_000;
 
     for endpoint in &catalog.endpoints {
+        if crate::catalog::is_meta_router(&endpoint.provider_id, &endpoint.model.id) {
+            continue;
+        }
         if options.free_only && !endpoint.free {
             continue;
         }
@@ -303,6 +456,9 @@ pub async fn run(
             continue;
         }
         let version = model_version(&endpoint.model);
+        if evidence.retry_blocked(&endpoint.provider_id, &endpoint.model.id, &version, now) {
+            continue;
+        }
         if !options.all
             && evidence.is_complete(
                 &endpoint.provider_id,
@@ -325,76 +481,132 @@ pub async fn run(
         };
         let endpoint = endpoint.clone();
         let run_context = options.run_context;
+        let stop = stop.clone();
         work.push(async move {
-            let probes = probe_endpoint(&provider, &endpoint, run_context).await;
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return AdmissionOutcome {
+                    provider: endpoint.provider_id.clone(),
+                    model: endpoint.model.id.clone(),
+                    version,
+                    probes: ProbeSet::default(),
+                    skipped: true,
+                };
+            }
+            let (probes, stop_sweep) = probe_endpoint(&provider, &endpoint, run_context, now).await;
+            if stop_sweep {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             AdmissionOutcome {
                 provider: endpoint.provider_id.clone(),
                 model: endpoint.model.id.clone(),
                 version,
                 probes,
+                skipped: false,
             }
         });
     }
 
+    let local_only = providers
+        .iter()
+        .all(|provider| is_local_provider(provider.id()));
+    let concurrency = if local_only && !work.is_empty() {
+        ADMISSION_CONCURRENCY_LOCAL
+    } else {
+        ADMISSION_CONCURRENCY
+    };
     stream::iter(work)
-        .buffer_unordered(ADMISSION_CONCURRENCY)
+        .buffer_unordered(concurrency)
         .collect()
         .await
+}
+
+fn is_local_provider(id: &str) -> bool {
+    matches!(id, "ollama" | "lmstudio" | "vllm" | "llamacpp" | "apple")
 }
 
 async fn probe_endpoint(
     provider: &Arc<dyn Provider>,
     endpoint: &Endpoint,
     run_context: bool,
-) -> ProbeSet {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or(0);
+    now: i64,
+) -> (ProbeSet, bool) {
     let mut probes = ProbeSet::default();
 
     let smoke = probe_smoke(provider, &endpoint.model.id).await;
-    let smoke_passed = smoke.passed;
+    let stop_sweep = smoke.status == ProbeStatus::Inconclusive;
+    let smoke_passed = smoke.status == ProbeStatus::Passed;
     probes.smoke = Some(probe(smoke, now));
     if !smoke_passed {
-        return probes;
+        return (probes, stop_sweep);
     }
 
-    probes.tools = Some(probe(probe_tools(provider, &endpoint.model.id).await, now));
-    probes.json = Some(probe(probe_json(provider, &endpoint.model.id).await, now));
-    if run_context && endpoint.model.context_length.unwrap_or(0) >= CONTEXT_PROBE_MIN {
-        probes.context = Some(probe(
-            probe_context(provider, &endpoint.model.id, endpoint.model.context_length).await,
-            now,
-        ));
+    let tools = probe_tools(provider, &endpoint.model.id).await;
+    let stop_sweep = stop_sweep || tools.status == ProbeStatus::Inconclusive;
+    probes.tools = Some(probe(tools, now));
+    if probes.tools.as_ref().is_some_and(Probe::inconclusive) {
+        return (probes, stop_sweep);
     }
-    probes
+
+    let json = probe_json(provider, &endpoint.model.id).await;
+    let stop_sweep = stop_sweep || json.status == ProbeStatus::Inconclusive;
+    let json_inconclusive = json.status == ProbeStatus::Inconclusive;
+    probes.json = Some(probe(json, now));
+    if json_inconclusive {
+        return (probes, stop_sweep);
+    }
+
+    if run_context && endpoint.model.context_length.unwrap_or(0) >= CONTEXT_PROBE_MIN {
+        let context =
+            probe_context(provider, &endpoint.model.id, endpoint.model.context_length).await;
+        let stop = context.status == ProbeStatus::Inconclusive;
+        probes.context = Some(probe(context, now));
+        return (probes, stop_sweep || stop);
+    }
+    (probes, stop_sweep)
 }
 
 fn probe(result: ProbeResult, at: i64) -> Probe {
     Probe {
-        passed: result.passed,
+        status: result.status,
         detail: result.detail,
         at,
+        retry_at: result
+            .retry_after
+            .map(|duration| at + duration.as_millis() as i64),
     }
 }
 
+#[derive(Debug, Clone)]
 struct ProbeResult {
-    passed: bool,
+    status: ProbeStatus,
     detail: Option<String>,
+    retry_after: Option<std::time::Duration>,
 }
 
 fn passed(detail: Option<String>) -> ProbeResult {
     ProbeResult {
-        passed: true,
+        status: ProbeStatus::Passed,
         detail,
+        retry_after: None,
     }
 }
 
 fn failed(detail: impl Into<String>) -> ProbeResult {
     ProbeResult {
-        passed: false,
+        status: ProbeStatus::Failed,
         detail: Some(truncate(&detail.into(), 400)),
+        retry_after: None,
+    }
+}
+
+fn inconclusive(
+    detail: impl Into<String>,
+    retry_after: Option<std::time::Duration>,
+) -> ProbeResult {
+    ProbeResult {
+        status: ProbeStatus::Inconclusive,
+        detail: Some(truncate(&detail.into(), 400)),
+        retry_after,
     }
 }
 
@@ -423,7 +635,7 @@ async fn probe_smoke(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
                 passed(None)
             }
         }
-        Err(error) => failed(error),
+        Err(result) => result,
     }
 }
 
@@ -449,7 +661,7 @@ async fn probe_tools(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
     });
     let response = match complete(provider, body).await {
         Ok(response) => response,
-        Err(error) => return failed(error),
+        Err(result) => return result,
     };
     let calls = message(&response)
         .get("tool_calls")
@@ -483,7 +695,7 @@ async fn probe_tools(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
             return failed("tool arguments are not a JSON object");
         }
     }
-    passed(Some(format!("{} tool_calls", 1)))
+    passed(Some("well-formed tool_calls".to_owned()))
 }
 
 async fn probe_json(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
@@ -508,7 +720,7 @@ async fn probe_json(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
     });
     let response = match complete(provider, body).await {
         Ok(response) => response,
-        Err(error) => return failed(error),
+        Err(result) => return result,
     };
     let content = message(&response)
         .get("content")
@@ -554,19 +766,50 @@ async fn probe_context(
                 passed(Some(format!("accepted ~{tokens} prompt tokens")))
             }
         }
-        Err(error) => failed(error),
+        Err(result) => result,
     }
 }
 
-async fn complete(provider: &Arc<dyn Provider>, body: Value) -> Result<Value, String> {
+async fn complete(provider: &Arc<dyn Provider>, body: Value) -> Result<Value, ProbeResult> {
     let response = provider
         .chat(ChatRequest { body })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(classify_probe_error)?;
     match response.body {
         ChatBody::Full(bytes) => serde_json::from_slice::<Value>(&bytes)
-            .map_err(|error| format!("probe response is not JSON: {error}")),
-        ChatBody::Stream(_) => Err("probe received a streamed response".to_owned()),
+            .map_err(|error| failed(format!("probe response is not JSON: {error}"))),
+        ChatBody::Stream(_) => Err(failed("probe received a streamed response")),
+    }
+}
+
+fn classify_probe_error(error: crate::provider::UpstreamError) -> ProbeResult {
+    use crate::provider::UpstreamError;
+    match error {
+        UpstreamError::RateLimit { retry_after } => {
+            let suffix = retry_after
+                .map(|duration| format!(" (retry after {}s)", duration.as_secs()))
+                .unwrap_or_default();
+            inconclusive(format!("upstream rate-limited{suffix}"), retry_after)
+        }
+        UpstreamError::Quota { message } => {
+            inconclusive(format!("upstream quota/entitlement (402): {message}"), None)
+        }
+        UpstreamError::Auth { message } => {
+            inconclusive(format!("upstream auth rejected (401/403): {message}"), None)
+        }
+        UpstreamError::BadRequest { message } => failed(format!(
+            "model rejected the probe request (400/422): {message}"
+        )),
+        UpstreamError::NotFound { message } => failed(format!("model not found (404): {message}")),
+        UpstreamError::Server { message } => {
+            inconclusive(format!("upstream server/network error: {message}"), None)
+        }
+        UpstreamError::Network { message } => {
+            inconclusive(format!("upstream network error: {message}"), None)
+        }
+        UpstreamError::Unimplemented(message) => {
+            inconclusive(format!("provider unavailable: {message}"), None)
+        }
     }
 }
 
@@ -595,6 +838,9 @@ pub fn persist(
     dry_run: bool,
 ) {
     for outcome in outcomes {
+        if outcome.skipped {
+            continue;
+        }
         if !dry_run {
             for record in
                 outcome
@@ -622,6 +868,9 @@ pub fn persist_to_path(
 ) -> anyhow::Result<()> {
     let mut records = Vec::new();
     for outcome in outcomes {
+        if outcome.skipped {
+            continue;
+        }
         records.extend(
             outcome
                 .probes
@@ -664,9 +913,10 @@ mod tests {
     fn a_failed_smoke_is_not_routable() {
         let probes = ProbeSet {
             smoke: Some(Probe {
-                passed: false,
+                status: ProbeStatus::Failed,
                 detail: Some("empty completion".to_owned()),
                 at: 0,
+                retry_at: None,
             }),
             ..ProbeSet::default()
         };
@@ -683,19 +933,22 @@ mod tests {
         small.context_length = Some(8_192);
         let probes = ProbeSet {
             smoke: Some(Probe {
-                passed: true,
+                status: ProbeStatus::Passed,
                 detail: None,
                 at: 0,
+                retry_at: None,
             }),
             tools: Some(Probe {
-                passed: true,
+                status: ProbeStatus::Passed,
                 detail: None,
                 at: 0,
+                retry_at: None,
             }),
             json: Some(Probe {
-                passed: true,
+                status: ProbeStatus::Passed,
                 detail: None,
                 at: 0,
+                retry_at: None,
             }),
             context: None,
         };

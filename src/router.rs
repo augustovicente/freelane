@@ -437,6 +437,7 @@ struct Candidate {
     affinity: f64,
     cost_score: f64,
     score: f64,
+    proven: bool,
     switches: u32,
 }
 
@@ -926,15 +927,17 @@ impl Router {
         pin: Option<&(String, String)>,
         endpoint: &Endpoint,
     ) -> Result<Candidate, String> {
-        match &endpoint.admission {
-            crate::catalog::AdmissionStatus::Passed => {}
-            crate::catalog::AdmissionStatus::Pending => {
-                return Err("admission pending: not routed blind".to_owned());
-            }
+        if crate::catalog::is_meta_router(&endpoint.provider_id, &endpoint.model.id) {
+            return Err("meta-router is not a model".to_owned());
+        }
+        let proven = match &endpoint.admission {
+            crate::catalog::AdmissionStatus::Passed => true,
+            crate::catalog::AdmissionStatus::Unproven(_) => false,
+            crate::catalog::AdmissionStatus::Pending => false,
             crate::catalog::AdmissionStatus::Failed(detail) => {
                 return Err(format!("admission failed: {detail}"));
             }
-        }
+        };
         let model = &endpoint.model;
         if !model.text_output {
             return Err("output modality is not text".to_owned());
@@ -1008,7 +1011,7 @@ impl Router {
 
         let (quality, family) = self.quality.score(&model.id);
         if family.is_none() {
-            self.warn_unknown_family(&model.id, None);
+            self.warn_unknown_family(&endpoint.provider_id, &model.id, None);
         }
         if quality + f64::EPSILON < mode.min_quality {
             return Err(format!(
@@ -1039,13 +1042,17 @@ impl Router {
             _ => 1.0,
         };
         let health = 0.40 * reliability + 0.30 * latency + 0.30 * headroom;
-        let score = match mode.objective {
+        // Unproven models carry a confidence penalty in scoring and lose every
+        // ordering tie to a proven model.
+        let confidence = if proven { 1.0 } else { 0.85 };
+        let raw_score = match mode.objective {
             Objective::Quality => 0.55 * quality + 0.35 * health + 0.10 * affinity,
             Objective::Cost => 0.55 * cost_score + 0.35 * health + 0.10 * affinity,
             Objective::Value => {
                 0.55 * (quality * cost_score).max(0.0).sqrt() + 0.35 * health + 0.10 * affinity
             }
         };
+        let score = raw_score * confidence;
 
         Ok(Candidate {
             provider_id: endpoint.provider_id.clone(),
@@ -1060,6 +1067,7 @@ impl Router {
             affinity,
             cost_score,
             score,
+            proven,
             switches: self.switch_count(&endpoint.provider_id, &model.id),
         })
     }
@@ -1356,18 +1364,21 @@ impl Router {
         log.iter().rev().take(limit).cloned().collect::<Vec<_>>()
     }
 
+    pub fn warned_family_count(&self) -> usize {
+        self.warned.lock().expect("warned lock").len()
+    }
+
     /// Warn once per unknown family; a foreign catalog must not spam the log.
-    pub fn warn_unknown_family(&self, model_id: &str, family: Option<&str>) {
-        if family.is_some() {
+    pub fn warn_unknown_family(&self, provider_id: &str, model_id: &str, family: Option<&str>) {
+        if family.is_some() || crate::catalog::is_meta_router(provider_id, model_id) {
             return;
         }
-        let key = model_id
-            .rsplit('/')
+        let model = model_id.rsplit('/').next().unwrap_or(model_id);
+        let model = model.split(':').next().unwrap_or(model);
+        let key = model
+            .split(['-', '_', '.'])
             .next()
-            .unwrap_or(model_id)
-            .split('-')
-            .next()
-            .unwrap_or(model_id)
+            .unwrap_or(model)
             .to_ascii_lowercase();
         let mut warned = self.warned.lock().expect("warned lock");
         if warned.insert(key.clone()) {
@@ -1418,6 +1429,11 @@ fn costs(
 }
 
 fn compare_candidates(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
+    // Proven models always outrank unproven ones, however the policy scores.
+    let provenance = right.proven.cmp(&left.proven);
+    if provenance != std::cmp::Ordering::Equal {
+        return provenance;
+    }
     let score = if (left.score - right.score).abs() <= SCORE_EPSILON {
         std::cmp::Ordering::Equal
     } else {
@@ -1450,6 +1466,9 @@ fn why_terms(
 
     if pinned || chosen.affinity > 0.0 {
         terms.push("affinity".to_owned());
+    }
+    if !chosen.proven {
+        terms.push("unproven".to_owned());
     }
     if chosen.headroom < 1.0 - SCORE_EPSILON {
         terms.push("headroom".to_owned());

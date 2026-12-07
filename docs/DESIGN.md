@@ -202,7 +202,7 @@ A sync can be forced by a burst of `404 model_not_found` or `402`, which usually
 
 Providers overstate capabilities. A model that advertises tools but emits malformed `tool_calls` breaks an agent loop in a way that looks like user error.
 
-Before a model is routable it runs four probes, once per model version. Smoke/tools/json are a few hundred tokens; the context probe is capped at 32k prompt tokens so a large advertised window is tested without spending a million tokens:
+Every model runs four probes once per model version. Smoke/tools/json are a few hundred tokens; the context probe is capped at 32k prompt tokens so a large advertised window is tested without spending a million tokens. A model with no evidence yet, or an inconclusive probe (429/402/5xx/network), is still eligible with a confidence penalty; only a definitive bad payload or capability failure removes it:
 
 | Probe | Passes when |
 | --- | --- |
@@ -211,7 +211,7 @@ Before a model is routable it runs four probes, once per model version. Smoke/to
 | json | valid JSON under `response_format: json_schema` |
 | context | accepts a prompt near its advertised window (only if ≥ 32k) |
 
-Results are stored with a date and model version. **Observed caps override declared caps** for routing. A model that passes `smoke` but fails `tools` is still eligible for `auto-fast`, never for `auto`.
+Results are stored with a date, status and model version. **Observed caps override declared caps** for routing; a 429 is stored as `inconclusive`, never `failed`. A model that passes `smoke` but fails `tools` is still eligible for `auto-fast`, never for `auto`.
 
 Admission is quota-aware: a few probes per hour per provider, skipped when headroom is low. `lanemux init` runs it once so the first request is already fast.
 

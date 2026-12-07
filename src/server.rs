@@ -289,6 +289,11 @@ async fn list_models(
                 "context_length": endpoint.model.context_length,
                 "capabilities": capabilities_json(endpoint.model.capabilities),
                 "admission": endpoint.admission.as_str(),
+                "admission_reason": match &endpoint.admission {
+                    crate::catalog::AdmissionStatus::Unproven(reason)
+                    | crate::catalog::AdmissionStatus::Failed(reason) => Some(reason.clone()),
+                    _ => None,
+                },
                 "observed": endpoint.observed.map(|observed| json!({
                     "smoke": observed.smoke,
                     "tools": observed.tools,
@@ -1003,26 +1008,30 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
         .endpoints
         .iter()
         .map(|endpoint| {
-            let why = match &endpoint.admission {
-                crate::catalog::AdmissionStatus::Passed => state.runtime.admission_exclusion(
-                    &endpoint.provider_id,
-                    &endpoint.model.id,
-                    None,
-                    0.0,
-                ),
-                crate::catalog::AdmissionStatus::Pending => {
-                    Some("admission pending: not routed blind".to_owned())
-                }
-                crate::catalog::AdmissionStatus::Failed(detail) => {
-                    Some(format!("admission failed: {detail}"))
-                }
-            };
+            let why =
+                match &endpoint.admission {
+                    crate::catalog::AdmissionStatus::Passed
+                    | crate::catalog::AdmissionStatus::Unproven(_)
+                    | crate::catalog::AdmissionStatus::Pending => state
+                        .runtime
+                        .admission_exclusion(&endpoint.provider_id, &endpoint.model.id, None, 0.0),
+                    crate::catalog::AdmissionStatus::Failed(detail) => {
+                        Some(format!("admission failed: {detail}"))
+                    }
+                };
             let (quality, family) = state.router.quality().score(&endpoint.model.id);
+            let admission_reason = match &endpoint.admission {
+                crate::catalog::AdmissionStatus::Unproven(reason)
+                | crate::catalog::AdmissionStatus::Failed(reason) => Some(reason.clone()),
+                _ => None,
+            };
             json!({
                 "provider": &endpoint.provider_id,
                 "model": &endpoint.model.id,
                 "up": why.is_none(),
                 "why": why,
+                "admission": endpoint.admission.as_str(),
+                "admission_reason": admission_reason,
                 "price_known": endpoint.price.is_some(),
                 "price_source": endpoint.price.map(|price| price.source.as_str()),
                 "reliability": state.runtime.reliability(&endpoint.provider_id, &endpoint.model.id),
@@ -1091,6 +1100,18 @@ async fn catalog(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
                 "price_known": price.is_some(),
                 "quality": quality,
                 "family": family,
+                "admission": endpoint.admission.as_str(),
+                "admission_reason": match &endpoint.admission {
+                    crate::catalog::AdmissionStatus::Unproven(reason)
+                    | crate::catalog::AdmissionStatus::Failed(reason) => Some(reason.clone()),
+                    _ => None,
+                },
+                "observed": endpoint.observed.map(|observed| json!({
+                    "smoke": observed.smoke,
+                    "tools": observed.tools,
+                    "json_schema": observed.json_schema,
+                    "context": observed.context,
+                })),
                 "max_output_tokens": endpoint.model.max_output_tokens,
                 "text_output": endpoint.model.text_output,
                 "warning": price.is_none().then_some(
@@ -1521,6 +1542,7 @@ impl ApiError {
             UpstreamError::RateLimit { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             UpstreamError::Auth { .. } => (StatusCode::BAD_GATEWAY, "upstream_auth"),
             UpstreamError::Quota { .. } => (StatusCode::BAD_GATEWAY, "upstream_quota"),
+            UpstreamError::BadRequest { .. } => (StatusCode::BAD_REQUEST, "upstream_bad_request"),
             UpstreamError::NotFound { .. } => (StatusCode::NOT_FOUND, "upstream_model_not_found"),
             UpstreamError::Server { .. } => (StatusCode::BAD_GATEWAY, "upstream_server_error"),
             UpstreamError::Network { .. } => (StatusCode::BAD_GATEWAY, "upstream_network_error"),

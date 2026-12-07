@@ -72,6 +72,9 @@ pub enum UpstreamError {
     #[error("upstream quota or entitlement exhausted: {message}")]
     Quota { message: String },
 
+    #[error("upstream rejected the request: {message}")]
+    BadRequest { message: String },
+
     #[error("upstream model not found: {message}")]
     NotFound { message: String },
 
@@ -99,6 +102,7 @@ impl UpstreamError {
             Self::RateLimit { .. } => Some(429),
             Self::Auth { .. } => Some(401),
             Self::Quota { .. } => Some(402),
+            Self::BadRequest { .. } => Some(400),
             Self::NotFound { .. } => Some(404),
             Self::Server { .. } => Some(500),
             Self::Network { .. } | Self::Unimplemented(_) => None,
@@ -346,6 +350,7 @@ pub fn map_upstream_error(
     match status.as_u16() {
         401 | 403 => UpstreamError::Auth { message },
         402 => UpstreamError::Quota { message },
+        400 | 422 => UpstreamError::BadRequest { message },
         404 => UpstreamError::NotFound { message },
         429 => UpstreamError::RateLimit { retry_after },
         500..=599 => UpstreamError::Server { message },
@@ -424,7 +429,11 @@ mod tests {
         ));
         assert!(matches!(
             map_upstream_error(StatusCode::BAD_REQUEST, None, "nope"),
-            UpstreamError::Server { .. }
+            UpstreamError::BadRequest { .. }
+        ));
+        assert!(matches!(
+            map_upstream_error(StatusCode::UNPROCESSABLE_ENTITY, None, "nope"),
+            UpstreamError::BadRequest { .. }
         ));
     }
 

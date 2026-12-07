@@ -18,6 +18,9 @@ pub enum AdmissionStatus {
     #[default]
     Pending,
     Passed,
+    /// Eligible with a confidence penalty: no complete evidence yet, or the
+    /// probe was inconclusive (429/402/5xx/network). Never a hard failure.
+    Unproven(String),
     Failed(String),
 }
 
@@ -26,6 +29,7 @@ impl AdmissionStatus {
         match self {
             Self::Pending => "pending",
             Self::Passed => "passed",
+            Self::Unproven(_) => "unproven",
             Self::Failed(_) => "failed",
         }
     }
@@ -262,30 +266,47 @@ pub fn apply_evidence(catalog: &mut Catalog, evidence: &crate::admission::Eviden
         }
         let version = crate::admission::model_version(&endpoint.model);
         let Some(probes) = evidence.get(&endpoint.provider_id, &endpoint.model.id, &version) else {
-            endpoint.admission = AdmissionStatus::Pending;
+            // A cold install must be able to serve: no evidence is unproven,
+            // not ineligible.
+            endpoint.admission = AdmissionStatus::Unproven("not probed".to_owned());
             endpoint.observed = None;
             continue;
         };
-        let smoke = probes.smoke_passed();
-        if !smoke {
+        if probes.smoke_failed() {
             endpoint.admission = AdmissionStatus::Failed(
                 probes
-                    .smoke
-                    .as_ref()
-                    .and_then(|probe| probe.detail.clone())
-                    .unwrap_or_else(|| "smoke probe failed".to_owned()),
+                    .smoke_detail()
+                    .unwrap_or("smoke probe failed")
+                    .to_owned(),
             );
             endpoint.observed = Some(probes.observed());
             continue;
         }
-        endpoint.admission = AdmissionStatus::Passed;
-        endpoint.observed = Some(probes.observed());
-        endpoint.model.capabilities.tools = probes.tools_passed();
-        endpoint.model.capabilities.json_schema = probes.json_passed();
-        // Vision is not probed; keep the declared value. A failed context probe
-        // means the advertised window is overstated, so the conservative 32k
-        // floor is used until the model proves otherwise.
-        if !probes.context_passed() {
+        if probes.smoke_inconclusive() {
+            endpoint.admission = AdmissionStatus::Unproven(
+                probes
+                    .smoke_detail()
+                    .unwrap_or("smoke probe was inconclusive")
+                    .to_owned(),
+            );
+            endpoint.observed = Some(probes.observed());
+            continue;
+        }
+        // Smoke passed. Only a definitive probe failure removes a capability;
+        // an inconclusive one keeps the declared capability and marks the
+        // whole model unproven so it ranks below proven models.
+        let mut unproven = probes.unproven_reason();
+        if probes.tools_failed() {
+            endpoint.model.capabilities.tools = false;
+        } else if probes.tools.is_none() {
+            unproven.get_or_insert_with(|| "tools probe not run".to_owned());
+        }
+        if probes.json_failed() {
+            endpoint.model.capabilities.json_schema = false;
+        } else if probes.json.is_none() {
+            unproven.get_or_insert_with(|| "json probe not run".to_owned());
+        }
+        if probes.context_failed() {
             let floor = 32_768;
             endpoint.model.context_length = Some(
                 endpoint
@@ -293,8 +314,25 @@ pub fn apply_evidence(catalog: &mut Catalog, evidence: &crate::admission::Eviden
                     .context_length
                     .map_or(floor, |declared| declared.min(floor)),
             );
+        } else if probes.context.is_none() && endpoint.model.context_length.unwrap_or(0) >= 32_768 {
+            unproven.get_or_insert_with(|| "context probe not run".to_owned());
         }
+        endpoint.observed = Some(probes.observed());
+        endpoint.admission = match unproven {
+            Some(reason) => AdmissionStatus::Unproven(reason),
+            None => AdmissionStatus::Passed,
+        };
     }
+}
+
+/// Meta-routers are routers, not models: they have no single family, price or
+/// capability set, so they are excluded from admission and quality scoring.
+pub fn is_meta_router(provider_id: &str, model_id: &str) -> bool {
+    if provider_id != "openrouter" {
+        return false;
+    }
+    let name = model_id.strip_prefix("openrouter/").unwrap_or(model_id);
+    name == "auto" || name.starts_with("auto-") || name == "free" || name.starts_with("pareto-")
 }
 
 fn assemble(
@@ -315,6 +353,9 @@ fn assemble(
         let mut free_count = 0;
 
         for model in &provider.models {
+            if is_meta_router(&provider.id, &model.id) {
+                continue;
+            }
             let free = provider.free_rule.is_free(model);
             if free {
                 free_count += 1;
@@ -435,6 +476,41 @@ mod tests {
         assert!(catalog.endpoints[0].price.is_none());
         assert!(catalog.endpoints[0].free);
         assert_eq!(catalog.providers[0].free_count, 1);
+    }
+
+    #[test]
+    fn meta_routers_are_not_catalog_models() {
+        let providers = vec![spec("openrouter")];
+        let data = vec![ProviderData {
+            index: 0,
+            id: "openrouter".to_owned(),
+            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            free_rule: FreeRule::PricingZero,
+            models: ["auto", "free", "pareto-code", "gemini-2-pro"]
+                .into_iter()
+                .map(|id| UpstreamModel {
+                    id: id.to_owned(),
+                    context_length: Some(131_072),
+                    max_output_tokens: None,
+                    text_output: true,
+                    pricing: Some(Pricing {
+                        prompt: 0.0,
+                        completion: 0.0,
+                    }),
+                    supported_parameters: Vec::new(),
+                    capabilities: Capabilities::default(),
+                })
+                .collect(),
+            error: None,
+            reachable: true,
+        }];
+        let catalog = assemble(&providers, data, &PriceBook::default());
+        let ids = catalog
+            .endpoints
+            .iter()
+            .map(|endpoint| endpoint.model.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["gemini-2-pro"]);
     }
 
     #[test]

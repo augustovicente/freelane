@@ -878,54 +878,283 @@ fn opencode_path(env: &SetupEnv) -> PathBuf {
 
 fn lanemux_client_block() -> Value {
     json!({
-        "npm": "@ai-sdk/openai-compatible",
-        "name": "lanemux",
-        "options": {
-            "baseURL": "http://127.0.0.1:8787/v1",
-            "apiKey": "{env:LANEMUX_KEY}"
+        "name": "Lanemux",
+        "env": ["LANEMUX_KEY"],
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {
+            "baseURL": "http://127.0.0.1:8787/v1"
         },
         "models": {
-            "auto": {"name": "auto"},
-            "free": {"name": "free"},
-            "low": {"name": "low"},
-            "best": {"name": "best"}
+            "auto": {},
+            "free": {},
+            "low": {},
+            "best": {}
         }
     })
 }
 
-fn patched_opencode_value(mut value: Value) -> Value {
-    if !value.is_object() {
-        value = json!({});
+fn skip_jsonc_ws(text: &[u8], mut index: usize) -> usize {
+    loop {
+        while index < text.len() && text[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index + 1 < text.len() && text[index] == b'/' && text[index + 1] == b'/' {
+            while index < text.len() && text[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if index + 1 < text.len() && text[index] == b'/' && text[index + 1] == b'*' {
+            index += 2;
+            while index + 1 < text.len() && !(text[index] == b'*' && text[index + 1] == b'/') {
+                index += 1;
+            }
+            index = (index + 2).min(text.len());
+            continue;
+        }
+        return index;
     }
-    let object = value.as_object_mut().expect("object");
-    let providers = object.entry("providers").or_insert_with(|| json!({}));
-    if !providers.is_object() {
-        *providers = json!({});
+}
+
+fn skip_jsonc_string(text: &[u8], index: usize) -> Option<usize> {
+    if text.get(index) != Some(&b'"') {
+        return None;
     }
-    providers
-        .as_object_mut()
-        .expect("providers object")
-        .insert("lanemux".to_owned(), lanemux_client_block());
-    value
+    let mut index = index + 1;
+    while index < text.len() {
+        match text[index] {
+            b'\\' => index += 2,
+            b'"' => return Some(index + 1),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn matching_brace(text: &[u8], open: usize, open_char: u8, close_char: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < text.len() {
+        match text[index] {
+            b'"' => index = skip_jsonc_string(text, index)?,
+            b'/' if text.get(index + 1) == Some(&b'/') => {
+                while index < text.len() && text[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if text.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < text.len() && !(text[index] == b'*' && text[index + 1] == b'/') {
+                    index += 1;
+                }
+                index = (index + 2).min(text.len());
+            }
+            byte if byte == open_char => {
+                depth += 1;
+                index += 1;
+            }
+            byte if byte == close_char => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn skip_jsonc_value(text: &[u8], index: usize) -> Option<usize> {
+    let index = skip_jsonc_ws(text, index);
+    match text.get(index) {
+        Some(b'"') => skip_jsonc_string(text, index),
+        Some(b'{') => matching_brace(text, index, b'{', b'}').map(|end| end + 1),
+        Some(b'[') => matching_brace(text, index, b'[', b']').map(|end| end + 1),
+        Some(_) => {
+            let mut cursor = index;
+            while cursor < text.len() {
+                match text[cursor] {
+                    b',' | b'}' | b']' => return Some(cursor),
+                    b'"' => cursor = skip_jsonc_string(text, cursor)?,
+                    _ => cursor += 1,
+                }
+            }
+            Some(cursor)
+        }
+        None => None,
+    }
+}
+
+/// Locate `"key": value` directly inside an object span. Returns
+/// `(key_start, value_start, value_end)`.
+fn object_key_span(
+    text: &[u8],
+    open: usize,
+    close: usize,
+    wanted: &str,
+) -> Option<(usize, usize, usize)> {
+    let mut index = open + 1;
+    loop {
+        index = skip_jsonc_ws(text, index);
+        if index >= close {
+            return None;
+        }
+        if text[index] != b'"' {
+            return None;
+        }
+        let key_start = index;
+        let key_end = skip_jsonc_string(text, index)?;
+        let key = std::str::from_utf8(&text[key_start + 1..key_end - 1]).ok()?;
+        index = skip_jsonc_ws(text, key_end);
+        if text.get(index) != Some(&b':') {
+            return None;
+        }
+        let value_start = skip_jsonc_ws(text, index + 1);
+        let value_end = skip_jsonc_value(text, value_start)?;
+        if key == wanted {
+            return Some((key_start, value_start, value_end));
+        }
+        index = skip_jsonc_ws(text, value_end);
+        if text.get(index) == Some(&b',') {
+            index += 1;
+        } else {
+            return None;
+        }
+    }
+}
+
+fn line_indent(text: &str, position: usize) -> String {
+    let start = text[..position].rfind('\n').map_or(0, |index| index + 1);
+    text[start..position]
+        .chars()
+        .take_while(|character| *character == ' ' || *character == '\t')
+        .collect()
+}
+
+fn indent_block(value: &Value, indent: &str) -> String {
+    let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned());
+    pretty.replace('\n', &format!("\n{indent}"))
+}
+
+/// Public seam used by the surgical-patching test.
+pub fn patch_opencode_client_text(text: &str) -> Result<Option<String>, String> {
+    patch_opencode_text(text, &lanemux_client_block())
+}
+
+/// Insert or replace the lanemux provider without re-serializing the file.
+/// Returns `None` when the block is already present and identical.
+/// Public seam used by tests and by callers that already hold the desired
+/// block. Never re-serializes the whole file.
+fn patch_opencode_text(text: &str, block: &Value) -> Result<Option<String>, String> {
+    let _: Value = serde_json::from_str(&strip_jsonc(text))
+        .map_err(|error| format!("not valid JSONC: {error}"))?;
+    let root_open = skip_jsonc_ws(text.as_bytes(), 0);
+    if text.as_bytes().get(root_open) != Some(&b'{') {
+        return Err("the root is not an object".to_owned());
+    }
+    let root_close = matching_brace(text.as_bytes(), root_open, b'{', b'}')
+        .ok_or_else(|| "unbalanced root object".to_owned())?;
+
+    let providers = object_key_span(text.as_bytes(), root_open, root_close, "providers");
+    if let Some((_, providers_start, _providers_end)) = providers {
+        if text.as_bytes().get(providers_start) != Some(&b'{') {
+            return Err("`providers` is not an object".to_owned());
+        }
+        let providers_close = matching_brace(text.as_bytes(), providers_start, b'{', b'}')
+            .ok_or_else(|| "unbalanced providers object".to_owned())?;
+        if let Some((_, value_start, value_end)) =
+            object_key_span(text.as_bytes(), providers_start, providers_close, "lanemux")
+        {
+            let current: Value = serde_json::from_str(&strip_jsonc(&text[value_start..value_end]))
+                .map_err(|error| format!("lanemux block is not valid JSON: {error}"))?;
+            if &current == block {
+                return Ok(None);
+            }
+            let indent = line_indent(text, value_start);
+            let replacement = indent_block(block, &indent);
+            let mut output = String::with_capacity(text.len());
+            output.push_str(&text[..value_start]);
+            output.push_str(&replacement);
+            output.push_str(&text[value_end..]);
+            return Ok(Some(output));
+        }
+
+        let providers_indent = line_indent(text, providers_start);
+        let property_indent = format!("{providers_indent}  ");
+        let close_indent = line_indent(text, providers_close);
+        let block_text = indent_block(block, &property_indent);
+        let mut before = text[..providers_close].to_owned();
+        let trimmed = before.trim_end();
+        let empty = trimmed.ends_with('{');
+        if !empty && !trimmed.ends_with(',') {
+            before.push(',');
+        }
+        before.push('\n');
+        before.push_str(&property_indent);
+        before.push_str("\"lanemux\": ");
+        before.push_str(&block_text);
+        before.push('\n');
+        before.push_str(&close_indent);
+        let mut output = before;
+        output.push_str(&text[providers_close..]);
+        return Ok(Some(output));
+    }
+
+    // No providers object: add one at the root, preserving everything else.
+    let property_indent = text
+        .lines()
+        .find(|line| line.trim_start().starts_with('"'))
+        .map(|line| {
+            line.chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "  ".to_owned());
+    let close_indent = line_indent(text, root_close);
+    let providers_value = json!({ "lanemux": block });
+    let block_text = indent_block(&providers_value, &property_indent);
+    let mut before = text[..root_close].to_owned();
+    let trimmed = before.trim_end();
+    let empty = trimmed.ends_with('{');
+    if !empty && !trimmed.ends_with(',') {
+        before.push(',');
+    }
+    before.push('\n');
+    before.push_str(&property_indent);
+    before.push_str("\"providers\": ");
+    before.push_str(&block_text);
+    before.push('\n');
+    before.push_str(&close_indent);
+    let mut output = before;
+    output.push_str(&text[root_close..]);
+    Ok(Some(output))
 }
 
 fn jsonc_diff(old: &str, new: &str) -> String {
     let old_lines = old.lines().collect::<Vec<_>>();
     let new_lines = new.lines().collect::<Vec<_>>();
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
     let mut out = String::new();
-    let mut index = 0;
-    while index < old_lines.len().max(new_lines.len()) {
-        let previous = old_lines.get(index);
-        let next = new_lines.get(index);
-        if previous != next {
-            if let Some(previous) = previous {
-                out.push_str(&format!("- {previous}\n"));
-            }
-            if let Some(next) = next {
-                out.push_str(&format!("+ {next}\n"));
-            }
-        }
-        index += 1;
+    for line in &old_lines[prefix..old_lines.len() - suffix] {
+        out.push_str(&format!("- {line}\n"));
+    }
+    for line in &new_lines[prefix..new_lines.len() - suffix] {
+        out.push_str(&format!("+ {line}\n"));
     }
     out
 }
@@ -998,11 +1227,15 @@ pub fn install_service(env: &SetupEnv, no_service: bool, dry_run: bool) -> Servi
         };
     }
     if dry_run {
+        #[cfg(target_os = "macos")]
+        let path = plist_path(env);
+        #[cfg(not(target_os = "macos"))]
+        let path = systemd_path(env);
         return ServiceOutcome {
-            path: None,
+            path: Some(path),
             changed: false,
             started: false,
-            note: "service not installed (--dry-run)".to_owned(),
+            note: "would install (dry run)".to_owned(),
         };
     }
     #[cfg(target_os = "macos")]
@@ -1317,14 +1550,27 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
         };
         let outcomes =
             crate::admission::run(&providers, &catalog, &evidence, None, &admission_options).await;
+        let checked = outcomes.iter().filter(|outcome| !outcome.skipped).count();
         let passed = outcomes
             .iter()
             .filter(|outcome| outcome.probes.smoke_passed())
             .count();
+        let unproven = outcomes
+            .iter()
+            .filter(|outcome| outcome.probes.smoke_inconclusive())
+            .count();
+        let reason = outcomes
+            .iter()
+            .find_map(|outcome| outcome.probes.unproven_reason());
         println!(
-            "\n  probing free models: {} checked, {} passed smoke",
-            outcomes.len(),
-            passed
+            "\n  probing free models: {} checked, {} passed smoke, {} unproven{}",
+            checked,
+            passed,
+            unproven,
+            reason
+                .as_deref()
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default()
         );
         if !options.dry_run {
             crate::admission::persist_to_path(&env.db_path(), &outcomes)?;
@@ -1340,13 +1586,35 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
     }
 
     if options.dry_run {
-        println!("\n  dry run: would write {config_path:?}");
+        if let Ok(existing) = std::fs::read_to_string(&config_path) {
+            println!("\n  proposed config diff ({}):", config_path.display());
+            print!("{}", jsonc_diff(&existing, &config));
+        } else {
+            println!("\n  dry run: would write {config_path:?}");
+        }
+        let client_path = opencode_path(env);
+        let _ = wire_opencode(env, &client_path, options, &mut notes)?;
+        let service_plan = install_service(env, options.no_service, true);
+        if let Some(path) = service_plan.path {
+            println!(
+                "  would install service: {} ({})",
+                path.display(),
+                service_plan.note
+            );
+        }
         let providers = build_runtime_providers(env, &verified, options.allow_paid);
         let smoked = if usable > 0 {
             smoke(env, &providers, &evidence).await.ok()
         } else {
             None
         };
+        match &smoked {
+            Some(result) => println!(
+                "  smoke: {} mode={} {}ms",
+                result.endpoint, result.mode, result.latency_ms
+            ),
+            None => println!("  smoke: failed, nothing written"),
+        }
         println!("  dry run: nothing written");
         return Ok(InitOutcome {
             verified,
@@ -1475,6 +1743,10 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
     let healthy = usable > 0 && smoked.is_some();
     if let Some(path) = &service.path {
         println!("  service: {} ({})", path.display(), service.note);
+    } else if options.no_service {
+        println!(
+            "  service: not installed (--no-service); run `lanemux init --yes` to install it non-interactively"
+        );
     }
     for note in &notes {
         println!("  · {note}");
@@ -1572,26 +1844,22 @@ fn wire_opencode(
         Ok(text) => text,
         Err(_) => return Ok(false),
     };
-    let value: Value = match serde_json::from_str(&strip_jsonc(&text)) {
-        Ok(value) => value,
+    let block = lanemux_client_block();
+    let rendered = match patch_opencode_text(&text, &block) {
+        Ok(Some(rendered)) => rendered,
+        Ok(None) => return Ok(false),
         Err(error) => {
             notes.push(format!(
-                "client config {} is not valid JSONC: {error}; not touched",
+                "client config {}: {error}; not touched, paste this block manually:",
                 path.display()
             ));
+            println!("\n  proposed client block for {}", path.display());
+            println!("{}", serde_json::to_string_pretty(&block)?);
             return Ok(false);
         }
     };
-    let patched = patched_opencode_value(value);
-    let rendered = serde_json::to_string_pretty(&patched)? + "\n";
-    if rendered
-        == serde_json::to_string_pretty(&serde_json::from_str::<Value>(&strip_jsonc(&text))?)?
-            + "\n"
-    {
-        return Ok(false);
-    }
     println!("\n  proposed client block for {}", path.display());
-    println!("{}", serde_json::to_string_pretty(&lanemux_client_block())?);
+    println!("{}", serde_json::to_string_pretty(&block)?);
     println!("  diff:");
     print!("{}", jsonc_diff(&text, &rendered));
     if options.dry_run || options.print_config {
@@ -1689,18 +1957,44 @@ async fn smoke(
     let request = router
         .request("auto", None, &body)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let decision = router
-        .choose_with(&request, &catalog, &OpenState)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let (provider_id, model_id, mode, max_tokens) =
+        match router.choose_with(&request, &catalog, &OpenState) {
+            Ok(decision) => (
+                decision.provider_id,
+                decision.model_id,
+                decision.mode.unwrap_or_else(|| "auto".to_owned()),
+                decision.max_tokens,
+            ),
+            Err(error) => {
+                // `auto` can be legitimately empty on a cold or fully
+                // rate-limited pool. Prove connectivity against one pinned
+                // model and name it, instead of a generic failure.
+                let endpoint = catalog
+                    .endpoints
+                    .iter()
+                    .find(|endpoint| endpoint.model.text_output)
+                    .ok_or_else(|| anyhow::anyhow!("{error}"))?;
+                println!(
+                    "  smoke: auto has no eligible model ({}); trying pinned {}/{}",
+                    error, endpoint.provider_id, endpoint.model.id
+                );
+                (
+                    endpoint.provider_id.clone(),
+                    endpoint.model.id.clone(),
+                    "pin".to_owned(),
+                    endpoint.model.max_output_tokens.unwrap_or(16).min(16),
+                )
+            }
+        };
     let provider = providers
         .iter()
-        .find(|provider| provider.id() == decision.provider_id)
+        .find(|provider| provider.id() == provider_id)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("smoke selected an unconfigured provider"))?;
     let mut upstream_body = body;
     if let Some(object) = upstream_body.as_object_mut() {
-        object.insert("model".to_owned(), json!(decision.model_id));
-        object.insert("max_tokens".to_owned(), json!(decision.max_tokens));
+        object.insert("model".to_owned(), json!(model_id));
+        object.insert("max_tokens".to_owned(), json!(max_tokens));
     }
     let started = Instant::now();
     let response = provider
@@ -1714,8 +2008,8 @@ async fn smoke(
         anyhow::bail!("smoke returned HTTP {status}");
     }
     Ok(SmokeResult {
-        endpoint: format!("{}/{}", decision.provider_id, decision.model_id),
-        mode: decision.mode.clone().unwrap_or_else(|| "auto".to_owned()),
+        endpoint: format!("{provider_id}/{model_id}"),
+        mode,
         latency_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -1883,6 +2177,7 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
 
     let mut provider_ok = true;
     let mut db_rows: HashMap<String, (u64, u64)> = HashMap::new();
+    let evidence_rows = store::load_evidence(&db_path).unwrap_or_default();
     if let Ok(database) = store::Database::open_readonly(&db_path) {
         if let Ok(rows) = database.load_outcomes(env.clock.now_ms()) {
             for row in rows {
@@ -1897,8 +2192,8 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
 
     report.lines.push(String::new());
     report.lines.push(format!(
-        "  {:<16} {:<14} {:<16} {}",
-        "provider", "auth", "quota", "health"
+        "  {:<16} {:<14} {:<16} {:<26} {}",
+        "provider", "auth", "quota", "admission", "health"
     ));
     for spec in &config.providers {
         let auth = if spec.is_local_transport() {
@@ -1924,9 +2219,10 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
             format!("{errors} err / {total} ok")
         };
         let quota = quota_summary(env, &spec.id);
+        let admission = admission_summary(&evidence_rows, &spec.id);
         report.lines.push(format!(
-            "  {:<16} {:<14} {:<16} {}",
-            spec.id, auth, quota, health
+            "  {:<16} {:<14} {:<16} {:<26} {}",
+            spec.id, auth, quota, admission, health
         ));
     }
     if config.providers.is_empty() {
@@ -1964,6 +2260,53 @@ fn error_kind(error: &UpstreamError) -> &'static str {
         UpstreamError::Network { .. } => "network error",
         _ => "error",
     }
+}
+
+fn admission_summary(records: &[store::EvidenceRecord], provider: &str) -> String {
+    let rows = records
+        .iter()
+        .filter(|record| record.provider == provider)
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return "unproven (not probed)".to_owned();
+    }
+    let mut passed = 0;
+    let mut failed = 0;
+    let mut reason = None;
+    for record in &rows {
+        match record.status.as_str() {
+            "passed" => passed += 1,
+            "failed" => {
+                failed += 1;
+                reason = reason.or_else(|| record.detail.clone());
+            }
+            "inconclusive" => {
+                reason = reason.or_else(|| {
+                    Some(
+                        record
+                            .detail
+                            .clone()
+                            .unwrap_or_else(|| "inconclusive".to_owned()),
+                    )
+                });
+            }
+            _ => {}
+        }
+    }
+    if failed > 0 {
+        return format!(
+            "failed {failed}: {}",
+            reason.unwrap_or_else(|| "probe failed".to_owned())
+        );
+    }
+    if passed == rows.len() {
+        return format!("ok ({passed} probes)");
+    }
+    format!(
+        "unproven ({}): {}",
+        rows.len() - passed,
+        reason.unwrap_or_else(|| "not probed".to_owned())
+    )
 }
 
 fn quota_summary(env: &SetupEnv, provider: &str) -> String {
