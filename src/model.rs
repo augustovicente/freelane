@@ -53,6 +53,10 @@ impl Pricing {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpstreamModel {
     pub id: String,
+    /// The vendor's own family label, when it publishes one (`claude-fable`,
+    /// `deepseek-flash-free`). Kept as metadata; ranking still derives family
+    /// from the id so a vendor rename cannot move the curated score.
+    pub family: Option<String>,
     pub context_length: Option<u64>,
     /// The model's own completion ceiling, the clamp for `max_tokens`.
     pub max_output_tokens: Option<u64>,
@@ -71,6 +75,7 @@ impl UpstreamModel {
     pub fn unknown(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
+            family: None,
             context_length: None,
             max_output_tokens: None,
             text_output: true,
@@ -106,6 +111,13 @@ fn parse_model(value: &Value) -> Option<UpstreamModel> {
     let context_length = ["context_length", "context_window", "max_context_length"]
         .iter()
         .find_map(|key| object.get(*key).and_then(as_u64))
+        // OpenCode Zen nests the window under `limit`.
+        .or_else(|| {
+            object
+                .get("limit")
+                .and_then(|value| value.get("context"))
+                .and_then(as_u64)
+        })
         // Copilot nests the limits under `capabilities`.
         .or_else(|| {
             object
@@ -114,7 +126,10 @@ fn parse_model(value: &Value) -> Option<UpstreamModel> {
                 .and_then(as_u64)
         });
 
-    let pricing = object.get("pricing").and_then(parse_pricing);
+    let pricing = object
+        .get("pricing")
+        .and_then(parse_pricing)
+        .or_else(|| parse_nested_cost(object));
 
     let max_output_tokens = [
         "max_output_tokens",
@@ -156,36 +171,37 @@ fn parse_model(value: &Value) -> Option<UpstreamModel> {
         })
         .unwrap_or_default();
     if supported_parameters.is_empty() {
-        // Copilot reports capabilities rather than OpenAI's
-        // `supported_parameters` list.
-        if object
-            .get("capabilities")
-            .and_then(|capabilities| capabilities.pointer("/supports/tool_calls"))
-            .and_then(Value::as_bool)
-            == Some(true)
+        // Capability maps instead of OpenAI's `supported_parameters` list:
+        // Copilot (`capabilities.supports.*`) and Zen
+        // (`capabilities.tools.supported`, `capabilities.structured_output`).
+        let supports = object.get("capabilities");
+        if capability_flag(supports, "tools")
+            || capability_flag(supports, "tool_calls")
+            || capability_flag(supports, "function_calling")
         {
             supported_parameters.push("tools".to_owned());
         }
-        if object
-            .get("capabilities")
-            .and_then(|capabilities| capabilities.pointer("/supports/vision"))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
+        if capability_flag(supports, "vision") || has_image_input(object) {
             supported_parameters.push("vision".to_owned());
         }
-        if object
-            .get("capabilities")
-            .and_then(|capabilities| capabilities.pointer("/supports/structured_outputs"))
-            .and_then(Value::as_bool)
-            == Some(true)
+        if capability_flag(supports, "structured_outputs")
+            || capability_flag(supports, "structured_output")
+            || capability_flag(supports, "json_schema")
         {
             supported_parameters.push("response_format".to_owned());
         }
     }
 
+    let family = object
+        .get("family")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|family| !family.is_empty())
+        .map(str::to_owned);
+
     Some(UpstreamModel {
         id,
+        family,
         context_length,
         max_output_tokens,
         text_output,
@@ -195,11 +211,44 @@ fn parse_model(value: &Value) -> Option<UpstreamModel> {
     })
 }
 
+/// Read a capability as either `true`, `{ "supported": true }`, or Copilot's
+/// `supports.<name>` map.
+fn capability_flag(capabilities: Option<&Value>, name: &str) -> bool {
+    let Some(capabilities) = capabilities else {
+        return false;
+    };
+    let direct = capabilities.get(name);
+    let nested = capabilities.pointer(&format!("/supports/{name}"));
+    direct.into_iter().chain(nested).any(|value| {
+        value
+            .as_bool()
+            .or_else(|| value.get("supported").and_then(Value::as_bool))
+            .unwrap_or(false)
+    })
+}
+
+/// Zen's `/models` publishes `modalities.input` as MIME types. Any image MIME
+/// means the model can see images, even though it reports no `vision` flag.
+fn has_image_input(object: &serde_json::Map<String, Value>) -> bool {
+    object
+        .get("modalities")
+        .and_then(|value| value.get("input"))
+        .and_then(Value::as_array)
+        .is_some_and(|inputs| {
+            inputs.iter().filter_map(Value::as_str).any(|modality| {
+                let modality = modality.to_ascii_lowercase();
+                modality == "image" || modality.starts_with("image/")
+            })
+        })
+}
+
 /// A model without explicit modality metadata is assumed to answer in text.
 fn parse_text_output(object: &serde_json::Map<String, Value>) -> bool {
     let outputs = object
-        .get("output_modalities")
+        .get("modalities")
+        .and_then(|value| value.get("output"))
         .and_then(Value::as_array)
+        .or_else(|| object.get("output_modalities").and_then(Value::as_array))
         .or_else(|| {
             object
                 .get("architecture")
@@ -236,6 +285,19 @@ fn parse_pricing(value: &Value) -> Option<Pricing> {
     Some(Pricing { prompt, completion })
 }
 
+/// OpenCode Zen's nested cost shape:
+/// `cost.text.input.price` and `cost.text.output.price`, in USD per million
+/// tokens. Normalised to per-token so the rest of the code has one unit.
+fn parse_nested_cost(object: &serde_json::Map<String, Value>) -> Option<Pricing> {
+    let cost = object.get("cost")?;
+    let prompt = cost.pointer("/text/input/price").and_then(as_f64)?;
+    let completion = cost.pointer("/text/output/price").and_then(as_f64)?;
+    Some(Pricing {
+        prompt: prompt / 1_000_000.0,
+        completion: completion / 1_000_000.0,
+    })
+}
+
 fn as_u64(value: &Value) -> Option<u64> {
     match value {
         Value::Number(number) => number.as_u64(),
@@ -256,22 +318,16 @@ fn as_f64(value: &Value) -> Option<f64> {
 mod tests {
     use super::*;
 
+    const ZEN: &str = include_str!("../tests/fixtures/zen_models.json");
+    const OPENROUTER: &str = include_str!("../tests/fixtures/openrouter_models.json");
+
     #[test]
     fn parses_openrouter_shape_and_ignores_unknown_fields() {
-        let body = r#"{
-            "data": [{
-                "id": "vendor/model:free",
-                "context_length": 131072,
-                "pricing": {"prompt": "0", "completion": "0.000001"},
-                "supported_parameters": ["tools", "response_format"],
-                "architecture": {"modality": "text->text"},
-                "weird": true
-            }]
-        }"#;
-        let models = parse_model_list(body).expect("models");
+        let models = parse_model_list(OPENROUTER).expect("models");
         assert_eq!(models.len(), 1);
         let model = &models[0];
         assert_eq!(model.id, "vendor/model:free");
+        assert_eq!(model.family, None);
         assert_eq!(model.context_length, Some(131_072));
         assert_eq!(
             model.pricing,
@@ -283,6 +339,71 @@ mod tests {
         assert!(model.capabilities.tools);
         assert!(model.capabilities.json_schema);
         assert!(!model.capabilities.vision);
+        assert_eq!(model.max_output_tokens, None);
+    }
+
+    #[test]
+    fn parses_zen_nested_cost_limits_capabilities_and_modalities() {
+        let models = parse_model_list(ZEN).expect("zen models");
+        assert_eq!(models.len(), 4);
+
+        let free = models
+            .iter()
+            .find(|model| model.id == "deepseek-v4.1-flash-free")
+            .expect("deepseek free");
+        assert_eq!(free.context_length, Some(200_000));
+        assert_eq!(free.max_output_tokens, Some(32_000));
+        assert!(free.text_output);
+        assert_eq!(
+            free.pricing,
+            Some(Pricing {
+                prompt: 0.0,
+                completion: 0.0
+            })
+        );
+        assert!(free.capabilities.tools);
+        assert!(free.capabilities.vision);
+        assert!(free.capabilities.json_schema);
+        assert_eq!(free.family.as_deref(), Some("deepseek-flash-free"));
+
+        let paid = models
+            .iter()
+            .find(|model| model.id == "claude-fable-5")
+            .expect("claude");
+        let price = paid.pricing.expect("per-Mtok cost normalised to per-token");
+        assert!((price.input_per_mtok() - 10.0).abs() < 1e-9);
+        assert!((price.output_per_mtok() - 50.0).abs() < 1e-9);
+        assert_eq!(paid.context_length, Some(1_000_000));
+        assert_eq!(paid.max_output_tokens, Some(128_000));
+        assert_eq!(paid.family.as_deref(), Some("claude-fable"));
+
+        let decision = models
+            .iter()
+            .find(|model| model.id == "jev-1.13-free")
+            .expect("decision model");
+        assert!(!decision.text_output);
+        assert_eq!(decision.max_output_tokens, None);
+        assert!(!decision.capabilities.tools);
+    }
+
+    #[test]
+    fn zen_free_rule_uses_the_nested_cost_and_ignores_paid_models() {
+        let models = parse_model_list(ZEN).expect("zen models");
+        let free = crate::spec::FreeRule::PricingZero;
+        let free_ids = models
+            .iter()
+            .filter(|model| free.is_free(model))
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            free_ids,
+            vec![
+                "deepseek-v4.1-flash-free",
+                "mimo-v2.6-flash-free",
+                "jev-1.13-free"
+            ]
+        );
+        assert!(!free_ids.contains(&"claude-fable-5"));
     }
 
     #[test]

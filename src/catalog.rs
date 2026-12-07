@@ -458,6 +458,7 @@ mod tests {
             free_rule: FreeRule::All,
             models: vec![UpstreamModel {
                 id: "m".to_owned(),
+                family: None,
                 context_length: Some(4_096),
                 max_output_tokens: None,
                 text_output: true,
@@ -491,6 +492,7 @@ mod tests {
                 .into_iter()
                 .map(|id| UpstreamModel {
                     id: id.to_owned(),
+                    family: None,
                     context_length: Some(131_072),
                     max_output_tokens: None,
                     text_output: true,
@@ -521,6 +523,7 @@ mod tests {
             provider_id: "a".to_owned(),
             model: UpstreamModel {
                 id: "m".to_owned(),
+                family: None,
                 context_length: None,
                 max_output_tokens: None,
                 text_output: true,

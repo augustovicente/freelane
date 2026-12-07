@@ -888,6 +888,7 @@ mod tests {
     fn model() -> UpstreamModel {
         UpstreamModel {
             id: "m".to_owned(),
+            family: None,
             context_length: Some(131_072),
             max_output_tokens: Some(4_096),
             text_output: true,

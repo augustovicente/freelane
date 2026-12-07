@@ -48,6 +48,7 @@ fn endpoint(
         provider_id: provider.to_owned(),
         model: UpstreamModel {
             id: model.to_owned(),
+            family: None,
             context_length: Some(context),
             max_output_tokens: Some(8_192),
             text_output,
@@ -1505,6 +1506,7 @@ fn max_tokens_is_clamped_to_the_model_output_limit() {
         endpoints: vec![Endpoint {
             model: UpstreamModel {
                 id: "claude-3-5-sonnet".to_owned(),
+                family: None,
                 context_length: Some(200_000),
                 max_output_tokens: Some(256),
                 text_output: true,

@@ -1099,6 +1099,7 @@ async fn catalog(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
                 "price_known": price.is_some(),
                 "quality": quality,
                 "family": family,
+                "upstream_family": &endpoint.model.family,
                 "admission": endpoint.admission.as_str(),
                 "admission_reason": match &endpoint.admission {
                     crate::catalog::AdmissionStatus::Unproven(reason)

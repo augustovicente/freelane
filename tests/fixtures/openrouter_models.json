@@ -1,0 +1,11 @@
+{
+  "data": [
+    {
+      "id": "vendor/model:free",
+      "context_length": 131072,
+      "pricing": { "prompt": "0", "completion": "0.000001" },
+      "supported_parameters": ["tools", "response_format"],
+      "architecture": { "modality": "text->text" }
+    }
+  ]
+}

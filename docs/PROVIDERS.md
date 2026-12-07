@@ -41,8 +41,8 @@ Every provider defines "free" differently, so it is data:
 | Preset | Base URL | Auth | Free rule | Notes |
 | --- | --- | --- | --- | --- |
 | `openrouter` | `https://openrouter.ai/api/v1` | bearer | `pricing_zero` | widest free pool; `/models` is public so sync costs nothing |
-| `opencode` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | promotions rotate out without notice |
-| `opencode-go` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | plan windows; verify base URL in M0 |
+| `opencode` | `https://opencode.ai/zen/v1` | `x-api-key` header | `pricing_zero` | Zen rejects bearer auth; `/models` cost is nested per-Mtok; promotions rotate out without notice |
+| `opencode-go` | `https://opencode.ai/zen/v1` | `x-api-key` header | `pricing_zero` | same endpoint/header as `opencode`; plan windows differ |
 | `copilot` | account host from `/copilot_internal/user` (this account: `https://api.individual.githubcopilot.com`) | `github_copilot` | `all` | monthly allowance, not a rate limit; token refresh 5 min before expiry; direct fallback opt-in |
 | `apple` | `http://127.0.0.1:8790/v1` | none | `all` | on-device, 3800-token context, no tools/vision, last resort |
 | `groq` | `https://api.groq.com/openai/v1` | bearer | `pricing_zero` | very fast; free tier is per-model |
