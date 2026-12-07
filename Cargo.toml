@@ -3,10 +3,14 @@ name = "lanemux"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "A local AI gateway with selectable cost modes"
+description = "A local OpenAI-compatible AI gateway with selectable cost modes"
 license = "MIT"
 repository = "https://github.com/augustovicente/lanemux"
+homepage = "https://github.com/augustovicente/lanemux#readme"
 readme = "README.md"
+authors = ["Augusto Vicente <augustovicente@users.noreply.github.com>"]
+keywords = ["ai", "gateway", "router", "openai", "llm"]
+categories = ["command-line-utilities", "network-programming"]
 
 [[bin]]
 name = "lanemux"
@@ -38,3 +42,8 @@ tokio = { version = "1", features = ["full"] }
 [profile.release]
 lto = "thin"
 strip = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
