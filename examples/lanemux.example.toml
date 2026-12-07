@@ -66,6 +66,24 @@ preset = "ollama"
 # free = { kind = "all" }
 # limits = { rpm = 60 }
 
+# Prices are trusted in this order: the provider's `/models` pricing, then
+# models.dev, then the override below. An unpriced model is excluded from every
+# capped mode and flagged on /_system/catalog. Values are USD per million
+# tokens, like models.dev and every provider dashboard.
+# [pricing.override]
+# "vendor/model-id" = { input = 0.20, output = 0.60 }
+
+# A provider can change its trust order, and a local runtime can declare that
+# everything is free:
+# pricing = { source = "models_dev" }
+# pricing = { source = "all_free" }
+
+# Reconcile a provider's estimate from its own rate-limit headers.
+# limits.headers = { remaining = "x-ratelimit-remaining-requests", reset = "x-ratelimit-reset-requests" }
+
+# After a few requests, `lanemux spend` prints the month per mode and provider
+# and how much of the total is estimated rather than reported.
+
 [quality]
 # Curated family -> 0.0–1.0. Loaded in M1; consumed by scoring in M3.
 "glm" = 0.88

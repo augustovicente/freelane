@@ -12,9 +12,11 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 
 use crate::mode::{Mode, Objective, OnBudgetEnd, PriceCeiling};
+use crate::model::Pricing;
 use crate::presets::{self, PresetAuth, PresetFree};
+use crate::pricing::PricePreference;
 use crate::secret::{SecretError, SecretRef};
-use crate::spec::{AuthStrategy, FreeRule, HeaderLimits, Limits, ProviderSpec};
+use crate::spec::{AuthStrategy, FreeRule, HeaderLimits, Limits, ProviderPricing, ProviderSpec};
 
 pub const DEFAULT_PORT: u16 = 8787;
 pub const DEFAULT_BIND: &str = "127.0.0.1";
@@ -30,6 +32,9 @@ pub struct Config {
     pub modes: Vec<Mode>,
     pub providers: Vec<ProviderSpec>,
     pub quality: HashMap<String, f64>,
+    /// Global `[pricing.override]`, keyed by model id or `provider/model`.
+    /// Values are USD per token by the time they reach this map.
+    pub pricing_overrides: HashMap<String, Pricing>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +104,7 @@ impl Config {
         };
 
         let providers = parse_providers(document.get("providers"))?;
+        let pricing_overrides = parse_pricing_overrides(document.get("pricing"))?;
 
         Ok(Self {
             server: ServerConfig {
@@ -114,6 +120,7 @@ impl Config {
             modes,
             providers,
             quality,
+            pricing_overrides,
         })
     }
 
@@ -344,6 +351,52 @@ fn build_provider(
             .unwrap_or(FreeRule::None),
     };
 
+    let had_explicit_pricing = raw.pricing.is_some();
+    let mut pricing = preset
+        .map(|preset| ProviderPricing {
+            preference: preset.pricing,
+            overrides: HashMap::new(),
+        })
+        .unwrap_or_default();
+
+    if let Some(raw_pricing) = raw.pricing {
+        if let Some(source) = raw_pricing.source {
+            pricing.preference = PricePreference::parse(&source).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "provider `{id}`: unknown pricing source `{source}`; \
+                     use provider, models_dev, all_free or none"
+                ))
+            })?;
+        }
+        for (model, point) in raw_pricing.overrides {
+            if !point.input.is_finite() || point.input < 0.0 {
+                return Err(ConfigError::Invalid(format!(
+                    "provider `{id}`: pricing.override.{model}.input must be finite and \
+                     non-negative"
+                )));
+            }
+            if !point.output.is_finite() || point.output < 0.0 {
+                return Err(ConfigError::Invalid(format!(
+                    "provider `{id}`: pricing.override.{model}.output must be finite and \
+                     non-negative"
+                )));
+            }
+            pricing.overrides.insert(
+                model,
+                Pricing {
+                    prompt: point.input / 1_000_000.0,
+                    completion: point.output / 1_000_000.0,
+                },
+            );
+        }
+    }
+
+    // A provider whose free rule says "everything is free" must not be
+    // discarded for having an unknown price. That is the local-runtime case.
+    if free == FreeRule::All && !had_explicit_pricing {
+        pricing.preference = PricePreference::AllFree;
+    }
+
     let mut limits = preset
         .map(|preset| Limits {
             rpm: preset.limits.rpm,
@@ -401,6 +454,7 @@ fn build_provider(
         free,
         limits,
         headers,
+        pricing,
     }))
 }
 
@@ -632,7 +686,67 @@ struct RawProvider {
     free: Option<RawFree>,
     limits: Option<RawLimits>,
     headers: Option<BTreeMap<String, String>>,
+    pricing: Option<RawProviderPricing>,
     enabled: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawProviderPricing {
+    source: Option<String>,
+    /// `pricing = { override = { "model" = { input = ..., output = ... } } }`.
+    #[serde(rename = "override")]
+    overrides: BTreeMap<String, RawPricePoint>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct RawPricePoint {
+    input: f64,
+    output: f64,
+}
+
+/// Parse the global `[pricing.override]` table. Values are USD per million
+/// tokens in configuration, because that is how humans quote prices and how
+/// models.dev publishes them; the store keeps USD per token.
+fn parse_pricing_overrides(
+    value: Option<&toml::Value>,
+) -> Result<HashMap<String, Pricing>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(HashMap::new());
+    };
+    let Some(overrides) = value.get("override") else {
+        return Ok(HashMap::new());
+    };
+    let table = overrides.as_table().ok_or_else(|| {
+        ConfigError::Invalid("`[pricing.override]` must be a table of model prices".to_owned())
+    })?;
+
+    let mut parsed = HashMap::with_capacity(table.len());
+    for (key, block) in table {
+        let point: RawPricePoint = block.clone().try_into().map_err(|error| {
+            ConfigError::Invalid(format!(
+                "pricing.override.{key} must be {{ input = ..., output = ... }}: {error}"
+            ))
+        })?;
+        if !point.input.is_finite() || point.input < 0.0 {
+            return Err(ConfigError::Invalid(format!(
+                "pricing.override.{key}.input must be finite and non-negative"
+            )));
+        }
+        if !point.output.is_finite() || point.output < 0.0 {
+            return Err(ConfigError::Invalid(format!(
+                "pricing.override.{key}.output must be finite and non-negative"
+            )));
+        }
+        parsed.insert(
+            key.clone(),
+            Pricing {
+                prompt: point.input / 1_000_000.0,
+                completion: point.output / 1_000_000.0,
+            },
+        );
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1021,6 +1135,79 @@ mod tests {
         .expect("quality");
         assert_eq!(config.quality.get("glm"), Some(&0.88));
         assert_eq!(config.quality.len(), 2);
+    }
+
+    #[test]
+    fn pricing_preferences_and_overrides_parse() {
+        let config = Config::parse(
+            r#"
+[router]
+default_mode = "free"
+
+[pricing.override]
+"vendor/model" = { input = 0.5, output = 1.5 }
+
+[providers.acme]
+base_url = "http://127.0.0.1:9/v1"
+auth = { type = "none" }
+free = { kind = "none" }
+pricing = { source = "models_dev", override = { "local-model" = { input = 1.0, output = 2.0 } } }
+"#,
+        )
+        .expect("pricing config");
+
+        let override_price = config
+            .pricing_overrides
+            .get("vendor/model")
+            .expect("global override");
+        assert!((override_price.prompt - 0.0000005).abs() < 1e-12);
+        assert!((override_price.completion - 0.0000015).abs() < 1e-12);
+
+        let provider = &config.providers[0];
+        assert_eq!(
+            provider.pricing.preference,
+            crate::pricing::PricePreference::ModelsDev
+        );
+        let local = provider
+            .pricing
+            .overrides
+            .get("local-model")
+            .expect("provider override");
+        assert!((local.prompt - 0.000001).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_local_provider_with_all_free_gets_zero_prices() {
+        let config = Config::parse(
+            r#"
+[router]
+default_mode = "free"
+
+[providers.local]
+base_url = "http://127.0.0.1:11434/v1"
+auth = { type = "none" }
+free = { kind = "all" }
+"#,
+        )
+        .expect("local config");
+        assert_eq!(
+            config.providers[0].pricing.preference,
+            crate::pricing::PricePreference::AllFree
+        );
+    }
+
+    #[test]
+    fn unknown_pricing_source_is_rejected() {
+        let error = Config::parse(
+            r#"
+[providers.acme]
+base_url = "http://127.0.0.1:9/v1"
+auth = { type = "none" }
+pricing = { source = "carrier-pigeon" }
+"#,
+        )
+        .expect_err("unknown pricing source");
+        assert!(error.to_string().contains("carrier-pigeon"), "{error}");
     }
 
     #[test]

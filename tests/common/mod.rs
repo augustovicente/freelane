@@ -4,8 +4,9 @@
 //! credentials and no external network.
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -19,9 +20,10 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+use lanemux::clock::SystemClock;
 use lanemux::config::Config;
 use lanemux::secret::Secret;
-use lanemux::server::{AppState, bootstrap, build_router};
+use lanemux::server::{AppState, BootstrapOptions, bootstrap_with, build_router};
 
 pub const KEY: &str = "test-client-key";
 
@@ -46,9 +48,41 @@ pub async fn dead_base_url() -> String {
     format!("http://{address}/v1")
 }
 
+/// A unique database path under the project's test tmp directory, so parallel
+/// tests never share state and nothing lands in the real platform directory.
+pub fn unique_store_path(tag: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-tmp");
+    std::fs::create_dir_all(&directory).expect("create test tmp dir");
+    let index = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = directory.join(format!("{tag}-{}-{index}.db", std::process::id()));
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+    path
+}
+
+pub fn test_options(tag: &str) -> BootstrapOptions {
+    BootstrapOptions {
+        clock: Arc::new(SystemClock),
+        store_path: Some(unique_store_path(tag)),
+        models_dev: None,
+        fetch_models_dev: false,
+    }
+}
+
 pub async fn start_proxy(config: &str) -> (String, JoinHandle<()>, AppState) {
+    start_proxy_with(config, test_options("proxy")).await
+}
+
+pub async fn start_proxy_with(
+    config: &str,
+    options: BootstrapOptions,
+) -> (String, JoinHandle<()>, AppState) {
     let config = Config::parse(config).expect("test config");
-    let state = bootstrap(config, Secret::new(KEY))
+    let state = bootstrap_with(config, Secret::new(KEY), options)
         .await
         .expect("proxy bootstrap");
     let (base, handle) = spawn(build_router(state.clone())).await;

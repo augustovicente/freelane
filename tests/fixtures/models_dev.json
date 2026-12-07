@@ -1,0 +1,41 @@
+{
+  "acme": {
+    "id": "acme",
+    "name": "Acme",
+    "models": {
+      "dev-priced": {
+        "id": "dev-priced",
+        "name": "Dev Priced",
+        "cost": { "input": 0.4, "output": 1.2, "cache_read": 0.1 },
+        "limit": { "context": 131072, "output": 8192 }
+      },
+      "dev-cheap": {
+        "id": "dev-cheap",
+        "name": "Dev Cheap",
+        "cost": { "input": 0.1, "output": 0.2 }
+      }
+    }
+  },
+  "openrouter": {
+    "id": "openrouter",
+    "name": "OpenRouter",
+    "models": {
+      "vendor/dev-only": {
+        "id": "vendor/dev-only",
+        "name": "Dev Only",
+        "cost": { "input": 0.5, "output": 1.5 },
+        "limit": { "context": 65536 }
+      }
+    }
+  },
+  "groq": {
+    "id": "groq",
+    "name": "Groq",
+    "models": {
+      "llama-fast": {
+        "id": "llama-fast",
+        "cost": { "input": 0.1, "output": 0.2 }
+      }
+    }
+  }
+}

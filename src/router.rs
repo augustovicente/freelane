@@ -1,13 +1,14 @@
-//! M1 routing: resolve a model id to a mode + class, then pick the first
-//! endpoint that satisfies the mode's cost ceilings and the class's caps.
+//! M2 routing: resolve a model id to a mode + class, then pick the first
+//! endpoint that satisfies the mode's cost ceilings, the class's caps and the
+//! live state (breaker, quota, budget).
 //!
-//! This is deliberately dumb beyond eligibility. Scoring, quality floors,
-//! budgets, stickiness and hedging are M2/M3.
+//! Scoring, quality floors, stickiness and hedging are M3.
 
 use serde_json::Value;
 
 use crate::catalog::{Catalog, Endpoint};
 use crate::mode::{Class, Mode, Requirements};
+use crate::pricing::ResolvedPrice;
 
 /// Used when the request does not declare `max_tokens`. A provider's default
 /// completion length is unbounded, so cost admission needs a conservative
@@ -84,11 +85,16 @@ impl RouteRequest {
 pub struct Decision {
     pub provider_id: String,
     pub model_id: String,
-    /// Reserved for M3 scoring; M1 always uses 0.0.
+    /// Reserved for M3 scoring; M2 always uses 0.0.
     pub score: f64,
     /// `None` for an explicit `<provider>/<model>` pin.
     pub mode: Option<String>,
     pub why: Vec<String>,
+    /// The price in force at dispatch. Spend is charged from this snapshot,
+    /// never from the catalog's current price.
+    pub price: Option<ResolvedPrice>,
+    /// Worst-case cost used for admission.
+    pub worst_case: f64,
 }
 
 impl Decision {
@@ -126,6 +132,33 @@ pub enum RouteError {
         mode: String,
         excluded: Vec<Excluded>,
     },
+}
+
+/// Live admission state (breaker, quota, budget). M1's static filters are
+/// extended by this, not replaced: capability and price checks still run.
+pub trait AdmissionState {
+    fn exclusion(
+        &self,
+        provider: &str,
+        model: &str,
+        mode: Option<&Mode>,
+        worst_case: f64,
+    ) -> Option<String>;
+}
+
+/// The stateless view used by unit tests and by requests with no runtime.
+pub struct OpenState;
+
+impl AdmissionState for OpenState {
+    fn exclusion(
+        &self,
+        _provider: &str,
+        _model: &str,
+        _mode: Option<&Mode>,
+        _worst_case: f64,
+    ) -> Option<String> {
+        None
+    }
 }
 
 pub struct Router {
@@ -249,12 +282,21 @@ impl Router {
             .join(", ")
     }
 
-    /// The M3 seam. M1 returns the first eligible endpoint, ordered by config
-    /// provider order and then model id.
+    /// The M3 seam. M2 returns the first endpoint that is eligible against the
+    /// static catalog and the live state.
     pub fn choose(
         &self,
         request: &RouteRequest,
         catalog: &Catalog,
+    ) -> Result<Decision, RouteError> {
+        self.choose_with(request, catalog, &OpenState)
+    }
+
+    pub fn choose_with(
+        &self,
+        request: &RouteRequest,
+        catalog: &Catalog,
+        live: &dyn AdmissionState,
     ) -> Result<Decision, RouteError> {
         let mut excluded = Vec::new();
         let mut selected: Option<Candidate> = None;
@@ -275,13 +317,15 @@ impl Router {
                 // A pin is for debugging, so it bypasses modes and ceilings.
                 selected = Some(match catalog.endpoint(provider, model) {
                     Some(endpoint) => {
-                        Candidate::from_endpoint(endpoint, None, requirements_for_pin())
+                        Candidate::from_endpoint(endpoint, None, requirements_for_pin(), 0.0)
                     }
                     None => Candidate {
                         provider_id: provider.clone(),
                         model_id: model.clone(),
                         mode: None,
                         why: vec!["pinned".to_owned()],
+                        price: None,
+                        worst_case: 0.0,
                     },
                 });
                 (None, requirements_for_pin())
@@ -290,10 +334,18 @@ impl Router {
 
         if let Some(mode) = mode {
             for endpoint in &catalog.endpoints {
-                match self.eligible(mode, requirements, request.estimate, endpoint) {
+                match self.eligible(mode, requirements, request.estimate, endpoint, live) {
                     Ok(()) => {
-                        selected =
-                            Some(Candidate::from_endpoint(endpoint, Some(mode), requirements));
+                        let worst_case = self
+                            .price_eligible(mode, request.estimate, endpoint)
+                            .map(|(_, worst_case)| worst_case)
+                            .unwrap_or(0.0);
+                        selected = Some(Candidate::from_endpoint(
+                            endpoint,
+                            Some(mode),
+                            requirements,
+                            worst_case,
+                        ));
                         break;
                     }
                     Err(reason) => excluded.push(Excluded {
@@ -333,6 +385,8 @@ impl Router {
                 score: 0.0,
                 mode: candidate.mode,
                 why: candidate.why,
+                price: candidate.price,
+                worst_case: candidate.worst_case,
             }),
             None => Err(RouteError::NoEligible {
                 model: request.raw_model.clone(),
@@ -348,11 +402,21 @@ impl Router {
         requirements: Requirements,
         estimate: RequestEstimate,
         endpoint: &Endpoint,
+        live: &dyn AdmissionState,
     ) -> Result<(), String> {
-        self.price_eligible(mode, estimate, endpoint)?;
+        let (_, worst_case) = self.price_eligible(mode, estimate, endpoint)?;
 
-        // TODO(M3): enforce min_quality, objective and monthly_budget once the
-        // quality table and spend ledger land. M1 only gates on price ceilings.
+        if let Some(reason) = live.exclusion(
+            &endpoint.provider_id,
+            &endpoint.model.id,
+            Some(mode),
+            worst_case,
+        ) {
+            return Err(reason);
+        }
+
+        // TODO(M3): min_quality and the objective ranking. M2 enforces the
+        // ceiling, the worst-case request cost and the mode budget.
 
         let capabilities = endpoint.model.capabilities;
         if requirements.tools && !capabilities.tools {
@@ -384,18 +448,19 @@ impl Router {
         mode: &Mode,
         estimate: RequestEstimate,
         endpoint: &Endpoint,
-    ) -> Result<(), String> {
-        // TODO(M2): models.dev and config price overrides. Today the provider's
-        // `/models` payload is the only price source.
-        let Some(price) = endpoint.model.pricing else {
+    ) -> Result<(Option<ResolvedPrice>, f64), String> {
+        let Some(resolved) = endpoint.price else {
             if mode.max_request_cost.is_some() {
                 return Err(format!(
                     "price unknown; mode `{}` has a finite max_request_cost",
                     mode.id
                 ));
             }
-            return Ok(());
+            // Uncapped request cost still cannot pass a monthly budget when
+            // the worst case is unbounded.
+            return Ok((None, f64::INFINITY));
         };
+        let price = resolved.pricing;
 
         if !mode.max_price.allows(price) {
             return Err(format!(
@@ -409,9 +474,9 @@ impl Router {
             ));
         }
 
+        let worst_case = estimate.input_tokens as f64 * price.prompt
+            + estimate.max_tokens as f64 * price.completion;
         if let Some(max_cost) = mode.max_request_cost {
-            let worst_case = estimate.input_tokens as f64 * price.prompt
-                + estimate.max_tokens as f64 * price.completion;
             if worst_case > max_cost + f64::EPSILON {
                 return Err(format!(
                     "worst-case request cost ${worst_case:.6} exceeds mode `{}` \
@@ -421,7 +486,7 @@ impl Router {
             }
         }
 
-        Ok(())
+        Ok((Some(resolved), worst_case))
     }
 }
 
@@ -444,10 +509,17 @@ struct Candidate {
     model_id: String,
     mode: Option<String>,
     why: Vec<String>,
+    price: Option<ResolvedPrice>,
+    worst_case: f64,
 }
 
 impl Candidate {
-    fn from_endpoint(endpoint: &Endpoint, mode: Option<&Mode>, requirements: Requirements) -> Self {
+    fn from_endpoint(
+        endpoint: &Endpoint,
+        mode: Option<&Mode>,
+        requirements: Requirements,
+        worst_case: f64,
+    ) -> Self {
         let mut why = Vec::new();
         if let Some(mode) = mode {
             why.push("first-eligible".to_owned());
@@ -474,6 +546,8 @@ impl Candidate {
             model_id: endpoint.model.id.clone(),
             mode: mode.map(|mode| mode.id.clone()),
             why,
+            price: endpoint.price,
+            worst_case,
         }
     }
 }
@@ -484,6 +558,7 @@ mod tests {
     use crate::catalog::ProviderStatus;
     use crate::mode::{Objective, OnBudgetEnd, PriceCeiling};
     use crate::model::{Capabilities, Pricing, UpstreamModel};
+    use crate::pricing::PriceSource;
     use crate::spec::FreeRule;
     use serde_json::json;
 
@@ -521,6 +596,10 @@ mod tests {
                     capabilities,
                 },
                 free,
+                price: pricing.map(|pricing| ResolvedPrice {
+                    pricing,
+                    source: PriceSource::Provider,
+                }),
             });
         }
         Catalog {
@@ -687,6 +766,33 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn unknown_price_is_eligible_in_an_uncapped_mode() {
+        let catalog = make_catalog(vec![("mystery", Some(200_000), None, tools())]);
+        let mode = Mode {
+            id: "best".to_owned(),
+            label: "Best".to_owned(),
+            max_price: PriceCeiling {
+                input: 1_000.0,
+                output: 1_000.0,
+            },
+            max_request_cost: None,
+            monthly_budget: 0.0,
+            min_quality: 0.0,
+            objective: Objective::Quality,
+            on_budget_end: OnBudgetEnd::Fail,
+        };
+        let router = Router::new(vec![mode], "best".to_owned());
+        let request = router
+            .request("best", None, &json!({"messages": []}))
+            .expect("best mode");
+        let decision = router
+            .choose(&request, &catalog)
+            .expect("an uncapped mode admits an unknown price");
+        assert_eq!(decision.model_id, "mystery");
+        assert!(decision.price.is_none());
     }
 
     #[test]

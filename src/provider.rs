@@ -44,6 +44,8 @@ impl ChatRequest {
 pub struct ChatResponse {
     pub status: StatusCode,
     pub content_type: Option<String>,
+    /// Response headers, kept for quota reconciliation (`limits.headers`).
+    pub headers: HeaderMap,
     pub body: ChatBody,
 }
 
@@ -88,6 +90,18 @@ impl UpstreamError {
         match self {
             Self::RateLimit { retry_after } => *retry_after,
             _ => None,
+        }
+    }
+
+    /// The HTTP status this failure came from, for the health ledger.
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            Self::RateLimit { .. } => Some(429),
+            Self::Auth { .. } => Some(401),
+            Self::Quota { .. } => Some(402),
+            Self::NotFound { .. } => Some(404),
+            Self::Server { .. } => Some(500),
+            Self::Network { .. } | Self::Unimplemented(_) => None,
         }
     }
 }
@@ -216,6 +230,7 @@ impl HttpProvider {
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let response_headers = response.headers().clone();
 
         if !status.is_success() {
             let retry_after = retry_after(response.headers());
@@ -239,6 +254,7 @@ impl HttpProvider {
             Ok(ChatResponse {
                 status,
                 content_type,
+                headers: response_headers,
                 body: ChatBody::Stream(Box::pin(stream)),
             })
         } else {
@@ -253,6 +269,7 @@ impl HttpProvider {
             Ok(ChatResponse {
                 status,
                 content_type,
+                headers: response_headers,
                 body: ChatBody::Full(bytes),
             })
         }
