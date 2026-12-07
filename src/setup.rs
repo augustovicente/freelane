@@ -949,6 +949,7 @@ fn systemd_path(env: &SetupEnv) -> PathBuf {
     env.home.join(".config/systemd/user/lanemux.service")
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn render_plist(env: &SetupEnv) -> String {
     let log_dir = env.home.join("Library/Logs/lanemux");
     let bin = env.lanemux_bin.display();
