@@ -108,6 +108,11 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE model_evidence ADD COLUMN retry_at INTEGER;
     "#,
+    // v4 — the request log carries the compression outcome, including `off`
+    // when the master switch suppressed a request that asked for it.
+    r#"
+    ALTER TABLE requests ADD COLUMN compression TEXT;
+    "#,
 ];
 
 /// One observed request outcome, the raw material of the breaker.
@@ -188,6 +193,9 @@ pub struct RequestRecord {
     pub estimated: bool,
     pub latency_ms: Option<u64>,
     pub outcome: String,
+    /// `compression=caveman before=… after=… saved=…%`, `compression=terse`
+    /// or `compression=off`. `None` when the mode did not ask.
+    pub compression: Option<String>,
 }
 
 /// Work handed to the writer thread.
@@ -374,8 +382,8 @@ impl Database {
                 self.conn.execute(
                     "INSERT INTO requests
                         (at, provider, model, mode, prompt_tokens, completion_tokens, cost_usd,
-                         estimated, latency_ms, outcome)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                         estimated, latency_ms, outcome, compression)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         record.at,
                         record.provider,
@@ -387,6 +395,7 @@ impl Database {
                         record.estimated,
                         record.latency_ms.map(|value| value as i64),
                         record.outcome,
+                        record.compression,
                     ],
                 )?;
             }
@@ -478,7 +487,7 @@ impl Database {
     pub fn recent_requests(&self, limit: usize) -> rusqlite::Result<Vec<RequestRecord>> {
         let mut statement = self.conn.prepare(
             "SELECT at, provider, model, mode, prompt_tokens, completion_tokens, cost_usd,
-                    estimated, latency_ms, outcome
+                    estimated, latency_ms, outcome, compression
              FROM requests ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64], |row| {
@@ -493,6 +502,7 @@ impl Database {
                 estimated: row.get::<_, i64>(7)? != 0,
                 latency_ms: row.get::<_, Option<i64>>(8)?.map(|value| value as u64),
                 outcome: row.get(9)?,
+                compression: row.get(10)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()

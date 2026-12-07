@@ -17,11 +17,21 @@ Modes are the product. A mode is a policy — a cost ceiling, a budget, a qualit
 | Mode | Cost rule | Objective | Typical use |
 | --- | --- | --- | --- |
 | `free` | price must be exactly 0 | best available | background jobs, scratch work, all day |
+| `caveman` | price must be exactly 0 | best available, prompt compressed | long prompts where tokens matter more than phrasing |
 | `low` | ≤ $0.50/M in, ≤ $1.50/M out, ≤ $0.02 per request | cheapest above a quality floor | daily tasks where "free" is too flaky or too weak |
 | `balanced` | any price, cost-weighted | best value | larger work with a budget |
 | `best` | any price | highest quality | the hard ones |
 
-`free`, `low` and `best` ship enabled. `best` has no ceiling and exists so a model with an unknown price is still usable. Modes are configuration, not code, so `balanced` or a `client-x` mode with its own $30 ceiling is a `[modes.*]` block.
+`free`, `low`, `best` and `caveman` ship enabled. `best` has no ceiling and exists so a model with an unknown price is still usable. Modes are configuration, not code, so `balanced` or a `client-x` mode with its own $30 ceiling is a `[modes.*]` block.
+
+`caveman` is `free` with deterministic prompt compression. It trades some fidelity for tokens: it can change how a model reasons about prose. It never touches code, tool definitions or the system prompt, and nothing compresses unless a mode asks for it. One line turns the whole feature off everywhere, without editing a mode:
+
+```toml
+[compression]
+enabled = false
+```
+
+`lanemux serve --no-compression` is the same switch for one run, and `lanemux doctor` prints the effective value. The evidence behind the trade-off, including the warning from the `cavewoman` paper, is in [`docs/ROUTING.md`](docs/ROUTING.md) § Compression.
 
 Each mode also carries a **monthly budget** and a **quality floor**. Neither is optional, and both exist for the same reason: a "cheap" mode that routes to a model which cannot follow a tool schema is not cheap, it is expensive in retries.
 
@@ -125,7 +135,7 @@ Stable, and they never change when the catalog does.
 | ID | Meaning |
 | --- | --- |
 | `auto` | your default mode, `auto` class |
-| `free`, `low`, `balanced`, `best` | that mode, `auto` class |
+| `free`, `caveman`, `low`, `balanced`, `best` | that mode, `auto` class |
 | `<mode>-fast` | short tasks, classification, extraction |
 | `<mode>-smart` | hard reasoning, coding, long tool loops |
 | `<mode>-long` | context ≥ 400k |

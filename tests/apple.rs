@@ -173,6 +173,46 @@ async fn tools_and_over_context_requests_never_reach_the_apple_bridge() {
 }
 
 #[tokio::test]
+async fn an_over_cap_request_compresses_onto_the_apple_bridge() {
+    let remote = common::dead_base_url().await;
+    let (apple, bridge) = spawn_apple().await;
+    let (proxy, _handle, _state) =
+        common::start_proxy_with(&config(&remote, Some(&apple)), options("apple-compress")).await;
+
+    let verbose = [
+        "Please could you make sure that the file is moved to the folder.",
+        "I would like you to check that the tests are not failing.",
+        "Do not delete the file, only move it to /tmp/x.",
+        "The user wants the report to be ready before the end of the day.",
+    ]
+    .join(" ")
+    .repeat(65);
+    let body = json!({
+        "model": "free",
+        "messages": [{"role": "user", "content": verbose}],
+        "max_tokens": 64
+    });
+
+    let response = reqwest::Client::new()
+        .post(format!("{proxy}/chat/completions"))
+        .bearer_auth(common::KEY)
+        .json(&body)
+        .send()
+        .await
+        .expect("proxy request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let decision = response
+        .headers()
+        .get("x-lanemux-decision")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert!(decision.contains("apple/apple-intelligence"), "{decision}");
+    assert!(decision.contains("on-device,compressed"), "{decision}");
+    assert!(decision.contains("compression=caveman"), "{decision}");
+    assert_eq!(bridge.chat_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn an_unavailable_apple_provider_falls_through_to_503() {
     let remote = common::dead_base_url().await;
     let (proxy, _handle, _state) =

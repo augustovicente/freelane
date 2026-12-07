@@ -1351,6 +1351,7 @@ limits = {{ rpm = 20, rpd = 50, monthly = 2000 }}
             min_quality: 0.0,
             objective: Objective::Cost,
             on_budget_end: OnBudgetEnd::Fail,
+            compression: crate::compression::Compression::None,
         };
         state.charge_spend("low", "acme", 0.5, 0.0);
         assert!(
