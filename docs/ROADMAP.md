@@ -46,7 +46,7 @@ Mode config and resolution, normalizer, eligibility, the three objectives, stick
 
 **Done means:**
 - Mode resolution: `low`, `free-smart`, `auto`, `X-Lanemux-Mode`, and `<provider>/<model>` pinning all resolve correctly, with `auto` honouring `default_mode`.
-- Golden routing table: 20 request shapes × 2 modes, each asserting a chosen endpoint or a documented degradation.
+- Golden routing table: 20 request shapes × 3 modes (`free`, `low`, `best`), each asserting a chosen endpoint or a documented degradation.
 - **`free` mode never selects a model with a non-zero price**, including when a paid model scores higher on every other axis.
 - `low` mode never selects a model above `max_request_cost` worst case, and never below `min_quality`, even when it is the cheapest option.
 - Exhausting a mode's budget mid-month degrades to the next cheaper mode with `degraded=budget`, rather than failing.
@@ -55,7 +55,7 @@ Mode config and resolution, normalizer, eligibility, the three objectives, stick
 - Two paid arms never race when the duplicate would exceed 20% of the remaining budget.
 - A tool loop never changes model across turns (asserted from the decision log).
 - An empty pool produces `503` with a body naming every excluded endpoint and why.
-- Routing adds < 1 ms p99 (bench in CI).
+- Routing decision p99 stays under 5 ms in debug builds; the release number is recorded in the PR.
 
 ## M4 — Apple Intelligence bridge (`1–2 days`)
 

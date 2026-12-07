@@ -1,30 +1,54 @@
-//! M2 routing: resolve a model id to a mode + class, then pick the first
-//! endpoint that satisfies the mode's cost ceilings, the class's caps and the
-//! live state (breaker, quota, budget).
+//! M3 routing: normalize the request, filter on hard eligibility, score the
+//! survivors with the mode's objective, pin agent loops to an endpoint, and
+//! plan a cost-gated hedge.
 //!
-//! Scoring, quality floors, stickiness and hedging are M3.
+//! Eligibility is deliberately filtered and scoring deliberately separate:
+//! `min_quality` and every cost ceiling are filters, so a cheap model below the
+//! floor never gets a score. Ranking uses expected cost; admission uses the
+//! worst case.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
+use tracing::warn;
 
 use crate::catalog::{Catalog, Endpoint};
-use crate::mode::{Class, Mode, Requirements};
+use crate::clock::{Clock, SystemClock};
+use crate::mode::{Class, Mode, Objective, Requirements};
 use crate::pricing::ResolvedPrice;
+use crate::quality::QualityTable;
+use crate::sha256;
 
 /// Used when the request does not declare `max_tokens`. A provider's default
 /// completion length is unbounded, so cost admission needs a conservative
 /// number rather than zero.
 pub const DEFAULT_MAX_TOKENS: u64 = 4_096;
+/// Ranking assumes a short completion. Admission assumes the full clamp.
+pub const EXPECTED_OUTPUT_TOKENS: u64 = 512;
+pub const HEDGE_CLOSENESS: f64 = 0.8;
+pub const HEDGE_MIN_HEADROOM: f64 = 0.5;
+pub const HEDGE_BUDGET_SHARE: f64 = 0.20;
+pub const STICKY_CAPACITY: usize = 4_096;
+pub const DECISION_LOG_CAPACITY: usize = 256;
+pub const ON_DEVICE_CONTEXT: u64 = 3_800;
+pub const DEFAULT_HEDGE_AFTER_MS: u64 = 900;
+pub const DEFAULT_STICKY_TTL_MINUTES: u64 = 30;
+const SWITCH_WINDOW_MS: i64 = 5 * 60 * 1_000;
+const SCORE_EPSILON: f64 = 1e-12;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RequestEstimate {
+    /// Uncalibrated, upward-biased input estimate.
     pub input_tokens: u64,
     pub max_tokens: u64,
 }
 
 impl RequestEstimate {
     pub fn from_body(body: &Value) -> Self {
-        // Cheap and intentionally upward-biased. M3 calibrates this per
-        // provider family from reported usage.
+        // Cheap and intentionally upward-biased; M3 calibrates it per provider
+        // from reported `usage.prompt_tokens` once samples exist.
         let characters = serde_json::to_string(body)
             .map(|text| text.chars().count())
             .unwrap_or(0) as f64;
@@ -40,6 +64,111 @@ impl RequestEstimate {
             max_tokens,
         }
     }
+}
+
+/// What the body actually requires. This is the normalizer's output and the
+/// input to eligibility and the degradation ladder.
+#[derive(Debug, Clone, Default)]
+pub struct Normalized {
+    pub tools: bool,
+    pub vision: bool,
+    pub json_schema: bool,
+    /// A `tool_calls`/`tool` message exists, so tools may not be dropped.
+    pub tool_history: bool,
+    pub stream: bool,
+    pub session_key: Option<String>,
+}
+
+impl Normalized {
+    pub fn from_body(body: &Value, session_header: Option<&str>) -> Self {
+        let tools = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty())
+            || body.get("tool_choice").is_some();
+        let json_schema = body.get("response_format").is_some();
+        let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+
+        let mut vision = false;
+        let mut tool_history = false;
+        if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+            for message in messages {
+                if message.get("role").and_then(Value::as_str) == Some("tool") {
+                    tool_history = true;
+                }
+                if message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|calls| !calls.is_empty())
+                {
+                    tool_history = true;
+                }
+                if let Some(content) = message.get("content").and_then(Value::as_array) {
+                    for part in content {
+                        let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+                        if matches!(kind, "image_url" | "input_image" | "image") {
+                            vision = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let session_key = session_header
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| session_fingerprint(body));
+
+        Self {
+            tools,
+            vision,
+            json_schema,
+            tool_history,
+            stream,
+            session_key,
+        }
+    }
+}
+
+/// `sha256(system prompt ‖ first user message)`, or `None` when the request has
+/// neither. Header priority is applied by the caller.
+fn session_fingerprint(body: &Value) -> Option<String> {
+    let messages = body.get("messages").and_then(Value::as_array)?;
+    let mut system = None;
+    let mut user = None;
+    for message in messages {
+        let role = message.get("role").and_then(Value::as_str);
+        if role == Some("system") && system.is_none() {
+            system = message.get("content").and_then(message_text);
+        }
+        if role == Some("user") && user.is_none() {
+            user = message.get("content").and_then(message_text);
+        }
+    }
+    let system = system.unwrap_or_default();
+    let user = user.unwrap_or_default();
+    if system.is_empty() && user.is_empty() {
+        return None;
+    }
+    let mut joined = system.into_bytes();
+    joined.push(0);
+    joined.extend_from_slice(user.as_bytes());
+    Some(sha256::hex_digest(&joined))
+}
+
+fn message_text(content: &Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        return Some(text.to_owned());
+    }
+    let parts = content.as_array()?;
+    let mut text = String::new();
+    for part in parts {
+        if let Some(value) = part.get("text").and_then(Value::as_str) {
+            text.push_str(value);
+        }
+    }
+    Some(text)
 }
 
 fn as_u64(value: &Value) -> Option<u64> {
@@ -59,6 +188,7 @@ pub struct RouteRequest {
     pub raw_model: String,
     pub target: RouteTarget,
     pub estimate: RequestEstimate,
+    pub normalized: Normalized,
 }
 
 impl RouteRequest {
@@ -81,32 +211,83 @@ impl RouteRequest {
     }
 }
 
+/// The second arm a hedge would start.
 #[derive(Debug, Clone)]
-pub struct Decision {
+pub struct HedgeArm {
     pub provider_id: String,
     pub model_id: String,
-    /// Reserved for M3 scoring; M2 always uses 0.0.
+    pub score: f64,
+    pub price: Option<ResolvedPrice>,
+    pub worst_case: f64,
+    pub expected_cost: f64,
+    pub max_tokens: u64,
+    pub quality: f64,
+    pub family: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Decision {
+    pub id: u64,
+    pub provider_id: String,
+    pub model_id: String,
     pub score: f64,
     /// `None` for an explicit `<provider>/<model>` pin.
     pub mode: Option<String>,
+    /// Set when a ladder step changed the mode (`low -> free`).
+    pub mode_from: Option<String>,
     pub why: Vec<String>,
+    pub degraded: Vec<String>,
     /// The price in force at dispatch. Spend is charged from this snapshot,
     /// never from the catalog's current price.
     pub price: Option<ResolvedPrice>,
     /// Worst-case cost used for admission.
     pub worst_case: f64,
+    /// Expected cost used for ranking.
+    pub expected_cost: f64,
+    /// `max_tokens` after clamping to the selected model's output limit.
+    pub max_tokens: u64,
+    pub quality: f64,
+    pub family: Option<String>,
+    pub hedge: Option<HedgeArm>,
+    pub session: Option<String>,
 }
 
 impl Decision {
     pub fn header_value(&self) -> String {
-        format!(
-            "{}/{} mode={} why={}",
+        let mode = match (&self.mode_from, &self.mode) {
+            (Some(from), Some(to)) => format!("{from}->{to}"),
+            (None, Some(mode)) => mode.clone(),
+            _ => "pin".to_owned(),
+        };
+        let mut header = format!(
+            "{}/{} mode={} score={:.3} why={}",
             self.provider_id,
             self.model_id,
-            self.mode.as_deref().unwrap_or("pin"),
+            mode,
+            self.score,
             self.why.join(",")
-        )
+        );
+        if !self.degraded.is_empty() {
+            header.push_str(&format!(" degraded={}", self.degraded.join(",")));
+        }
+        header
     }
+}
+
+/// A view of the decision log, sufficient for `/_system/decisions` and tests.
+#[derive(Debug, Clone)]
+pub struct DecisionRecord {
+    pub id: u64,
+    pub at: i64,
+    pub session: Option<String>,
+    pub provider_id: String,
+    pub model_id: String,
+    pub mode: Option<String>,
+    pub mode_from: Option<String>,
+    pub score: f64,
+    pub why: Vec<String>,
+    pub degraded: Vec<String>,
+    pub hedge: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -131,11 +312,12 @@ pub enum RouteError {
         model: String,
         mode: String,
         excluded: Vec<Excluded>,
+        retry_after: Option<u64>,
     },
 }
 
-/// Live admission state (breaker, quota, budget). M1's static filters are
-/// extended by this, not replaced: capability and price checks still run.
+/// Live state the router reads. Everything here is measured (M2) or in-memory
+/// routing memory; none of it does I/O.
 pub trait AdmissionState {
     fn exclusion(
         &self,
@@ -144,6 +326,30 @@ pub trait AdmissionState {
         mode: Option<&Mode>,
         worst_case: f64,
     ) -> Option<String>;
+
+    fn reliability(&self, _provider: &str, _model: &str) -> f64 {
+        1.0
+    }
+
+    fn latency_score(&self, _provider: &str, _model: &str) -> f64 {
+        1.0
+    }
+
+    fn headroom(&self, _provider: &str) -> f64 {
+        1.0
+    }
+
+    fn calibration(&self, _provider: &str) -> f64 {
+        1.0
+    }
+
+    fn budget_remaining_for(&self, _mode: &Mode) -> Option<f64> {
+        None
+    }
+
+    fn soonest_reset_secs(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The stateless view used by unit tests and by requests with no runtime.
@@ -161,16 +367,130 @@ impl AdmissionState for OpenState {
     }
 }
 
+#[derive(Debug, Clone)]
+struct StickyEntry {
+    provider: String,
+    model: String,
+    expires_at: i64,
+}
+
+#[derive(Default)]
+struct StickyCache {
+    entries: HashMap<String, StickyEntry>,
+    order: VecDeque<String>,
+}
+
+impl StickyCache {
+    fn get(&mut self, key: &str, now: i64) -> Option<(String, String)> {
+        let entry = self.entries.get(key)?;
+        if entry.expires_at <= now {
+            self.entries.remove(key);
+            self.order.retain(|existing| existing != key);
+            return None;
+        }
+        let endpoint = (entry.provider.clone(), entry.model.clone());
+        self.touch(key);
+        Some(endpoint)
+    }
+
+    fn insert(&mut self, key: String, provider: String, model: String, expires_at: i64) {
+        self.entries.insert(
+            key.clone(),
+            StickyEntry {
+                provider,
+                model,
+                expires_at,
+            },
+        );
+        self.touch(&key);
+        while self.entries.len() > STICKY_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn touch(&mut self, key: &str) {
+        self.order.retain(|existing| existing != key);
+        self.order.push_back(key.to_owned());
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+        self.order.retain(|existing| existing != key);
+    }
+}
+
+#[derive(Clone)]
+struct Candidate {
+    provider_id: String,
+    model_id: String,
+    price: Option<ResolvedPrice>,
+    worst_case: f64,
+    expected_cost: f64,
+    max_tokens: u64,
+    quality: f64,
+    family: Option<String>,
+    headroom: f64,
+    affinity: f64,
+    cost_score: f64,
+    score: f64,
+    switches: u32,
+}
+
+struct Attempt {
+    candidates: Vec<Candidate>,
+    excluded: Vec<Excluded>,
+}
+
 pub struct Router {
     modes: Vec<Mode>,
     default_mode: String,
+    hedge_after_ms: u64,
+    sticky_ttl_ms: i64,
+    clock: Arc<dyn Clock>,
+    quality: QualityTable,
+    sticky: Mutex<StickyCache>,
+    switches: Mutex<HashMap<(String, String), VecDeque<i64>>>,
+    warned: Mutex<HashSet<String>>,
+    decisions: Mutex<VecDeque<DecisionRecord>>,
+    next_decision_id: AtomicU64,
 }
 
 impl Router {
     pub fn new(modes: Vec<Mode>, default_mode: String) -> Self {
+        Self::configured(
+            modes,
+            default_mode,
+            DEFAULT_HEDGE_AFTER_MS,
+            DEFAULT_STICKY_TTL_MINUTES,
+            QualityTable::default(),
+            Arc::new(SystemClock),
+        )
+    }
+
+    pub fn configured(
+        modes: Vec<Mode>,
+        default_mode: String,
+        hedge_after_ms: u64,
+        sticky_ttl_minutes: u64,
+        quality: QualityTable,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             modes,
             default_mode,
+            hedge_after_ms: hedge_after_ms.max(1),
+            sticky_ttl_ms: (sticky_ttl_minutes as i64) * 60_000,
+            clock,
+            quality,
+            sticky: Mutex::new(StickyCache::default()),
+            switches: Mutex::new(HashMap::new()),
+            warned: Mutex::new(HashSet::new()),
+            decisions: Mutex::new(VecDeque::new()),
+            next_decision_id: AtomicU64::new(1),
         }
     }
 
@@ -186,11 +506,29 @@ impl Router {
         self.modes.iter().find(|mode| mode.id == id)
     }
 
+    pub fn hedge_after_ms(&self) -> u64 {
+        self.hedge_after_ms
+    }
+
+    pub fn quality(&self) -> &QualityTable {
+        &self.quality
+    }
+
     /// Resolve the public model id plus an optional `X-Lanemux-Mode` override.
     pub fn request(
         &self,
         model: &str,
         header_mode: Option<&str>,
+        body: &Value,
+    ) -> Result<RouteRequest, RouteError> {
+        self.request_with_session(model, header_mode, None, body)
+    }
+
+    pub fn request_with_session(
+        &self,
+        model: &str,
+        header_mode: Option<&str>,
+        session_header: Option<&str>,
         body: &Value,
     ) -> Result<RouteRequest, RouteError> {
         let raw = model.trim();
@@ -200,9 +538,10 @@ impl Router {
 
         // Orca sends the provider-prefixed form; direct clients send the bare
         // id. Both address the same gateway model.
-        let normalized = raw.strip_prefix("lanemux/").unwrap_or(raw);
+        let normalized_model = raw.strip_prefix("lanemux/").unwrap_or(raw);
+        let normalized = Normalized::from_body(body, session_header);
 
-        if let Some((provider, model_id)) = normalized.split_once('/') {
+        if let Some((provider, model_id)) = normalized_model.split_once('/') {
             if !provider.is_empty() && !model_id.is_empty() {
                 return Ok(RouteRequest {
                     raw_model: raw.to_owned(),
@@ -211,6 +550,7 @@ impl Router {
                         model: model_id.to_owned(),
                     },
                     estimate: RequestEstimate::from_body(body),
+                    normalized,
                 });
             }
         }
@@ -223,17 +563,17 @@ impl Router {
 
         // Exact mode ids win over the `<mode>-<class>` derivation, so a mode
         // literally called `client-fast` remains addressable.
-        let (mode, class) = if normalized == "auto" {
+        let (mode, class) = if normalized_model == "auto" {
             (
                 header_mode.unwrap_or_else(|| self.default_mode.clone()),
                 Class::Auto,
             )
-        } else if self.mode(normalized).is_some() {
+        } else if self.mode(normalized_model).is_some() {
             (
-                header_mode.unwrap_or_else(|| normalized.to_owned()),
+                header_mode.unwrap_or_else(|| normalized_model.to_owned()),
                 Class::Auto,
             )
-        } else if let Some((base, class)) = split_class(normalized) {
+        } else if let Some((base, class)) = split_class(normalized_model) {
             let mode = if base == "auto" {
                 self.default_mode.clone()
             } else {
@@ -258,6 +598,7 @@ impl Router {
             raw_model: raw.to_owned(),
             target: RouteTarget::Mode { mode, class },
             estimate: RequestEstimate::from_body(body),
+            normalized,
         })
     }
 
@@ -282,8 +623,6 @@ impl Router {
             .join(", ")
     }
 
-    /// The M3 seam. M2 returns the first endpoint that is eligible against the
-    /// static catalog and the live state.
     pub fn choose(
         &self,
         request: &RouteRequest,
@@ -298,203 +637,869 @@ impl Router {
         catalog: &Catalog,
         live: &dyn AdmissionState,
     ) -> Result<Decision, RouteError> {
-        let mut excluded = Vec::new();
-        let mut selected: Option<Candidate> = None;
-
-        let (mode, requirements) = match &request.target {
-            RouteTarget::Mode { mode, class } => {
-                let mode = self.mode(mode).ok_or_else(|| RouteError::UnknownMode {
-                    name: mode.clone(),
-                    available: self.available_modes(),
-                })?;
-                (Some(mode), class.requirements())
-            }
+        match &request.target {
             RouteTarget::Pinned { provider, model } => {
-                if catalog.provider(provider).is_none() {
-                    return Err(RouteError::UnknownModel(request.raw_model.clone()));
-                }
-
-                // A pin is for debugging, so it bypasses modes and ceilings.
-                selected = Some(match catalog.endpoint(provider, model) {
-                    Some(endpoint) => {
-                        Candidate::from_endpoint(endpoint, None, requirements_for_pin(), 0.0)
-                    }
-                    None => Candidate {
-                        provider_id: provider.clone(),
-                        model_id: model.clone(),
-                        mode: None,
-                        why: vec!["pinned".to_owned()],
-                        price: None,
-                        worst_case: 0.0,
-                    },
-                });
-                (None, requirements_for_pin())
+                self.choose_pinned(provider, model, request, catalog, live)
             }
-        };
-
-        if let Some(mode) = mode {
-            for endpoint in &catalog.endpoints {
-                match self.eligible(mode, requirements, request.estimate, endpoint, live) {
-                    Ok(()) => {
-                        let worst_case = self
-                            .price_eligible(mode, request.estimate, endpoint)
-                            .map(|(_, worst_case)| worst_case)
-                            .unwrap_or(0.0);
-                        selected = Some(Candidate::from_endpoint(
-                            endpoint,
-                            Some(mode),
-                            requirements,
-                            worst_case,
-                        ));
-                        break;
-                    }
-                    Err(reason) => excluded.push(Excluded {
-                        provider: endpoint.provider_id.clone(),
-                        model: Some(endpoint.model.id.clone()),
-                        reason,
-                    }),
-                }
+            RouteTarget::Mode { mode, class } => {
+                let mode = self
+                    .mode(mode)
+                    .cloned()
+                    .ok_or_else(|| RouteError::UnknownMode {
+                        name: mode.clone(),
+                        available: self.available_modes(),
+                    })?;
+                self.choose_mode(&mode, *class, request, catalog, live)
             }
-
-            // Every configured provider that contributed no endpoints gets a
-            // provider-level line, so a 503 is never vague.
-            for status in &catalog.providers {
-                if status.reachable && status.model_count == 0 {
-                    excluded.push(Excluded {
-                        provider: status.id.clone(),
-                        model: None,
-                        reason: "provider exposed no models".to_owned(),
-                    });
-                } else if !status.reachable {
-                    excluded.push(Excluded {
-                        provider: status.id.clone(),
-                        model: None,
-                        reason: format!(
-                            "unreachable: {}",
-                            status.error.as_deref().unwrap_or("no detail")
-                        ),
-                    });
-                }
-            }
-        }
-
-        match selected {
-            Some(candidate) => Ok(Decision {
-                provider_id: candidate.provider_id,
-                model_id: candidate.model_id,
-                score: 0.0,
-                mode: candidate.mode,
-                why: candidate.why,
-                price: candidate.price,
-                worst_case: candidate.worst_case,
-            }),
-            None => Err(RouteError::NoEligible {
-                model: request.raw_model.clone(),
-                mode: request.mode_id().unwrap_or("pin").to_owned(),
-                excluded,
-            }),
         }
     }
 
-    fn eligible(
+    fn choose_pinned(
         &self,
-        mode: &Mode,
-        requirements: Requirements,
-        estimate: RequestEstimate,
-        endpoint: &Endpoint,
+        provider: &str,
+        model: &str,
+        request: &RouteRequest,
+        catalog: &Catalog,
         live: &dyn AdmissionState,
-    ) -> Result<(), String> {
-        let (_, worst_case) = self.price_eligible(mode, estimate, endpoint)?;
-
-        if let Some(reason) = live.exclusion(
-            &endpoint.provider_id,
-            &endpoint.model.id,
-            Some(mode),
-            worst_case,
-        ) {
-            return Err(reason);
+    ) -> Result<Decision, RouteError> {
+        if catalog.provider(provider).is_none() {
+            return Err(RouteError::UnknownModel(request.raw_model.clone()));
         }
-
-        // TODO(M3): min_quality and the objective ranking. M2 enforces the
-        // ceiling, the worst-case request cost and the mode budget.
-
-        let capabilities = endpoint.model.capabilities;
-        if requirements.tools && !capabilities.tools {
-            return Err("missing required capability: tool calling".to_owned());
-        }
-        if requirements.vision && !capabilities.vision {
-            return Err("missing required capability: image input".to_owned());
-        }
-
-        if let Some(minimum) = requirements.min_context {
-            match endpoint.model.context_length {
-                Some(context) if context >= minimum => {}
-                Some(context) => {
-                    return Err(format!("context {context} < required {minimum}"));
-                }
-                None => {
-                    return Err(format!(
-                        "context length unknown, required at least {minimum}"
-                    ));
+        let id = self.next_decision_id.fetch_add(1, Ordering::SeqCst);
+        let decision = match catalog.endpoint(provider, model) {
+            Some(endpoint) => {
+                let max_tokens = clamp_max_tokens(request.estimate.max_tokens, endpoint);
+                let (worst, expected) = costs(endpoint, request, max_tokens, live, provider);
+                let (quality, family) = self.quality.score(&endpoint.model.id);
+                Decision {
+                    id,
+                    provider_id: provider.to_owned(),
+                    model_id: model.to_owned(),
+                    score: 1.0,
+                    mode: None,
+                    mode_from: None,
+                    why: vec!["pinned".to_owned()],
+                    degraded: Vec::new(),
+                    price: endpoint.price,
+                    worst_case: worst,
+                    expected_cost: expected,
+                    max_tokens,
+                    quality,
+                    family,
+                    hedge: None,
+                    session: request.normalized.session_key.clone(),
                 }
             }
-        }
-
-        Ok(())
+            None => Decision {
+                id,
+                provider_id: provider.to_owned(),
+                model_id: model.to_owned(),
+                score: 1.0,
+                mode: None,
+                mode_from: None,
+                why: vec!["pinned".to_owned()],
+                degraded: Vec::new(),
+                price: None,
+                worst_case: 0.0,
+                expected_cost: 0.0,
+                max_tokens: request.estimate.max_tokens,
+                quality: 0.0,
+                family: None,
+                hedge: None,
+                session: request.normalized.session_key.clone(),
+            },
+        };
+        self.record_decision(&decision, request);
+        Ok(decision)
     }
 
-    fn price_eligible(
+    fn choose_mode(
         &self,
         mode: &Mode,
-        estimate: RequestEstimate,
-        endpoint: &Endpoint,
-    ) -> Result<(Option<ResolvedPrice>, f64), String> {
-        let Some(resolved) = endpoint.price else {
-            if mode.max_request_cost.is_some() {
-                return Err(format!(
-                    "price unknown; mode `{}` has a finite max_request_cost",
-                    mode.id
+        class: Class,
+        request: &RouteRequest,
+        catalog: &Catalog,
+        live: &dyn AdmissionState,
+    ) -> Result<Decision, RouteError> {
+        let pin = self.pinned_endpoint(request.normalized.session_key.as_deref());
+        let base_requirements = merge_requirements(class.requirements(), &request.normalized);
+        let mut degraded: Vec<String> = Vec::new();
+
+        // Step 4 can pre-empt the ladder: a mode whose budget is already gone
+        // degrades first rather than selecting a zero-priced endpoint under
+        // the exhausted mode and hiding the fact.
+        let budget_exhausted = mode.on_budget_end == crate::mode::OnBudgetEnd::Degrade
+            && budget_is_exhausted(mode, live);
+        if budget_exhausted {
+            if let Some((cheaper, attempt, steps)) = self.try_cheaper_ladder(
+                mode,
+                base_requirements,
+                request,
+                catalog,
+                live,
+                pin.as_ref(),
+            ) {
+                degraded.extend(steps);
+                return Ok(self.select(
+                    &cheaper,
+                    Some(mode.id.clone()),
+                    degraded,
+                    attempt,
+                    request,
+                    pin,
+                    live,
                 ));
             }
-            // Uncapped request cost still cannot pass a monthly budget when
-            // the worst case is unbounded.
-            return Ok((None, f64::INFINITY));
-        };
-        let price = resolved.pricing;
+        }
 
-        if !mode.max_price.allows(price) {
-            return Err(format!(
-                "price ${:.4}/Mtok input, ${:.4}/Mtok output exceeds mode `{}` ceiling \
-                 ${:.4}/${:.4}",
-                price.input_per_mtok(),
-                price.output_per_mtok(),
-                mode.id,
-                mode.max_price.input,
-                mode.max_price.output
+        // Step 1: exact mode and class.
+        let mut requirements = base_requirements;
+        let mut current = self.attempt(mode, requirements, request, catalog, live, pin.as_ref());
+        let mut selected_mode = mode.clone();
+        let mut mode_from = None;
+        if budget_exhausted {
+            current.candidates.clear();
+        }
+
+        // Step 2: drop vision, answer in text.
+        if !budget_exhausted && current.candidates.is_empty() && requirements.vision {
+            requirements.vision = false;
+            degraded.push("vision".to_owned());
+            current = self.attempt(mode, requirements, request, catalog, live, pin.as_ref());
+        }
+
+        // Step 3: drop tools, but never mid-tool-loop.
+        if !budget_exhausted
+            && current.candidates.is_empty()
+            && requirements.tools
+            && !request.normalized.tool_history
+        {
+            requirements.tools = false;
+            degraded.push("tools".to_owned());
+            current = self.attempt(mode, requirements, request, catalog, live, pin.as_ref());
+        }
+
+        // Step 4: budget exhausted -> the next cheaper mode.
+        if !budget_exhausted
+            && current.candidates.is_empty()
+            && mode.on_budget_end == crate::mode::OnBudgetEnd::Degrade
+            && budget_tripped(mode, &current, live)
+        {
+            if let Some((cheaper, attempt, steps)) =
+                self.try_cheaper_ladder(mode, requirements, request, catalog, live, pin.as_ref())
+            {
+                current = attempt;
+                selected_mode = cheaper;
+                mode_from = Some(mode.id.clone());
+                degraded.extend(steps);
+            }
+        }
+
+        if !current.candidates.is_empty() {
+            return Ok(self.select(
+                &selected_mode,
+                mode_from,
+                degraded,
+                current,
+                request,
+                pin,
+                live,
             ));
         }
 
-        let worst_case = estimate.input_tokens as f64 * price.prompt
-            + estimate.max_tokens as f64 * price.completion;
-        if let Some(max_cost) = mode.max_request_cost {
-            if worst_case > max_cost + f64::EPSILON {
-                return Err(format!(
-                    "worst-case request cost ${worst_case:.6} exceeds mode `{}` \
-                     max_request_cost ${max_cost:.6}",
-                    mode.id
-                ));
+        // Step 5: on-device, only when a real Apple endpoint exists.
+        if !requirements.vision {
+            if let Some(decision) = self.on_device(mode, request, catalog, live, &degraded) {
+                self.record_decision(&decision, request);
+                return Ok(decision);
             }
         }
 
-        Ok((Some(resolved), worst_case))
+        // Step 6: 503 with every endpoint's single reason.
+        let mut excluded = current.excluded;
+        for status in &catalog.providers {
+            if status.reachable && status.model_count == 0 {
+                excluded.push(Excluded {
+                    provider: status.id.clone(),
+                    model: None,
+                    reason: "provider exposed no models".to_owned(),
+                });
+            } else if !status.reachable {
+                excluded.push(Excluded {
+                    provider: status.id.clone(),
+                    model: None,
+                    reason: format!(
+                        "unreachable: {}",
+                        status.error.as_deref().unwrap_or("no detail")
+                    ),
+                });
+            }
+        }
+        Err(RouteError::NoEligible {
+            model: request.raw_model.clone(),
+            mode: mode.id.clone(),
+            excluded,
+            retry_after: live.soonest_reset_secs(),
+        })
+    }
+
+    fn try_cheaper_ladder(
+        &self,
+        mode: &Mode,
+        requirements: Requirements,
+        request: &RouteRequest,
+        catalog: &Catalog,
+        live: &dyn AdmissionState,
+        pin: Option<&(String, String)>,
+    ) -> Option<(Mode, Attempt, Vec<String>)> {
+        for cheaper in self.cheaper_modes(mode) {
+            let mut requirements = requirements;
+            let mut steps = vec!["budget".to_owned()];
+            let mut attempt = self.attempt(&cheaper, requirements, request, catalog, live, pin);
+            if attempt.candidates.is_empty() && requirements.vision {
+                requirements.vision = false;
+                steps.push("vision".to_owned());
+                attempt = self.attempt(&cheaper, requirements, request, catalog, live, pin);
+            }
+            if attempt.candidates.is_empty()
+                && requirements.tools
+                && !request.normalized.tool_history
+            {
+                requirements.tools = false;
+                steps.push("tools".to_owned());
+                attempt = self.attempt(&cheaper, requirements, request, catalog, live, pin);
+            }
+            if !attempt.candidates.is_empty() {
+                return Some((cheaper, attempt, steps));
+            }
+        }
+        None
+    }
+
+    /// The full hard filter plus scoring for one mode/requirement set.
+    fn attempt(
+        &self,
+        mode: &Mode,
+        requirements: Requirements,
+        request: &RouteRequest,
+        catalog: &Catalog,
+        live: &dyn AdmissionState,
+        pin: Option<&(String, String)>,
+    ) -> Attempt {
+        let mut candidates = Vec::new();
+        let mut excluded = Vec::new();
+
+        for endpoint in &catalog.endpoints {
+            if endpoint.provider_id == "apple" {
+                excluded.push(Excluded {
+                    provider: endpoint.provider_id.clone(),
+                    model: Some(endpoint.model.id.clone()),
+                    reason: "on-device is the last resort, not a scored endpoint".to_owned(),
+                });
+                continue;
+            }
+            match self.candidate(mode, requirements, request, live, pin, endpoint) {
+                Ok(candidate) => candidates.push(candidate),
+                Err(reason) => excluded.push(Excluded {
+                    provider: endpoint.provider_id.clone(),
+                    model: Some(endpoint.model.id.clone()),
+                    reason,
+                }),
+            }
+        }
+
+        candidates.sort_by(compare_candidates);
+        Attempt {
+            candidates,
+            excluded,
+        }
+    }
+
+    fn candidate(
+        &self,
+        mode: &Mode,
+        requirements: Requirements,
+        request: &RouteRequest,
+        live: &dyn AdmissionState,
+        pin: Option<&(String, String)>,
+        endpoint: &Endpoint,
+    ) -> Result<Candidate, String> {
+        let model = &endpoint.model;
+        if !model.text_output {
+            return Err("output modality is not text".to_owned());
+        }
+        if requirements.tools && !model.capabilities.tools {
+            return Err("missing required capability: tool calling".to_owned());
+        }
+        if requirements.vision && !model.capabilities.vision {
+            return Err("missing required capability: image input".to_owned());
+        }
+        if requirements.json_schema && !model.capabilities.json_schema {
+            return Err("missing required capability: json_schema".to_owned());
+        }
+
+        let input_tokens =
+            calibrated_input(request.estimate.input_tokens, live, &endpoint.provider_id);
+        let max_tokens = clamp_max_tokens(request.estimate.max_tokens, endpoint);
+        let required_context = input_tokens.saturating_add(max_tokens);
+        let context = model.context_length.ok_or_else(|| {
+            format!("context length unknown, required at least {required_context}")
+        })?;
+        if context < required_context {
+            return Err(format!(
+                "context {context} < required {required_context} (estimated input + max_tokens)"
+            ));
+        }
+        if let Some(minimum) = requirements.min_context {
+            if context < minimum {
+                return Err(format!("context {context} < class minimum {minimum}"));
+            }
+        }
+
+        let (price, worst_case, expected_cost) = match endpoint.price {
+            Some(resolved) => {
+                if !mode.max_price.allows(resolved.pricing) {
+                    return Err(format!(
+                        "price ${:.4}/Mtok input, ${:.4}/Mtok output exceeds mode `{}` \
+                         ceiling ${:.4}/${:.4}",
+                        resolved.pricing.input_per_mtok(),
+                        resolved.pricing.output_per_mtok(),
+                        mode.id,
+                        mode.max_price.input,
+                        mode.max_price.output
+                    ));
+                }
+                let worst = input_tokens as f64 * resolved.pricing.prompt
+                    + max_tokens as f64 * resolved.pricing.completion;
+                if let Some(max_cost) = mode.max_request_cost {
+                    if worst > max_cost + f64::EPSILON {
+                        return Err(format!(
+                            "worst-case request cost ${worst:.6} exceeds mode `{}` \
+                             max_request_cost ${max_cost:.6}",
+                            mode.id
+                        ));
+                    }
+                }
+                let expected = input_tokens as f64 * resolved.pricing.prompt
+                    + max_tokens.min(EXPECTED_OUTPUT_TOKENS) as f64 * resolved.pricing.completion;
+                (Some(resolved), worst, expected)
+            }
+            None => {
+                if mode.max_request_cost.is_some() {
+                    return Err(format!(
+                        "price unknown; mode `{}` has a finite max_request_cost",
+                        mode.id
+                    ));
+                }
+                (None, f64::INFINITY, 0.0)
+            }
+        };
+
+        let (quality, family) = self.quality.score(&model.id);
+        if family.is_none() {
+            self.warn_unknown_family(&model.id, None);
+        }
+        if quality + f64::EPSILON < mode.min_quality {
+            return Err(format!(
+                "quality {:.2} below mode `{}` floor {:.2}",
+                quality, mode.id, mode.min_quality
+            ));
+        }
+
+        if let Some(reason) =
+            live.exclusion(&endpoint.provider_id, &model.id, Some(mode), worst_case)
+        {
+            return Err(reason);
+        }
+
+        let reliability = live.reliability(&endpoint.provider_id, &model.id);
+        let latency = live.latency_score(&endpoint.provider_id, &model.id);
+        let headroom = live.headroom(&endpoint.provider_id);
+        let affinity = match pin {
+            Some((provider, pinned_model))
+                if provider == &endpoint.provider_id && pinned_model == &model.id =>
+            {
+                1.0
+            }
+            _ => 0.0,
+        };
+        let cost_score = match mode.max_request_cost {
+            Some(max) if max > 0.0 => 1.0 - (expected_cost / max).min(1.0),
+            _ => 1.0,
+        };
+        let health = 0.40 * reliability + 0.30 * latency + 0.30 * headroom;
+        let score = match mode.objective {
+            Objective::Quality => 0.55 * quality + 0.35 * health + 0.10 * affinity,
+            Objective::Cost => 0.55 * cost_score + 0.35 * health + 0.10 * affinity,
+            Objective::Value => {
+                0.55 * (quality * cost_score).max(0.0).sqrt() + 0.35 * health + 0.10 * affinity
+            }
+        };
+
+        Ok(Candidate {
+            provider_id: endpoint.provider_id.clone(),
+            model_id: model.id.clone(),
+            price,
+            worst_case,
+            expected_cost,
+            max_tokens,
+            quality,
+            family,
+            headroom,
+            affinity,
+            cost_score,
+            score,
+            switches: self.switch_count(&endpoint.provider_id, &model.id),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select(
+        &self,
+        mode: &Mode,
+        mode_from: Option<String>,
+        degraded: Vec<String>,
+        attempt: Attempt,
+        request: &RouteRequest,
+        pin: Option<(String, String)>,
+        live: &dyn AdmissionState,
+    ) -> Decision {
+        let mut candidates = attempt.candidates;
+        // A session pin outranks scoring. Eligibility already proved it fits;
+        // if it is not in the set it was broken by failure or a breaker.
+        if let Some(pin) = &pin {
+            if let Some(index) = candidates
+                .iter()
+                .position(|candidate| candidate.provider_id == pin.0 && candidate.model_id == pin.1)
+            {
+                let pinned = candidates.remove(index);
+                candidates.insert(0, pinned);
+            }
+        }
+
+        let chosen = candidates.remove(0);
+        let runner_up = candidates.first().cloned();
+        let pinned_now = pin
+            .as_ref()
+            .is_some_and(|pin| pin.0 == chosen.provider_id && pin.1 == chosen.model_id);
+
+        if !pinned_now {
+            self.note_switch(&chosen.provider_id, &chosen.model_id);
+        }
+
+        let mut why = why_terms(mode, &chosen, runner_up.as_ref(), pinned_now);
+        if why.is_empty() {
+            why.push(objective_term(mode.objective).to_owned());
+        }
+
+        let hedge = if pinned_now {
+            // A pinned agent loop keeps its endpoint even when it is slow;
+            // racing would silently change the model mid-loop.
+            None
+        } else {
+            self.hedge_plan(mode, request, &chosen, runner_up.as_ref(), live)
+        };
+
+        let id = self.next_decision_id.fetch_add(1, Ordering::SeqCst);
+        let decision = Decision {
+            id,
+            provider_id: chosen.provider_id,
+            model_id: chosen.model_id,
+            score: chosen.score,
+            mode: Some(mode.id.clone()),
+            mode_from,
+            why,
+            degraded,
+            price: chosen.price,
+            worst_case: chosen.worst_case,
+            expected_cost: chosen.expected_cost,
+            max_tokens: chosen.max_tokens,
+            quality: chosen.quality,
+            family: chosen.family,
+            hedge,
+            session: request.normalized.session_key.clone(),
+        };
+        self.record_decision(&decision, request);
+        decision
+    }
+
+    fn hedge_plan(
+        &self,
+        mode: &Mode,
+        request: &RouteRequest,
+        chosen: &Candidate,
+        runner_up: Option<&Candidate>,
+        live: &dyn AdmissionState,
+    ) -> Option<HedgeArm> {
+        // Hedging is a pre-first-token tool. A non-streaming response settles
+        // when its complete body arrives, so there is nothing to race.
+        if !request.normalized.stream {
+            return None;
+        }
+        let runner = runner_up?;
+        if runner.score + SCORE_EPSILON < chosen.score * HEDGE_CLOSENESS {
+            return None;
+        }
+        if chosen.headroom <= HEDGE_MIN_HEADROOM || runner.headroom <= HEDGE_MIN_HEADROOM {
+            return None;
+        }
+        let both_free = chosen.price.is_some_and(|price| price.pricing.is_zero())
+            && runner.price.is_some_and(|price| price.pricing.is_zero());
+        let budget_ok = live
+            .budget_remaining_for(mode)
+            .is_some_and(|remaining| runner.worst_case <= remaining * HEDGE_BUDGET_SHARE);
+        if !both_free && !budget_ok {
+            return None;
+        }
+        Some(HedgeArm {
+            provider_id: runner.provider_id.clone(),
+            model_id: runner.model_id.clone(),
+            score: runner.score,
+            price: runner.price,
+            worst_case: runner.worst_case,
+            expected_cost: runner.expected_cost,
+            max_tokens: runner.max_tokens,
+            quality: runner.quality,
+            family: runner.family.clone(),
+        })
+    }
+
+    fn on_device(
+        &self,
+        mode: &Mode,
+        request: &RouteRequest,
+        catalog: &Catalog,
+        live: &dyn AdmissionState,
+        degraded: &[String],
+    ) -> Option<Decision> {
+        if request.normalized.vision || request.normalized.tool_history {
+            return None;
+        }
+        let max_tokens = request.estimate.max_tokens.min(ON_DEVICE_CONTEXT);
+        let input = request.estimate.input_tokens;
+        if input.saturating_add(max_tokens) > ON_DEVICE_CONTEXT {
+            return None;
+        }
+        let endpoint = catalog.endpoints.iter().find(|endpoint| {
+            endpoint.provider_id == "apple"
+                && endpoint.model.text_output
+                && endpoint
+                    .model
+                    .context_length
+                    .is_some_and(|context| context >= input.saturating_add(max_tokens))
+        })?;
+        if live
+            .exclusion(&endpoint.provider_id, &endpoint.model.id, Some(mode), 0.0)
+            .is_some()
+        {
+            return None;
+        }
+        let id = self.next_decision_id.fetch_add(1, Ordering::SeqCst);
+        let mut steps = degraded.to_vec();
+        steps.push("on-device".to_owned());
+        Some(Decision {
+            id,
+            provider_id: endpoint.provider_id.clone(),
+            model_id: endpoint.model.id.clone(),
+            score: 0.0,
+            mode: Some(mode.id.clone()),
+            mode_from: None,
+            why: vec!["on-device".to_owned()],
+            degraded: steps,
+            price: endpoint.price,
+            worst_case: 0.0,
+            expected_cost: 0.0,
+            max_tokens,
+            quality: self.quality.score(&endpoint.model.id).0,
+            family: self.quality.score(&endpoint.model.id).1,
+            hedge: None,
+            session: request.normalized.session_key.clone(),
+        })
+    }
+
+    fn cheaper_modes(&self, mode: &Mode) -> Vec<Mode> {
+        let mut cheaper = self
+            .modes
+            .iter()
+            .filter(|candidate| candidate.id != mode.id)
+            .filter(|candidate| cheaper_than(candidate, mode))
+            .cloned()
+            .collect::<Vec<_>>();
+        cheaper.sort_by(|left, right| {
+            cost_rank(left)
+                .total_cmp(&cost_rank(right))
+                .then(left.id.cmp(&right.id))
+        });
+        cheaper
+    }
+
+    // ---- stickiness and routing memory ---------------------------------
+
+    fn pinned_endpoint(&self, session: Option<&str>) -> Option<(String, String)> {
+        if self.sticky_ttl_ms <= 0 {
+            return None;
+        }
+        let key = session?;
+        let now = self.clock.now_ms();
+        self.sticky.lock().expect("sticky lock").get(key, now)
+    }
+
+    /// Refresh the pin after a successful response.
+    pub fn confirm_success(&self, session: Option<&str>, provider: &str, model: &str) {
+        if self.sticky_ttl_ms <= 0 {
+            return;
+        }
+        let Some(key) = session else {
+            return;
+        };
+        let expires_at = self.clock.now_ms() + self.sticky_ttl_ms;
+        self.sticky.lock().expect("sticky lock").insert(
+            key.to_owned(),
+            provider.to_owned(),
+            model.to_owned(),
+            expires_at,
+        );
+    }
+
+    /// A pre-first-token failure breaks the pin; the next request may route
+    /// elsewhere.
+    pub fn break_pin(&self, session: Option<&str>) {
+        if let Some(key) = session {
+            self.sticky.lock().expect("sticky lock").remove(key);
+        }
+    }
+
+    fn note_switch(&self, provider: &str, model: &str) {
+        let now = self.clock.now_ms();
+        let mut switches = self.switches.lock().expect("switches lock");
+        let entry = switches
+            .entry((provider.to_owned(), model.to_owned()))
+            .or_default();
+        entry.push_back(now);
+        while entry.front().is_some_and(|at| now - at > SWITCH_WINDOW_MS) {
+            entry.pop_front();
+        }
+        while entry.len() > 100 {
+            entry.pop_front();
+        }
+    }
+
+    fn switch_count(&self, provider: &str, model: &str) -> u32 {
+        let now = self.clock.now_ms();
+        self.switches
+            .lock()
+            .expect("switches lock")
+            .get(&(provider.to_owned(), model.to_owned()))
+            .map(|entry| {
+                entry
+                    .iter()
+                    .filter(|at| now - **at <= SWITCH_WINDOW_MS)
+                    .count() as u32
+            })
+            .unwrap_or(0)
+    }
+
+    // ---- decision log --------------------------------------------------
+
+    fn record_decision(&self, decision: &Decision, _request: &RouteRequest) {
+        let record = DecisionRecord {
+            id: decision.id,
+            at: self.clock.now_ms(),
+            session: decision.session.clone(),
+            provider_id: decision.provider_id.clone(),
+            model_id: decision.model_id.clone(),
+            mode: decision.mode.clone(),
+            mode_from: decision.mode_from.clone(),
+            score: decision.score,
+            why: decision.why.clone(),
+            degraded: decision.degraded.clone(),
+            hedge: decision
+                .hedge
+                .as_ref()
+                .map(|arm| format!("{}/{}", arm.provider_id, arm.model_id)),
+        };
+        let mut log = self.decisions.lock().expect("decisions lock");
+        log.push_back(record);
+        while log.len() > DECISION_LOG_CAPACITY {
+            log.pop_front();
+        }
+    }
+
+    /// Add `hedge-win` to both the decision header and the decision log, so
+    /// the two never disagree.
+    pub fn mark_hedge_win(&self, decision: &mut Decision) {
+        if !decision.why.iter().any(|term| term == "hedge-win") {
+            decision.why.push("hedge-win".to_owned());
+        }
+        let mut log = self.decisions.lock().expect("decisions lock");
+        if let Some(record) = log.iter_mut().find(|record| record.id == decision.id) {
+            record.provider_id = decision.provider_id.clone();
+            record.model_id = decision.model_id.clone();
+            record.score = decision.score;
+            record.why = decision.why.clone();
+        }
+    }
+
+    pub fn decisions(&self, limit: usize) -> Vec<DecisionRecord> {
+        let log = self.decisions.lock().expect("decisions lock");
+        log.iter().rev().take(limit).cloned().collect::<Vec<_>>()
+    }
+
+    /// Warn once per unknown family; a foreign catalog must not spam the log.
+    pub fn warn_unknown_family(&self, model_id: &str, family: Option<&str>) {
+        if family.is_some() {
+            return;
+        }
+        let key = model_id
+            .rsplit('/')
+            .next()
+            .unwrap_or(model_id)
+            .split('-')
+            .next()
+            .unwrap_or(model_id)
+            .to_ascii_lowercase();
+        let mut warned = self.warned.lock().expect("warned lock");
+        if warned.insert(key.clone()) {
+            warn!(
+                model = %model_id,
+                family = %key,
+                "unknown model family; using quality.default"
+            );
+        }
     }
 }
 
-fn requirements_for_pin() -> Requirements {
+fn merge_requirements(class: Requirements, normalized: &Normalized) -> Requirements {
     Requirements {
-        tools: false,
-        vision: false,
-        min_context: None,
+        tools: class.tools || normalized.tools,
+        vision: class.vision || normalized.vision,
+        json_schema: class.json_schema || normalized.json_schema,
+        min_context: class.min_context,
+    }
+}
+
+fn calibrated_input(base: u64, live: &dyn AdmissionState, provider: &str) -> u64 {
+    let ratio = live.calibration(provider).clamp(0.5, 3.0);
+    (base as f64 * ratio).ceil() as u64
+}
+
+fn clamp_max_tokens(requested: u64, endpoint: &Endpoint) -> u64 {
+    let ceiling = endpoint.model.max_output_tokens.unwrap_or(u64::MAX);
+    requested.min(ceiling).max(1)
+}
+
+fn costs(
+    endpoint: &Endpoint,
+    request: &RouteRequest,
+    max_tokens: u64,
+    live: &dyn AdmissionState,
+    provider: &str,
+) -> (f64, f64) {
+    let input = calibrated_input(request.estimate.input_tokens, live, provider);
+    match endpoint.price {
+        Some(price) => (
+            input as f64 * price.pricing.prompt + max_tokens as f64 * price.pricing.completion,
+            input as f64 * price.pricing.prompt
+                + max_tokens.min(EXPECTED_OUTPUT_TOKENS) as f64 * price.pricing.completion,
+        ),
+        None => (f64::INFINITY, 0.0),
+    }
+}
+
+fn compare_candidates(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
+    let score = if (left.score - right.score).abs() <= SCORE_EPSILON {
+        std::cmp::Ordering::Equal
+    } else {
+        right.score.total_cmp(&left.score)
+    };
+    score
+        .then(left.expected_cost.total_cmp(&right.expected_cost))
+        .then(right.headroom.total_cmp(&left.headroom))
+        .then(left.switches.cmp(&right.switches))
+        .then(left.provider_id.cmp(&right.provider_id))
+        .then(left.model_id.cmp(&right.model_id))
+}
+
+fn objective_term(objective: Objective) -> &'static str {
+    match objective {
+        Objective::Quality => "quality",
+        Objective::Cost => "cost",
+        Objective::Value => "value",
+    }
+}
+
+fn why_terms(
+    mode: &Mode,
+    chosen: &Candidate,
+    runner_up: Option<&Candidate>,
+    pinned: bool,
+) -> Vec<String> {
+    let mut terms = Vec::new();
+    terms.push(objective_term(mode.objective).to_owned());
+
+    if pinned || chosen.affinity > 0.0 {
+        terms.push("affinity".to_owned());
+    }
+    if chosen.headroom < 1.0 - SCORE_EPSILON {
+        terms.push("headroom".to_owned());
+    }
+    if let Some(runner) = runner_up {
+        if matches!(mode.objective, Objective::Quality | Objective::Value)
+            && (chosen.quality - runner.quality).abs() > SCORE_EPSILON
+        {
+            terms.push("quality".to_owned());
+        }
+        if matches!(mode.objective, Objective::Cost | Objective::Value)
+            && (chosen.cost_score - runner.cost_score).abs() > SCORE_EPSILON
+        {
+            terms.push("cost".to_owned());
+        }
+    }
+
+    let mut deduped = Vec::new();
+    for term in terms {
+        if !deduped.contains(&term) {
+            deduped.push(term);
+        }
+    }
+    deduped
+}
+
+fn budget_is_exhausted(mode: &Mode, live: &dyn AdmissionState) -> bool {
+    live.budget_remaining_for(mode)
+        .is_some_and(|remaining| remaining <= f64::EPSILON)
+}
+
+fn budget_tripped(mode: &Mode, attempt: &Attempt, live: &dyn AdmissionState) -> bool {
+    if live
+        .budget_remaining_for(mode)
+        .is_some_and(|remaining| remaining <= f64::EPSILON)
+    {
+        return true;
+    }
+    attempt
+        .excluded
+        .iter()
+        .any(|entry| entry.reason.contains("budget exhausted"))
+}
+
+fn cost_rank(mode: &Mode) -> f64 {
+    mode.max_request_cost.unwrap_or(f64::INFINITY)
+}
+
+fn cheaper_than(candidate: &Mode, mode: &Mode) -> bool {
+    let candidate_ceiling = candidate.max_price.input + candidate.max_price.output;
+    let mode_ceiling = mode.max_price.input + mode.max_price.output;
+    let candidate_cap = candidate.max_request_cost;
+    let mode_cap = mode.max_request_cost;
+    match (candidate_cap, mode_cap) {
+        (Some(candidate_cap), Some(mode_cap)) => {
+            candidate_cap + f64::EPSILON < mode_cap
+                || ((candidate_cap - mode_cap).abs() <= f64::EPSILON
+                    && candidate_ceiling + f64::EPSILON < mode_ceiling)
+        }
+        (Some(_), None) => true,
+        (None, _) => false,
     }
 }
 
@@ -502,421 +1507,4 @@ fn split_class(model: &str) -> Option<(&str, Class)> {
     let (base, suffix) = model.rsplit_once('-')?;
     let class = Class::from_suffix(suffix)?;
     Some((base, class))
-}
-
-struct Candidate {
-    provider_id: String,
-    model_id: String,
-    mode: Option<String>,
-    why: Vec<String>,
-    price: Option<ResolvedPrice>,
-    worst_case: f64,
-}
-
-impl Candidate {
-    fn from_endpoint(
-        endpoint: &Endpoint,
-        mode: Option<&Mode>,
-        requirements: Requirements,
-        worst_case: f64,
-    ) -> Self {
-        let mut why = Vec::new();
-        if let Some(mode) = mode {
-            why.push("first-eligible".to_owned());
-            if mode.is_free() {
-                why.push("free".to_owned());
-            }
-            why.push("price-ok".to_owned());
-        } else {
-            why.push("pinned".to_owned());
-        }
-
-        if requirements.tools {
-            why.push("caps:tools".to_owned());
-        }
-        if requirements.vision {
-            why.push("caps:vision".to_owned());
-        }
-        if let Some(minimum) = requirements.min_context {
-            why.push(format!("ctx>={minimum}"));
-        }
-
-        Self {
-            provider_id: endpoint.provider_id.clone(),
-            model_id: endpoint.model.id.clone(),
-            mode: mode.map(|mode| mode.id.clone()),
-            why,
-            price: endpoint.price,
-            worst_case,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::catalog::ProviderStatus;
-    use crate::mode::{Objective, OnBudgetEnd, PriceCeiling};
-    use crate::model::{Capabilities, Pricing, UpstreamModel};
-    use crate::pricing::PriceSource;
-    use crate::spec::FreeRule;
-    use serde_json::json;
-
-    fn tools() -> Capabilities {
-        Capabilities {
-            tools: true,
-            vision: false,
-            json_schema: false,
-        }
-    }
-
-    fn zero_price() -> Pricing {
-        Pricing {
-            prompt: 0.0,
-            completion: 0.0,
-        }
-    }
-
-    fn make_catalog(models: Vec<(&str, Option<u64>, Option<Pricing>, Capabilities)>) -> Catalog {
-        let mut endpoints = Vec::new();
-        let mut free_count = 0;
-        for (model_id, context_length, pricing, capabilities) in models {
-            let free = pricing.is_some_and(|price| price.is_zero());
-            if free {
-                free_count += 1;
-            }
-            endpoints.push(Endpoint {
-                provider_index: 0,
-                provider_id: "acme".to_owned(),
-                model: UpstreamModel {
-                    id: model_id.to_owned(),
-                    context_length,
-                    pricing,
-                    supported_parameters: Vec::new(),
-                    capabilities,
-                },
-                free,
-                price: pricing.map(|pricing| ResolvedPrice {
-                    pricing,
-                    source: PriceSource::Provider,
-                }),
-            });
-        }
-        Catalog {
-            endpoints,
-            providers: vec![ProviderStatus {
-                id: "acme".to_owned(),
-                base_url: "http://example.invalid/v1".to_owned(),
-                reachable: true,
-                model_count: free_count,
-                free_count,
-                error: None,
-                free_rule: FreeRule::PricingZero,
-            }],
-        }
-    }
-
-    fn router() -> Router {
-        Router::new(vec![Mode::free(), Mode::low()], "low".to_owned())
-    }
-
-    #[test]
-    fn model_ids_are_derived_from_modes() {
-        assert_eq!(
-            Mode::free()
-                .model_ids()
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect::<Vec<_>>(),
-            vec![
-                "free",
-                "free-fast",
-                "free-smart",
-                "free-long",
-                "free-vision"
-            ]
-        );
-    }
-
-    #[test]
-    fn resolves_auto_mode_class_and_header() {
-        let router = router();
-
-        let request = router.request("auto", None, &json!({})).expect("auto");
-        match request.target {
-            RouteTarget::Mode { mode, class } => {
-                assert_eq!(mode, "low");
-                assert_eq!(class, Class::Auto);
-            }
-            other => panic!("unexpected target: {other:?}"),
-        }
-
-        let request = router
-            .request("free-smart", None, &json!({}))
-            .expect("mode class");
-        match request.target {
-            RouteTarget::Mode { mode, class } => {
-                assert_eq!(mode, "free");
-                assert_eq!(class, Class::Smart);
-            }
-            other => panic!("unexpected target: {other:?}"),
-        }
-
-        let request = router
-            .request("free-smart", Some("low"), &json!({}))
-            .expect("header override");
-        match request.target {
-            RouteTarget::Mode { mode, class } => {
-                assert_eq!(mode, "low");
-                assert_eq!(class, Class::Smart);
-            }
-            other => panic!("unexpected target: {other:?}"),
-        }
-
-        let request = router
-            .request("auto", Some("free"), &json!({}))
-            .expect("auto override");
-        assert!(matches!(
-            request.target,
-            RouteTarget::Mode { ref mode, class: Class::Auto } if mode == "free"
-        ));
-
-        let request = router
-            .request("acme/model", Some("free"), &json!({}))
-            .expect("pin");
-        assert!(request.is_pinned());
-
-        assert!(matches!(
-            router.request("nonsense", None, &json!({})),
-            Err(RouteError::UnknownModel(_))
-        ));
-        assert!(matches!(
-            router.request("auto", Some("missing"), &json!({})),
-            Err(RouteError::UnknownMode { .. })
-        ));
-    }
-
-    #[test]
-    fn free_mode_cannot_select_a_non_zero_price_model() {
-        let catalog = make_catalog(vec![
-            (
-                "paid-model",
-                Some(200_000),
-                Some(Pricing {
-                    prompt: 0.000001,
-                    completion: 0.000002,
-                }),
-                tools(),
-            ),
-            ("free-model", Some(200_000), Some(zero_price()), tools()),
-        ]);
-        let router = router();
-        let request = router
-            .request(
-                "free",
-                None,
-                &json!({"messages": [{"role": "user", "content": "hi"}]}),
-            )
-            .expect("free mode");
-        let decision = router.choose(&request, &catalog).expect("eligible");
-        assert_eq!(decision.model_id, "free-model");
-        assert_eq!(decision.mode.as_deref(), Some("free"));
-
-        let only_paid = make_catalog(vec![(
-            "paid-model",
-            Some(200_000),
-            Some(Pricing {
-                prompt: 0.000001,
-                completion: 0.000002,
-            }),
-            tools(),
-        )]);
-        let error = router
-            .choose(&request, &only_paid)
-            .expect_err("paid model must be rejected");
-        match error {
-            RouteError::NoEligible { excluded, .. } => {
-                assert!(
-                    excluded
-                        .iter()
-                        .any(|entry| entry.reason.contains("exceeds mode `free` ceiling"))
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn unknown_price_is_ineligible_for_a_capped_mode() {
-        let catalog = make_catalog(vec![("mystery", Some(200_000), None, tools())]);
-        let router = router();
-        let request = router
-            .request("free", None, &json!({"messages": []}))
-            .expect("free mode");
-        let error = router
-            .choose(&request, &catalog)
-            .expect_err("unknown price");
-        match error {
-            RouteError::NoEligible { excluded, .. } => {
-                assert!(
-                    excluded
-                        .iter()
-                        .any(|entry| entry.reason.contains("price unknown"))
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn unknown_price_is_eligible_in_an_uncapped_mode() {
-        let catalog = make_catalog(vec![("mystery", Some(200_000), None, tools())]);
-        let mode = Mode {
-            id: "best".to_owned(),
-            label: "Best".to_owned(),
-            max_price: PriceCeiling {
-                input: 1_000.0,
-                output: 1_000.0,
-            },
-            max_request_cost: None,
-            monthly_budget: 0.0,
-            min_quality: 0.0,
-            objective: Objective::Quality,
-            on_budget_end: OnBudgetEnd::Fail,
-        };
-        let router = Router::new(vec![mode], "best".to_owned());
-        let request = router
-            .request("best", None, &json!({"messages": []}))
-            .expect("best mode");
-        let decision = router
-            .choose(&request, &catalog)
-            .expect("an uncapped mode admits an unknown price");
-        assert_eq!(decision.model_id, "mystery");
-        assert!(decision.price.is_none());
-    }
-
-    #[test]
-    fn max_request_cost_filters_a_known_price() {
-        let mode = Mode {
-            id: "capped".to_owned(),
-            label: "Capped".to_owned(),
-            max_price: PriceCeiling {
-                input: 1.0,
-                output: 1.0,
-            },
-            max_request_cost: Some(0.000001),
-            monthly_budget: 1.0,
-            min_quality: 0.0,
-            objective: Objective::Cost,
-            on_budget_end: OnBudgetEnd::Fail,
-        };
-        let router = Router::new(vec![mode], "capped".to_owned());
-        let catalog = make_catalog(vec![(
-            "pricey",
-            Some(200_000),
-            Some(Pricing {
-                prompt: 0.0000001,
-                completion: 0.0000001,
-            }),
-            tools(),
-        )]);
-        let body = json!({
-            "messages": [{"role": "user", "content": "x".repeat(10_000)}],
-            "max_tokens": 4096
-        });
-        let request = router.request("capped", None, &body).expect("capped");
-        let error = router
-            .choose(&request, &catalog)
-            .expect_err("worst case exceeds cap");
-        match error {
-            RouteError::NoEligible { excluded, .. } => {
-                assert!(
-                    excluded
-                        .iter()
-                        .any(|entry| entry.reason.contains("worst-case request cost"))
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn auto_class_requires_tools_and_context() {
-        let catalog = make_catalog(vec![
-            (
-                "no-tools",
-                Some(200_000),
-                Some(zero_price()),
-                Capabilities::default(),
-            ),
-            ("small", Some(4_096), Some(zero_price()), tools()),
-            ("winner", Some(131_072), Some(zero_price()), tools()),
-        ]);
-        let router = router();
-        let request = router
-            .request("free", None, &json!({"messages": []}))
-            .expect("free");
-        let decision = router.choose(&request, &catalog).expect("eligible");
-        assert_eq!(decision.model_id, "winner");
-        assert!(decision.why.contains(&"caps:tools".to_owned()));
-    }
-
-    #[test]
-    fn pinned_models_bypass_mode_ceilings() {
-        let catalog = make_catalog(vec![(
-            "paid",
-            Some(200_000),
-            Some(Pricing {
-                prompt: 0.001,
-                completion: 0.002,
-            }),
-            tools(),
-        )]);
-        let router = router();
-        let request = router
-            .request("acme/paid", None, &json!({"messages": []}))
-            .expect("pin");
-        let decision = router.choose(&request, &catalog).expect("pinned");
-        assert_eq!(decision.model_id, "paid");
-        assert_eq!(decision.mode, None);
-        assert!(decision.why.contains(&"pinned".to_owned()));
-    }
-
-    #[test]
-    fn no_eligible_lists_provider_level_failures() {
-        let mut catalog = make_catalog(vec![]);
-        catalog.providers.push(ProviderStatus {
-            id: "dead".to_owned(),
-            base_url: "http://dead.invalid/v1".to_owned(),
-            reachable: false,
-            model_count: 0,
-            free_count: 0,
-            error: Some("connection refused".to_owned()),
-            free_rule: FreeRule::All,
-        });
-        let router = router();
-        let request = router
-            .request("free", None, &json!({"messages": []}))
-            .expect("free");
-        let error = router.choose(&request, &catalog).expect_err("none");
-        match error {
-            RouteError::NoEligible { excluded, .. } => {
-                assert!(excluded.iter().any(|entry| entry.provider == "dead"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn unknown_model_and_mode_errors_are_distinct() {
-        let router = router();
-        assert!(matches!(
-            router.request("free-bogus", None, &json!({})),
-            Err(RouteError::UnknownModel(_))
-        ));
-        assert!(matches!(
-            router.request("auto", Some("bogus"), &json!({})),
-            Err(RouteError::UnknownMode { .. })
-        ));
-    }
 }

@@ -94,6 +94,8 @@ impl PricePreference {
 pub struct ModelsDev {
     by_provider: HashMap<String, HashMap<String, Pricing>>,
     by_model: HashMap<String, Pricing>,
+    output_limits: HashMap<String, HashMap<String, u64>>,
+    global_output_limits: HashMap<String, u64>,
 }
 
 impl ModelsDev {
@@ -117,7 +119,19 @@ impl ModelsDev {
                 continue;
             };
             let mut prices = HashMap::new();
+            let mut limits = HashMap::new();
             for (model_id, model) in models {
+                if let Some(output) = model
+                    .get("limit")
+                    .and_then(|limit| limit.get("output"))
+                    .and_then(as_u64)
+                {
+                    limits.insert(model_id.clone(), output);
+                    parsed
+                        .global_output_limits
+                        .entry(model_id.clone())
+                        .or_insert(output);
+                }
                 let Some(cost) = model.get("cost") else {
                     continue;
                 };
@@ -135,7 +149,10 @@ impl ModelsDev {
                 parsed.by_model.entry(model_id.clone()).or_insert(pricing);
             }
             if !prices.is_empty() {
-                parsed.by_provider.insert(provider_id, prices);
+                parsed.by_provider.insert(provider_id.clone(), prices);
+            }
+            if !limits.is_empty() {
+                parsed.output_limits.insert(provider_id, limits);
             }
         }
 
@@ -147,6 +164,13 @@ impl ModelsDev {
             .get(provider)
             .and_then(|models| models.get(model).copied())
             .or_else(|| self.by_model.get(model).copied())
+    }
+
+    pub fn output_limit(&self, provider: &str, model: &str) -> Option<u64> {
+        self.output_limits
+            .get(provider)
+            .and_then(|models| models.get(model).copied())
+            .or_else(|| self.global_output_limits.get(model).copied())
     }
 
     pub fn model_count(&self) -> usize {
@@ -204,6 +228,12 @@ impl PriceBook {
 
     pub fn models_dev(&self) -> Option<&Arc<ModelsDev>> {
         self.models_dev.as_ref()
+    }
+
+    pub fn output_limit(&self, provider: &str, model: &str) -> Option<u64> {
+        self.models_dev
+            .as_ref()
+            .and_then(|catalog| catalog.output_limit(provider, model))
     }
 
     pub fn overrides(&self) -> &HashMap<String, Pricing> {
@@ -283,6 +313,14 @@ impl PriceBook {
     }
 }
 
+fn as_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 fn as_f64(value: &Value) -> Option<f64> {
     match value {
         Value::Number(number) => number.as_f64(),
@@ -318,6 +356,8 @@ mod tests {
         UpstreamModel {
             id: id.to_owned(),
             context_length: Some(131_072),
+            max_output_tokens: None,
+            text_output: true,
             pricing,
             supported_parameters: Vec::new(),
             capabilities: Default::default(),
@@ -332,6 +372,7 @@ mod tests {
         let price = catalog.lookup("groq", "llama-fast").expect("groq price");
         assert!((price.prompt - 0.0000001).abs() < 1e-12);
         assert!((price.completion - 0.0000002).abs() < 1e-12);
+        assert_eq!(catalog.output_limit("acme", "dev-priced"), Some(8192));
     }
 
     #[test]

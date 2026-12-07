@@ -1,9 +1,8 @@
 //! Modes: named cost/policy envelopes selected by the model id.
 //!
-//! M1 parses and exposes modes, resolves model ids to a mode + class, and
-//! applies the cost ceilings as hard eligibility filters. Objectives, quality
-//! floors, budgets and degradation belong to M2/M3; the fields are parsed and
-//! kept so configuration does not have to change again.
+//! A mode is a named policy: cost ceiling, worst-case request cost, monthly
+//! budget, quality floor and objective. M3 resolves it to an ordered candidate
+//! set; the objectives live in [`crate::router`].
 
 use crate::model::Pricing;
 
@@ -127,36 +126,42 @@ impl Class {
             Self::Auto => Requirements {
                 tools: true,
                 vision: false,
+                json_schema: false,
                 min_context: Some(65_536),
             },
             Self::Fast => Requirements {
                 tools: false,
                 vision: false,
+                json_schema: false,
                 min_context: None,
             },
             Self::Smart => Requirements {
                 tools: true,
                 vision: false,
+                json_schema: false,
                 min_context: None,
             },
             Self::Long => Requirements {
                 tools: false,
                 vision: false,
+                json_schema: false,
                 min_context: Some(400_000),
             },
             Self::Vision => Requirements {
                 tools: false,
                 vision: true,
+                json_schema: false,
                 min_context: None,
             },
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Requirements {
     pub tools: bool,
     pub vision: bool,
+    pub json_schema: bool,
     pub min_context: Option<u64>,
 }
 
@@ -192,6 +197,24 @@ impl Mode {
         Self {
             label: "Free".to_owned(),
             ..Self::default_for("free")
+        }
+    }
+
+    /// The uncapped quality mode. `monthly_budget = 0` means "no budget cap"
+    /// in the ledger, which is what keeps unknown-price models reachable here.
+    pub fn best() -> Self {
+        Self {
+            id: "best".to_owned(),
+            label: "Best available".to_owned(),
+            max_price: PriceCeiling {
+                input: 1_000.0,
+                output: 1_000.0,
+            },
+            max_request_cost: None,
+            monthly_budget: 0.0,
+            min_quality: 0.0,
+            objective: Objective::Quality,
+            on_budget_end: OnBudgetEnd::Fail,
         }
     }
 

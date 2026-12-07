@@ -187,7 +187,7 @@ The `objectives` in [`ROUTING.md`](ROUTING.md) rank by *expected* cost; admissio
 
 ## Catalog sync
 
-Every 15 minutes, fetch each provider's model list (no tokens). Diff against the snapshot:
+Every 5 minutes at rest, 60 s for five minutes after an error burst, backing off to 15 minutes when quiet, fetch each provider's model list (no tokens). Diff against the snapshot:
 
 | Change | Effect |
 | --- | --- |

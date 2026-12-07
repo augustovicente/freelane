@@ -369,7 +369,18 @@ pub struct RuntimeState {
     /// admissions cannot all spend the same last cent.
     reserved: RwLock<HashMap<(String, String), f64>>,
     budgets: HashMap<String, f64>,
+    /// EWMA of observed latency (headers/first byte) per endpoint, in ms.
+    latency: RwLock<HashMap<(String, String), f64>>,
+    /// EWMA of `reported_prompt_tokens / estimated_input_tokens` per provider.
+    calibration: RwLock<HashMap<String, f64>>,
 }
+
+/// The latency term saturates at this target: 1 s TTFT scores 0.5.
+pub const LATENCY_TARGET_MS: f64 = 1_000.0;
+/// Clamp the learned prompt ratio so one bad estimate cannot double a budget.
+pub const CALIBRATION_MIN: f64 = 0.5;
+pub const CALIBRATION_MAX: f64 = 3.0;
+const EWMA_ALPHA: f64 = 0.2;
 
 impl RuntimeState {
     pub fn open(path: &Path, config: &Config, clock: Arc<dyn Clock>) -> anyhow::Result<Self> {
@@ -501,6 +512,8 @@ impl RuntimeState {
             spend: RwLock::new(spend),
             reserved: RwLock::new(HashMap::new()),
             budgets,
+            latency: RwLock::new(HashMap::new()),
+            calibration: RwLock::new(HashMap::new()),
         };
 
         // Persist rolling windows so a restart never hands back spent quota.
@@ -591,6 +604,13 @@ impl RuntimeState {
         status: u16,
         latency_ms: Option<u64>,
     ) {
+        if let Some(latency_ms) = latency_ms {
+            let mut latency = self.latency.write().expect("latency lock");
+            let entry = latency
+                .entry((provider.to_owned(), model.to_owned()))
+                .or_insert(latency_ms as f64);
+            *entry = *entry * (1.0 - EWMA_ALPHA) + latency_ms as f64 * EWMA_ALPHA;
+        }
         let now = self.now_ms();
         let outcome = Outcome {
             at: now,
@@ -630,6 +650,97 @@ impl RuntimeState {
                 .max(COOLDOWN_RATE_LIMIT_SECS);
             self.exhaust_quota(provider, now + seconds * 1_000);
         }
+    }
+
+    /// Learn the prompt-token ratio from reported usage. The normalizer's
+    /// estimate is deliberately cheap; this is the correction that keeps a
+    /// long system prompt from being under-charged forever.
+    pub fn observe_usage(&self, provider: &str, estimated_input: u64, reported_prompt: u64) {
+        if estimated_input == 0 {
+            return;
+        }
+        let ratio = (reported_prompt as f64 / estimated_input as f64)
+            .clamp(CALIBRATION_MIN, CALIBRATION_MAX);
+        let mut calibration = self.calibration.write().expect("calibration lock");
+        let entry = calibration.entry(provider.to_owned()).or_insert(1.0);
+        *entry = *entry * (1.0 - EWMA_ALPHA) + ratio * EWMA_ALPHA;
+    }
+
+    pub fn calibration(&self, provider: &str) -> f64 {
+        self.calibration
+            .read()
+            .expect("calibration lock")
+            .get(provider)
+            .copied()
+            .unwrap_or(1.0)
+            .clamp(CALIBRATION_MIN, CALIBRATION_MAX)
+    }
+
+    pub fn reliability(&self, provider: &str, model: &str) -> f64 {
+        let breakers = self.breakers.read().expect("breakers lock");
+        match breakers.get(&(provider.to_owned(), model.to_owned())) {
+            Some(breaker) if breaker.samples() > 0 => 1.0 - breaker.error_rate(),
+            _ => 1.0,
+        }
+    }
+
+    pub fn latency_score(&self, provider: &str, model: &str) -> f64 {
+        let latency = self
+            .latency
+            .read()
+            .expect("latency lock")
+            .get(&(provider.to_owned(), model.to_owned()))
+            .copied();
+        match latency {
+            Some(ewma) if ewma > 0.0 => 1.0 / (1.0 + ewma / LATENCY_TARGET_MS),
+            _ => 1.0,
+        }
+    }
+
+    /// The tightest quota window, as a fraction of what remains. No declared
+    /// limits means no headroom constraint (1.0).
+    pub fn headroom(&self, provider: &str) -> f64 {
+        let now = self.now_ms();
+        let mut quotas = self.quotas.write().expect("quotas lock");
+        let Some(quota) = quotas.get_mut(provider) else {
+            return 1.0;
+        };
+        let mut headroom = 1.0_f64;
+        for (kind, window) in quota.windows.iter_mut() {
+            window.roll(*kind, now);
+            if window.exhausted_until.is_some_and(|until| until > now) {
+                return 0.0;
+            }
+            if let Some(limit) = window.limit {
+                if limit > 0 {
+                    let fraction = window.remaining().unwrap_or(0) as f64 / limit as f64;
+                    headroom = headroom.min(fraction);
+                }
+            }
+        }
+        headroom.max(0.0)
+    }
+
+    /// Seconds until the soonest exhausted window resets, for the 503's
+    /// `Retry-After`. `None` when nothing is actually exhausted.
+    pub fn soonest_reset_secs(&self) -> Option<u64> {
+        let now = self.now_ms();
+        let mut quotas = self.quotas.write().expect("quotas lock");
+        let mut soonest: Option<i64> = None;
+        for quota in quotas.values_mut() {
+            for (kind, window) in quota.windows.iter_mut() {
+                window.roll(*kind, now);
+                let exhausted = window.exhausted_until.is_some_and(|until| until > now)
+                    || window.limit.is_some_and(|limit| window.used >= limit);
+                if exhausted {
+                    soonest = Some(match soonest {
+                        Some(current) => current.min(window.reset_at),
+                        None => window.reset_at,
+                    });
+                }
+            }
+        }
+        soonest.map(|reset| ((reset - now).max(1) / 1_000) as u64)
     }
 
     fn record_outcome(&self, provider: &str, model: &str, outcome: Outcome, now: i64) {
@@ -981,6 +1092,30 @@ impl crate::router::AdmissionState for RuntimeState {
         worst_case: f64,
     ) -> Option<String> {
         self.admission_exclusion(provider, model, mode, worst_case)
+    }
+
+    fn reliability(&self, provider: &str, model: &str) -> f64 {
+        RuntimeState::reliability(self, provider, model)
+    }
+
+    fn latency_score(&self, provider: &str, model: &str) -> f64 {
+        RuntimeState::latency_score(self, provider, model)
+    }
+
+    fn headroom(&self, provider: &str) -> f64 {
+        RuntimeState::headroom(self, provider)
+    }
+
+    fn calibration(&self, provider: &str) -> f64 {
+        RuntimeState::calibration(self, provider)
+    }
+
+    fn budget_remaining_for(&self, mode: &Mode) -> Option<f64> {
+        self.budget_remaining(mode, &month_period(self.now_ms()))
+    }
+
+    fn soonest_reset_secs(&self) -> Option<u64> {
+        RuntimeState::soonest_reset_secs(self)
     }
 }
 

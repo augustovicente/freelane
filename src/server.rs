@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE,
 };
@@ -26,7 +26,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router as AxumRouter};
 use futures_util::Stream;
+use futures_util::stream::{self, StreamExt};
 use serde_json::{Value, json};
+use tokio::time::timeout_at;
 use tracing::{info, warn};
 
 use crate::catalog::{self, Catalog};
@@ -36,8 +38,8 @@ use crate::mode::Class;
 use crate::model::Capabilities;
 use crate::pricing::{ModelsDev, PriceBook};
 use crate::provider::{
-    ByteStream, ChatBody, ChatRequest, HttpProvider, Provider, UnavailableProvider, UpstreamError,
-    build_client,
+    ByteStream, ChatBody, ChatRequest, ChatResponse, HttpProvider, Provider, UnavailableProvider,
+    UpstreamError, build_client,
 };
 use crate::router::{Decision, Excluded, RouteError, Router};
 use crate::secret::Secret;
@@ -48,6 +50,7 @@ use crate::sync::Scheduler;
 
 const DECISION_HEADER: &str = "x-lanemux-decision";
 const MODE_HEADER: &str = "x-lanemux-mode";
+const SESSION_HEADER: &str = "x-session-id";
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const USAGE_TAIL_BYTES: usize = 256 * 1024;
@@ -152,13 +155,20 @@ pub async fn bootstrap_with(
         .map(|spec| build_provider(spec.clone(), client.clone()))
         .collect::<Vec<_>>();
     let catalog = catalog::discover(&providers, CATALOG_TIMEOUT, &price_book).await;
-    let router = Router::new(config.modes.clone(), config.router.default_mode.clone());
+    let clock = options.clock.clone();
+    let router = Router::configured(
+        config.modes.clone(),
+        config.router.default_mode.clone(),
+        config.router.hedge_after_ms,
+        config.router.sticky_ttl_minutes,
+        crate::quality::QualityTable::from_config(&config.quality),
+        clock.clone(),
+    );
 
     let store_path = options
         .store_path
         .clone()
         .unwrap_or_else(store::default_db_path);
-    let clock = options.clock.clone();
     let runtime = RuntimeState::open(&store_path, &config, clock)
         .with_context(|| format!("opening state at {}", store_path.display()))?;
     let now = runtime.now_ms();
@@ -207,6 +217,7 @@ pub fn build_router(state: AppState) -> AxumRouter {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/_system/health", get(health))
         .route("/_system/catalog", get(catalog))
+        .route("/_system/decisions", get(decisions))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -270,6 +281,7 @@ fn virtual_model_json(id: &str, mode: &str, class: Class) -> Value {
             "requires": {
                 "tools": requirements.tools,
                 "vision": requirements.vision,
+                "json_schema": requirements.json_schema,
                 "min_context": requirements.min_context,
             }
         }
@@ -297,10 +309,13 @@ async fn chat_completions(
     let header_mode = headers
         .get(MODE_HEADER)
         .and_then(|value| value.to_str().ok());
+    let session_header = headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok());
 
     let route_request = state
         .router
-        .request(model, header_mode, &payload)
+        .request_with_session(model, header_mode, session_header, &payload)
         .map_err(ApiError::from_route)?;
     let catalog = state.catalog();
     let decision = state
@@ -340,28 +355,69 @@ async fn chat_completions(
                             model: Some(decision.model_id.clone()),
                             reason,
                         }],
+                        retry_after: None,
                     })
                 })?
         }
         None => 0.0,
     };
 
+    // Reserve and dispatch the hedge arm only when the router planned one and
+    // admission still has room. A failed reservation simply drops the hedge;
+    // it never fails the primary.
+    let mut active_hedge: Option<(crate::router::HedgeArm, Arc<dyn Provider>, f64)> = None;
+    if let Some(arm) = decision.hedge.clone() {
+        if let Some(hedge_provider) = state
+            .providers
+            .iter()
+            .find(|provider| provider.id() == arm.provider_id)
+            .cloned()
+        {
+            let hedge_reserved = match decision.mode.as_deref() {
+                Some(mode_id) => {
+                    let mode = state
+                        .config
+                        .mode(mode_id)
+                        .ok_or_else(|| ApiError::internal(format!("unknown mode `{mode_id}`")))?;
+                    state.runtime.try_reserve_budget(mode, arm.worst_case).ok()
+                }
+                None => Some(0.0),
+            };
+            if let Some(hedge_reserved) = hedge_reserved {
+                active_hedge = Some((arm, hedge_provider, hedge_reserved));
+            }
+        }
+    }
+
     // Optimistic quota reservation before dispatch. A failed request still
     // spent a slot upstream; only the headers or a 429 can correct it.
     state.runtime.take_quota(&decision.provider_id);
-
-    // M1 passes the body through, rewriting only the model id. Tool
-    // definitions are never round-tripped through a narrower struct.
-    let mut upstream_body = payload;
-    if let Some(object) = upstream_body.as_object_mut() {
-        object.insert("model".to_owned(), json!(decision.model_id));
-    }
-    let request = ChatRequest {
-        body: upstream_body,
-    };
-    let is_stream = request.stream();
     let estimate = route_request.estimate;
     let started = Instant::now();
+
+    if let Some((arm, hedge_provider, hedge_reserved)) = active_hedge {
+        let primary_request =
+            rewrite_body(payload.clone(), &decision.model_id, decision.max_tokens);
+        let hedge_request = rewrite_body(payload, &arm.model_id, arm.max_tokens);
+        return hedged_completion(
+            state.clone(),
+            provider,
+            hedge_provider,
+            primary_request,
+            hedge_request,
+            decision,
+            arm,
+            reserved,
+            hedge_reserved,
+            estimate,
+        )
+        .await;
+    }
+
+    // The body is passed through; only the model id and the clamped
+    // `max_tokens` are rewritten. Tool definitions are never round-tripped
+    // through a narrower struct.
+    let request = rewrite_body(payload, &decision.model_id, decision.max_tokens);
 
     let upstream = match provider.chat(request).await {
         Ok(upstream) => upstream,
@@ -377,9 +433,8 @@ async fn chat_completions(
                 error.retry_after(),
             );
             state.note_sync_error(&decision.provider_id, kind);
-            if let Some(mode) = decision.mode.as_deref() {
-                state.runtime.release_budget(mode, reserved);
-            }
+            release_reservation(&state, &decision, reserved);
+            state.router.break_pin(decision.session.as_deref());
             state.runtime.record_request(RequestRecord {
                 at: state.runtime.now_ms(),
                 provider: decision.provider_id.clone(),
@@ -396,36 +451,195 @@ async fn chat_completions(
         }
     };
 
-    let latency_ms = started.elapsed().as_millis() as u64;
-    state.runtime.observe_success(
-        &decision.provider_id,
-        &decision.model_id,
-        upstream.status.as_u16(),
-        Some(latency_ms),
-    );
-    // A success is the best available reconciliation signal; a learned 429
-    // still wins because it sets `exhausted_until` independently.
-    state
-        .runtime
-        .reconcile_quota(&decision.provider_id, &upstream.headers);
+    Ok(settle_arm(
+        &state, &decision, estimate, upstream, None, started, reserved,
+    ))
+}
 
-    let content_type = upstream.content_type.unwrap_or_else(|| {
-        if is_stream {
+// ---- dispatch -----------------------------------------------------------
+
+fn rewrite_body(mut body: Value, model: &str, max_tokens: u64) -> ChatRequest {
+    if let Some(object) = body.as_object_mut() {
+        object.insert("model".to_owned(), json!(model));
+        let field = if object.contains_key("max_completion_tokens") {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        object.insert(field.to_owned(), json!(max_tokens));
+    }
+    ChatRequest { body }
+}
+
+async fn open_stream_arm(
+    provider: Arc<dyn Provider>,
+    request: ChatRequest,
+) -> Result<(ChatResponse, Option<Bytes>), UpstreamError> {
+    let response = provider.chat(request).await?;
+    let ChatResponse {
+        status,
+        content_type,
+        headers,
+        body,
+    } = response;
+    match body {
+        ChatBody::Stream(mut stream) => match stream.next().await {
+            Some(Ok(first)) => Ok((
+                ChatResponse {
+                    status,
+                    content_type,
+                    headers,
+                    body: ChatBody::Stream(stream),
+                },
+                Some(first),
+            )),
+            Some(Err(error)) => Err(UpstreamError::Network {
+                message: format!("upstream stream failed before the first chunk: {error}"),
+            }),
+            None => Ok((
+                ChatResponse {
+                    status,
+                    content_type,
+                    headers,
+                    body: ChatBody::Stream(stream),
+                },
+                None,
+            )),
+        },
+        full => Ok((
+            ChatResponse {
+                status,
+                content_type,
+                headers,
+                body: full,
+            },
+            None,
+        )),
+    }
+}
+
+fn arm_result(
+    result: Result<Result<(ChatResponse, Option<Bytes>), UpstreamError>, tokio::task::JoinError>,
+) -> Result<(ChatResponse, Option<Bytes>), UpstreamError> {
+    match result {
+        Ok(result) => result,
+        Err(error) => Err(UpstreamError::Network {
+            message: format!("hedge arm task failed: {error}"),
+        }),
+    }
+}
+
+fn arm_decision(base: &Decision, arm: &crate::router::HedgeArm) -> Decision {
+    let mut decision = base.clone();
+    decision.provider_id = arm.provider_id.clone();
+    decision.model_id = arm.model_id.clone();
+    decision.score = arm.score;
+    decision.price = arm.price;
+    decision.worst_case = arm.worst_case;
+    decision.expected_cost = arm.expected_cost;
+    decision.max_tokens = arm.max_tokens;
+    decision.quality = arm.quality;
+    decision.family = arm.family.clone();
+    decision.hedge = None;
+    decision
+}
+
+fn observe_arm_failure(
+    state: &AppState,
+    provider: &str,
+    model: &str,
+    error: &UpstreamError,
+    latency_ms: u64,
+) {
+    let kind = FailureKind::from_upstream(error);
+    state.runtime.observe_failure(
+        provider,
+        model,
+        kind,
+        error.status_code(),
+        Some(latency_ms),
+        error.retry_after(),
+    );
+    state.note_sync_error(provider, kind);
+    state.runtime.record_request(RequestRecord {
+        at: state.runtime.now_ms(),
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        mode: None,
+        prompt_tokens: None,
+        completion_tokens: None,
+        cost_usd: None,
+        estimated: false,
+        latency_ms: Some(latency_ms),
+        outcome: format!("error:{}", kind.as_str()),
+    });
+}
+
+fn release_reservation(state: &AppState, decision: &Decision, reserved: f64) {
+    if let Some(mode) = decision.mode.as_deref() {
+        state.runtime.release_budget(mode, reserved);
+    }
+}
+
+/// A hedge arm that was dispatched and lost. This is not an endpoint failure:
+/// the arm was aborted because the other arm produced the first token.
+fn record_hedge_loss(state: &AppState, decision: &Decision, reserved: f64) {
+    release_reservation(state, decision, reserved);
+    // The loser produced no usage and costs nothing, but it was dispatched:
+    // record the zero-cost row so the ledger accounts for both arms.
+    if let Some(mode) = decision.mode.as_deref() {
+        state
+            .runtime
+            .charge_spend(mode, &decision.provider_id, 0.0, 0.0);
+    }
+    state.runtime.record_request(RequestRecord {
+        at: state.runtime.now_ms(),
+        provider: decision.provider_id.clone(),
+        model: decision.model_id.clone(),
+        mode: decision.mode.clone(),
+        prompt_tokens: None,
+        completion_tokens: None,
+        cost_usd: None,
+        estimated: false,
+        latency_ms: None,
+        outcome: "hedge_lost".to_owned(),
+    });
+}
+
+fn respond_arm(
+    state: &AppState,
+    decision: &Decision,
+    estimate: crate::router::RequestEstimate,
+    response: ChatResponse,
+    first: Option<Bytes>,
+    latency_ms: u64,
+    reserved: f64,
+) -> Response {
+    let streamed = matches!(&response.body, ChatBody::Stream(_));
+    let status = response.status;
+    let content_type = response.content_type.unwrap_or_else(|| {
+        if streamed {
             "text/event-stream".to_owned()
         } else {
             "application/json".to_owned()
         }
     });
 
-    let body = match upstream.body {
+    let body = match response.body {
         ChatBody::Full(bytes) => {
             let usage = usage_from_bytes(&bytes);
             charge_usage(
-                &state, &decision, estimate, usage, latency_ms, is_stream, reserved,
+                state, decision, estimate, usage, latency_ms, false, reserved,
             );
             Body::from(bytes)
         }
-        ChatBody::Stream(stream) => {
+        ChatBody::Stream(rest) => {
+            let stream: ByteStream = match first {
+                Some(first) => {
+                    Box::pin(stream::once(async move { Ok::<Bytes, io::Error>(first) }).chain(rest))
+                }
+                None => rest,
+            };
             let tap = UsageTap::new(stream, {
                 let state = state.clone();
                 let decision = decision.clone();
@@ -440,17 +654,237 @@ async fn chat_completions(
     };
 
     let mut response = Response::new(body);
-    *response.status_mut() = upstream.status;
-    let response_headers = response.headers_mut();
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(&content_type) {
-        response_headers.insert(CONTENT_TYPE, value);
+        headers.insert(CONTENT_TYPE, value);
     }
-    if is_stream {
-        response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if streamed {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
-    insert_decision(response_headers, &decision.header_value());
+    insert_decision(headers, &decision.header_value());
+    response
+}
 
-    Ok(response)
+fn settle_arm(
+    state: &AppState,
+    decision: &Decision,
+    estimate: crate::router::RequestEstimate,
+    response: ChatResponse,
+    first: Option<Bytes>,
+    started: Instant,
+    reserved: f64,
+) -> Response {
+    let latency_ms = started.elapsed().as_millis() as u64;
+    state.runtime.observe_success(
+        &decision.provider_id,
+        &decision.model_id,
+        response.status.as_u16(),
+        Some(latency_ms),
+    );
+    state
+        .runtime
+        .reconcile_quota(&decision.provider_id, &response.headers);
+    state.router.confirm_success(
+        decision.session.as_deref(),
+        &decision.provider_id,
+        &decision.model_id,
+    );
+    respond_arm(
+        state, decision, estimate, response, first, latency_ms, reserved,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn hedged_completion(
+    state: AppState,
+    primary_provider: Arc<dyn Provider>,
+    hedge_provider: Arc<dyn Provider>,
+    primary_request: ChatRequest,
+    hedge_request: ChatRequest,
+    decision: Decision,
+    hedge: crate::router::HedgeArm,
+    primary_reserved: f64,
+    hedge_reserved: f64,
+    estimate: crate::router::RequestEstimate,
+) -> Result<Response, ApiError> {
+    let started = Instant::now();
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(state.router.hedge_after_ms());
+    let mut primary = tokio::spawn(open_stream_arm(primary_provider, primary_request));
+
+    // If the primary produces its first chunk inside the hedge window, the
+    // hedge arm is never dispatched.
+    if let Ok(joined) = timeout_at(deadline, &mut primary).await {
+        match arm_result(joined) {
+            Ok((response, first)) => {
+                release_reservation(&state, &decision, hedge_reserved);
+                return Ok(settle_arm(
+                    &state,
+                    &decision,
+                    estimate,
+                    response,
+                    first,
+                    started,
+                    primary_reserved,
+                ));
+            }
+            Err(error) => {
+                let latency = started.elapsed().as_millis() as u64;
+                observe_arm_failure(
+                    &state,
+                    &decision.provider_id,
+                    &decision.model_id,
+                    &error,
+                    latency,
+                );
+                release_reservation(&state, &decision, primary_reserved);
+                state.router.break_pin(decision.session.as_deref());
+
+                // The primary failed before its first byte; the hedge arm is
+                // now the only arm. Quota is taken when the arm is actually
+                // dispatched, never just because it was planned.
+                state.runtime.take_quota(&hedge.provider_id);
+                let hedge_handle = tokio::spawn(open_stream_arm(hedge_provider, hedge_request));
+                match arm_result(hedge_handle.await) {
+                    Ok((response, first)) => {
+                        let mut winner = arm_decision(&decision, &hedge);
+                        state.router.mark_hedge_win(&mut winner);
+                        return Ok(settle_arm(
+                            &state,
+                            &winner,
+                            estimate,
+                            response,
+                            first,
+                            started,
+                            hedge_reserved,
+                        ));
+                    }
+                    Err(hedge_error) => {
+                        let latency = started.elapsed().as_millis() as u64;
+                        observe_arm_failure(
+                            &state,
+                            &hedge.provider_id,
+                            &hedge.model_id,
+                            &hedge_error,
+                            latency,
+                        );
+                        release_reservation(&state, &decision, hedge_reserved);
+                        return Err(ApiError::from_upstream(error, &decision));
+                    }
+                }
+            }
+        }
+    }
+
+    // The primary is still pending after the hedge window; start the second
+    // arm and let the first byte settle it.
+    state.runtime.take_quota(&hedge.provider_id);
+    let mut secondary = tokio::spawn(open_stream_arm(hedge_provider, hedge_request));
+    let (primary_won_race, first_result) = tokio::select! {
+        result = &mut primary => (true, result),
+        result = &mut secondary => (false, result),
+    };
+
+    match arm_result(first_result) {
+        Ok((response, first)) if primary_won_race => {
+            secondary.abort();
+            let hedge_decision = arm_decision(&decision, &hedge);
+            record_hedge_loss(&state, &hedge_decision, hedge_reserved);
+            Ok(settle_arm(
+                &state,
+                &decision,
+                estimate,
+                response,
+                first,
+                started,
+                primary_reserved,
+            ))
+        }
+        Ok((response, first)) => {
+            primary.abort();
+            record_hedge_loss(&state, &decision, primary_reserved);
+            let mut winner = arm_decision(&decision, &hedge);
+            state.router.mark_hedge_win(&mut winner);
+            Ok(settle_arm(
+                &state,
+                &winner,
+                estimate,
+                response,
+                first,
+                started,
+                hedge_reserved,
+            ))
+        }
+        Err(error) if primary_won_race => {
+            let latency = started.elapsed().as_millis() as u64;
+            observe_arm_failure(
+                &state,
+                &decision.provider_id,
+                &decision.model_id,
+                &error,
+                latency,
+            );
+            release_reservation(&state, &decision, primary_reserved);
+            state.router.break_pin(decision.session.as_deref());
+            match arm_result(secondary.await) {
+                Ok((response, first)) => {
+                    let mut winner = arm_decision(&decision, &hedge);
+                    state.router.mark_hedge_win(&mut winner);
+                    Ok(settle_arm(
+                        &state,
+                        &winner,
+                        estimate,
+                        response,
+                        first,
+                        started,
+                        hedge_reserved,
+                    ))
+                }
+                Err(secondary_error) => {
+                    let latency = started.elapsed().as_millis() as u64;
+                    observe_arm_failure(
+                        &state,
+                        &hedge.provider_id,
+                        &hedge.model_id,
+                        &secondary_error,
+                        latency,
+                    );
+                    release_reservation(&state, &decision, hedge_reserved);
+                    Err(ApiError::from_upstream(error, &decision))
+                }
+            }
+        }
+        Err(error) => {
+            let latency = started.elapsed().as_millis() as u64;
+            observe_arm_failure(&state, &hedge.provider_id, &hedge.model_id, &error, latency);
+            release_reservation(&state, &decision, hedge_reserved);
+            match arm_result(primary.await) {
+                Ok((response, first)) => Ok(settle_arm(
+                    &state,
+                    &decision,
+                    estimate,
+                    response,
+                    first,
+                    started,
+                    primary_reserved,
+                )),
+                Err(primary_error) => {
+                    let latency = started.elapsed().as_millis() as u64;
+                    observe_arm_failure(
+                        &state,
+                        &decision.provider_id,
+                        &decision.model_id,
+                        &primary_error,
+                        latency,
+                    );
+                    release_reservation(&state, &decision, primary_reserved);
+                    state.router.break_pin(decision.session.as_deref());
+                    Err(ApiError::from_upstream(primary_error, &decision))
+                }
+            }
+        }
+    }
 }
 
 async fn health(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
@@ -536,6 +970,7 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
                 None,
                 0.0,
             );
+            let (quality, family) = state.router.quality().score(&endpoint.model.id);
             json!({
                 "provider": &endpoint.provider_id,
                 "model": &endpoint.model.id,
@@ -543,6 +978,11 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
                 "why": why,
                 "price_known": endpoint.price.is_some(),
                 "price_source": endpoint.price.map(|price| price.source.as_str()),
+                "reliability": state.runtime.reliability(&endpoint.provider_id, &endpoint.model.id),
+                "latency": state.runtime.latency_score(&endpoint.provider_id, &endpoint.model.id),
+                "headroom": state.runtime.headroom(&endpoint.provider_id),
+                "quality": quality,
+                "family": family,
             })
         })
         .collect::<Vec<_>>();
@@ -586,6 +1026,7 @@ async fn catalog(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
         .iter()
         .map(|endpoint| {
             let price = endpoint.price;
+            let (quality, family) = state.router.quality().score(&endpoint.model.id);
             json!({
                 "provider": &endpoint.provider_id,
                 "id": &endpoint.model.id,
@@ -601,6 +1042,10 @@ async fn catalog(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
                 })),
                 "price_source": price.map(|price| price.source.as_str()),
                 "price_known": price.is_some(),
+                "quality": quality,
+                "family": family,
+                "max_output_tokens": endpoint.model.max_output_tokens,
+                "text_output": endpoint.model.text_output,
                 "warning": price.is_none().then_some(
                     "no price from provider, models.dev or override; excluded from every \
                      capped mode"
@@ -612,6 +1057,44 @@ async fn catalog(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
     Ok(respond(
         Json(json!({"models": models})).into_response(),
         "none/none why=catalog",
+    ))
+}
+
+async fn decisions(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers)?;
+    let limit = params
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 256);
+    let records = state
+        .router
+        .decisions(limit)
+        .into_iter()
+        .map(|record| {
+            json!({
+                "id": record.id,
+                "at": clock::iso_utc(record.at),
+                "session": record.session,
+                "provider": record.provider_id,
+                "model": record.model_id,
+                "mode": record.mode,
+                "mode_from": record.mode_from,
+                "score": record.score,
+                "why": record.why,
+                "degraded": record.degraded,
+                "hedge": record.hedge,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    Ok(respond(
+        Json(json!({"decisions": records})).into_response(),
+        "none/none why=decisions",
     ))
 }
 
@@ -723,11 +1206,21 @@ fn charge_usage(
     if let Some(mode) = decision.mode.as_deref() {
         state.runtime.release_budget(mode, reserved);
     }
+    let calibrated_input = (estimate.input_tokens as f64
+        * state.runtime.calibration(&decision.provider_id))
+    .ceil() as u64;
     let usage = usage.unwrap_or(Usage {
-        prompt_tokens: estimate.input_tokens,
-        completion_tokens: estimate.max_tokens,
+        prompt_tokens: calibrated_input,
+        completion_tokens: decision.max_tokens,
         estimated: true,
     });
+    if !usage.estimated {
+        state.runtime.observe_usage(
+            &decision.provider_id,
+            estimate.input_tokens,
+            usage.prompt_tokens,
+        );
+    }
 
     let mut cost = 0.0;
     if let Some(price) = decision.price {
@@ -937,6 +1430,7 @@ impl ApiError {
                 model,
                 mode,
                 excluded,
+                retry_after,
             } => {
                 let details = excluded
                     .iter()
@@ -965,6 +1459,7 @@ impl ApiError {
                     message,
                     "none/none why=no-eligible",
                 );
+                error.0.retry_after = retry_after;
                 error.0.excluded = Some(Box::new(excluded_json(&excluded)));
                 error
             }

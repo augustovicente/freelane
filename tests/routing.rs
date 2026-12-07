@@ -1,0 +1,1346 @@
+//! M3 routing tests: normalizer, objectives, stickiness, degradation, hedging
+//! gates, the golden 20×3 table, and the routing latency budget.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{Value, json};
+
+use lanemux::catalog::{Catalog, Endpoint, ProviderStatus};
+use lanemux::clock::{Clock, ManualClock};
+use lanemux::mode::{Mode, Objective, OnBudgetEnd, PriceCeiling};
+use lanemux::model::{Capabilities, Pricing, UpstreamModel};
+use lanemux::pricing::{PriceSource, ResolvedPrice};
+use lanemux::quality::QualityTable;
+use lanemux::router::{AdmissionState, Decision, RouteError, Router};
+use lanemux::spec::FreeRule;
+
+const NOW: i64 = 1_767_225_600_000;
+const MTOK: f64 = 1_000_000.0;
+
+fn caps(tools: bool, vision: bool, json_schema: bool) -> Capabilities {
+    Capabilities {
+        tools,
+        vision,
+        json_schema,
+    }
+}
+
+fn price(input_per_mtok: f64, output_per_mtok: f64) -> Pricing {
+    Pricing {
+        prompt: input_per_mtok / MTOK,
+        completion: output_per_mtok / MTOK,
+    }
+}
+
+fn endpoint(
+    provider: &str,
+    model: &str,
+    context: u64,
+    pricing: Option<Pricing>,
+    capabilities: Capabilities,
+    text_output: bool,
+) -> Endpoint {
+    Endpoint {
+        provider_index: 0,
+        provider_id: provider.to_owned(),
+        model: UpstreamModel {
+            id: model.to_owned(),
+            context_length: Some(context),
+            max_output_tokens: Some(8_192),
+            text_output,
+            pricing,
+            supported_parameters: Vec::new(),
+            capabilities,
+        },
+        free: pricing.is_some_and(|pricing| pricing.is_zero()),
+        price: pricing.map(|pricing| ResolvedPrice {
+            pricing,
+            source: PriceSource::Provider,
+        }),
+    }
+}
+
+fn provider(id: &str, reachable: bool, models: usize) -> ProviderStatus {
+    ProviderStatus {
+        id: id.to_owned(),
+        base_url: format!("http://{id}.invalid/v1"),
+        reachable,
+        model_count: models,
+        free_count: 0,
+        error: (!reachable).then(|| "connection refused".to_owned()),
+        free_rule: FreeRule::None,
+    }
+}
+
+fn standard_catalog() -> Catalog {
+    let all = caps(true, false, true);
+    let all_vision = caps(true, true, true);
+    let mut endpoints = vec![
+        endpoint(
+            "acme",
+            "gpt-4o",
+            128_000,
+            Some(price(2.5, 10.0)),
+            all_vision,
+            true,
+        ),
+        endpoint(
+            "acme",
+            "claude-3-5-sonnet",
+            200_000,
+            Some(price(3.0, 15.0)),
+            all_vision,
+            true,
+        ),
+        endpoint(
+            "acme",
+            "gemini-2-pro",
+            1_000_000,
+            Some(price(1.25, 5.0)),
+            all_vision,
+            true,
+        ),
+        endpoint(
+            "acme",
+            "grok-2",
+            128_000,
+            Some(price(2.0, 10.0)),
+            all_vision,
+            true,
+        ),
+        endpoint(
+            "acme",
+            "deepseek-chat",
+            256_000,
+            Some(price(0.14, 0.28)),
+            all,
+            true,
+        ),
+        endpoint(
+            "acme",
+            "qwen-3-32b",
+            128_000,
+            Some(price(0.10, 0.20)),
+            all,
+            true,
+        ),
+        endpoint(
+            "acme",
+            "llama-3.3-70b",
+            128_000,
+            Some(price(0.59, 0.79)),
+            all,
+            true,
+        ),
+        endpoint(
+            "acme",
+            "mistral-small",
+            131_000,
+            Some(price(0.20, 0.60)),
+            all_vision,
+            true,
+        ),
+        endpoint(
+            "acme",
+            "gemma-7b",
+            8_000,
+            Some(price(0.05, 0.10)),
+            caps(false, false, false),
+            true,
+        ),
+        endpoint(
+            "acme",
+            "free-glm",
+            128_000,
+            Some(price(0.0, 0.0)),
+            all,
+            true,
+        ),
+        endpoint(
+            "local",
+            "llama-small",
+            8_192,
+            Some(price(0.0, 0.0)),
+            caps(false, false, false),
+            true,
+        ),
+        endpoint(
+            "apple",
+            "apple-3b",
+            4_096,
+            Some(price(0.0, 0.0)),
+            caps(false, false, false),
+            true,
+        ),
+        endpoint(
+            "audio",
+            "tts-audio",
+            4_096,
+            Some(price(0.0, 0.0)),
+            caps(false, false, false),
+            false,
+        ),
+        endpoint(
+            "acme",
+            "unknown-price",
+            128_000,
+            None,
+            caps(true, false, true),
+            true,
+        ),
+    ];
+    for (index, endpoint) in endpoints.iter_mut().enumerate() {
+        endpoint.provider_index = match endpoint.provider_id.as_str() {
+            "acme" => 0,
+            "local" => 1,
+            "apple" => 2,
+            "audio" => 3,
+            _ => index,
+        };
+    }
+    Catalog {
+        endpoints,
+        providers: vec![
+            provider("acme", true, 11),
+            provider("local", true, 1),
+            provider("apple", true, 1),
+            provider("audio", true, 1),
+            provider("dead", false, 0),
+        ],
+    }
+}
+
+fn modes() -> Vec<Mode> {
+    vec![Mode::free(), Mode::low(), Mode::best()]
+}
+
+fn make_router(modes: Vec<Mode>, quality: QualityTable, clock: Arc<dyn Clock>) -> Router {
+    Router::configured(modes, "low".to_owned(), 900, 30, quality, clock)
+}
+
+fn standard_router() -> Router {
+    make_router(
+        modes(),
+        QualityTable::default(),
+        Arc::new(ManualClock::new(NOW)),
+    )
+}
+
+#[derive(Default)]
+struct TestLive {
+    exclusions: HashMap<(String, String), String>,
+    budgets: HashMap<String, f64>,
+    headroom: HashMap<String, f64>,
+    reliability: HashMap<(String, String), f64>,
+    latency: HashMap<(String, String), f64>,
+}
+
+impl AdmissionState for TestLive {
+    fn exclusion(
+        &self,
+        provider: &str,
+        model: &str,
+        mode: Option<&Mode>,
+        worst_case: f64,
+    ) -> Option<String> {
+        if let Some(reason) = self
+            .exclusions
+            .get(&(provider.to_owned(), model.to_owned()))
+        {
+            return Some(reason.clone());
+        }
+        if let Some(mode) = mode {
+            if let Some(remaining) = self.budgets.get(mode.id.as_str()) {
+                if worst_case > remaining + f64::EPSILON {
+                    return Some(format!(
+                        "mode `{}` budget exhausted: ${:.4} remaining",
+                        mode.id, remaining
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn reliability(&self, provider: &str, model: &str) -> f64 {
+        self.reliability
+            .get(&(provider.to_owned(), model.to_owned()))
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    fn latency_score(&self, provider: &str, model: &str) -> f64 {
+        self.latency
+            .get(&(provider.to_owned(), model.to_owned()))
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    fn headroom(&self, provider: &str) -> f64 {
+        self.headroom.get(provider).copied().unwrap_or(1.0)
+    }
+
+    fn budget_remaining_for(&self, mode: &Mode) -> Option<f64> {
+        self.budgets.get(mode.id.as_str()).copied()
+    }
+
+    fn soonest_reset_secs(&self) -> Option<u64> {
+        Some(42)
+    }
+}
+
+fn choose(
+    router: &Router,
+    live: &dyn AdmissionState,
+    catalog: &Catalog,
+    model: &str,
+    session: Option<&str>,
+    body: &Value,
+) -> Result<Decision, RouteError> {
+    let request = router
+        .request_with_session(model, None, session, body)
+        .expect("route request");
+    router.choose_with(&request, catalog, live)
+}
+
+fn tiny_body() -> Value {
+    json!({"messages": [{"role": "user", "content": "hello"}]})
+}
+
+fn with_stream(mut body: Value) -> Value {
+    body["stream"] = json!(true);
+    body
+}
+
+fn with_tools(mut body: Value) -> Value {
+    body["tools"] = json!([{
+        "type": "function",
+        "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}
+    }]);
+    body
+}
+
+fn with_vision(mut body: Value) -> Value {
+    body["messages"] = json!([{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]
+    }]);
+    body
+}
+
+fn with_json(mut body: Value) -> Value {
+    body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "x"}});
+    body
+}
+
+fn with_tool_history(mut body: Value) -> Value {
+    body["messages"] = json!([
+        {"role": "user", "content": "what time is it?"},
+        {"role": "assistant", "content": null, "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_time", "arguments": "{}"}
+        }]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "12:00"}
+    ]);
+    body
+}
+
+fn long_text(chars: usize) -> Value {
+    json!({"messages": [{"role": "user", "content": "x".repeat(chars)}]})
+}
+
+fn long_vision_body(chars: usize) -> Value {
+    json!({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "x".repeat(chars)},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    ]}]})
+}
+
+#[derive(Clone, Copy)]
+enum Expect {
+    Endpoint(&'static str),
+    Degraded(&'static str, &'static str),
+    Error,
+}
+
+struct Shape {
+    name: &'static str,
+    body: Value,
+    class_long: bool,
+    pin: bool,
+    expected: [Expect; 3],
+}
+
+fn shapes() -> Vec<Shape> {
+    vec![
+        Shape {
+            name: "tiny",
+            body: tiny_body(),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "long-context",
+            body: long_text(1_200_000),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Error,
+                Expect::Error,
+                Expect::Endpoint("acme/gemini-2-pro"),
+            ],
+        },
+        Shape {
+            name: "tools",
+            body: with_tools(tiny_body()),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "vision",
+            body: with_vision(tiny_body()),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Degraded("vision", "acme/free-glm"),
+                Expect::Endpoint("acme/mistral-small"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "json-schema",
+            body: with_json(tiny_body()),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "mid-tool-loop",
+            body: with_tools(with_tool_history(tiny_body())),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "oversized",
+            body: long_text(2_000_000),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Error,
+                Expect::Error,
+                Expect::Endpoint("acme/gemini-2-pro"),
+            ],
+        },
+        Shape {
+            name: "system-prompt",
+            body: json!({"messages":[{"role":"system","content":"be terse"},{"role":"user","content":"hello"}]}),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "stream",
+            body: with_stream(tiny_body()),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "max-tokens-8192",
+            body: json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":8192}),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "max-tokens-100",
+            body: json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":100}),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "vision-tools",
+            body: with_tools(with_vision(tiny_body())),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Degraded("vision", "acme/free-glm"),
+                Expect::Endpoint("acme/mistral-small"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "tools-json",
+            body: with_tools(with_json(tiny_body())),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "image-only",
+            body: with_vision(tiny_body()),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Degraded("vision", "acme/free-glm"),
+                Expect::Endpoint("acme/mistral-small"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "array-text",
+            body: json!({"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "tool-history-no-tools",
+            body: with_tool_history(tiny_body()),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/free-glm"),
+                Expect::Endpoint("acme/claude-3-5-sonnet"),
+            ],
+        },
+        Shape {
+            name: "long-vision",
+            body: long_vision_body(1_200_000),
+            class_long: false,
+            pin: false,
+            expected: [
+                Expect::Error,
+                Expect::Error,
+                Expect::Endpoint("acme/gemini-2-pro"),
+            ],
+        },
+        Shape {
+            name: "class-long",
+            body: tiny_body(),
+            class_long: true,
+            pin: false,
+            expected: [
+                Expect::Error,
+                Expect::Error,
+                Expect::Endpoint("acme/gemini-2-pro"),
+            ],
+        },
+        Shape {
+            name: "pin",
+            body: tiny_body(),
+            class_long: false,
+            pin: true,
+            expected: [
+                Expect::Endpoint("acme/gemini-2-pro"),
+                Expect::Endpoint("acme/gemini-2-pro"),
+                Expect::Endpoint("acme/gemini-2-pro"),
+            ],
+        },
+        Shape {
+            name: "empty-pool",
+            body: tiny_body(),
+            class_long: false,
+            pin: false,
+            expected: [Expect::Error, Expect::Error, Expect::Error],
+        },
+    ]
+}
+
+fn assert_expectation(
+    name: &str,
+    mode: &str,
+    expectation: Expect,
+    result: Result<Decision, RouteError>,
+) {
+    let label = format!("{name}/{mode}");
+    match expectation {
+        Expect::Endpoint(expected) => {
+            let decision =
+                result.unwrap_or_else(|error| panic!("{label}: expected {expected}, got {error}"));
+            let actual = format!("{}/{}", decision.provider_id, decision.model_id);
+            assert_eq!(actual, expected, "{label}: {decision:?}");
+            assert!(
+                decision.degraded.is_empty(),
+                "{label}: unexpected degradation {:?}",
+                decision.degraded
+            );
+        }
+        Expect::Degraded(reason, expected) => {
+            let decision = result
+                .unwrap_or_else(|error| panic!("{label}: expected degraded {reason}, got {error}"));
+            let actual = format!("{}/{}", decision.provider_id, decision.model_id);
+            assert_eq!(actual, expected, "{label}: {decision:?}");
+            assert!(
+                decision.degraded.contains(&reason.to_owned()),
+                "{label}: {:?}",
+                decision.degraded
+            );
+            assert!(
+                decision
+                    .header_value()
+                    .contains(&format!("degraded={reason}")),
+                "{label}: {}",
+                decision.header_value()
+            );
+        }
+        Expect::Error => {
+            assert!(result.is_err(), "{label}: expected a 503, got {result:?}");
+        }
+    }
+}
+
+#[test]
+fn golden_routing_table_covers_twenty_shapes_across_three_modes() {
+    let catalog = standard_catalog();
+    let router = standard_router();
+    let live = TestLive::default();
+    let empty = Catalog {
+        endpoints: Vec::new(),
+        providers: vec![provider("acme", true, 0)],
+    };
+
+    let mut checked = 0;
+    for shape in shapes() {
+        for (index, mode) in ["free", "low", "best"].into_iter().enumerate() {
+            let model = if shape.pin {
+                "acme/gemini-2-pro".to_owned()
+            } else if shape.class_long {
+                format!("{mode}-long")
+            } else {
+                mode.to_owned()
+            };
+            let pool = if shape.name == "empty-pool" {
+                &empty
+            } else {
+                &catalog
+            };
+            let result = choose(&router, &live, pool, &model, None, &shape.body);
+            assert_expectation(shape.name, mode, shape.expected[index], result);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 60, "20 shapes x 3 modes");
+}
+
+#[test]
+fn free_never_selects_a_paid_model_even_when_it_scores_higher() {
+    let catalog = standard_catalog();
+    let router = standard_router();
+    let decision = choose(
+        &router,
+        &TestLive::default(),
+        &catalog,
+        "free",
+        None,
+        &tiny_body(),
+    )
+    .expect("free decision");
+    assert_eq!(decision.provider_id, "acme");
+    assert_eq!(decision.model_id, "free-glm");
+    assert_eq!(decision.price.expect("price").pricing.prompt, 0.0);
+}
+
+#[test]
+fn low_respects_the_cost_ceiling_and_the_quality_floor() {
+    let catalog = standard_catalog();
+    let mut quality_config = HashMap::new();
+    quality_config.insert("gemma".to_owned(), 0.30);
+    let router = make_router(
+        modes(),
+        QualityTable::from_config(&quality_config),
+        Arc::new(ManualClock::new(NOW)),
+    );
+    let decision = choose(
+        &router,
+        &TestLive::default(),
+        &catalog,
+        "low",
+        None,
+        &tiny_body(),
+    )
+    .expect("low decision");
+    assert_eq!(decision.model_id, "free-glm");
+    let header = decision.header_value();
+    assert!(header.contains("why=cost"), "{header}");
+
+    // A catalog whose only cheap model is below the floor must not route it.
+    let below_floor = Catalog {
+        endpoints: vec![
+            endpoint(
+                "acme",
+                "gemma-7b",
+                128_000,
+                Some(price(0.01, 0.01)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "acme",
+                "qwen-3-32b",
+                128_000,
+                Some(price(0.10, 0.20)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("acme", true, 2)],
+    };
+    let decision = choose(
+        &router,
+        &TestLive::default(),
+        &below_floor,
+        "low",
+        None,
+        &tiny_body(),
+    )
+    .expect("floor decision");
+    assert_eq!(decision.model_id, "qwen-3-32b");
+    assert!(decision.quality >= 0.55);
+
+    // The cheapest model whose worst case exceeds max_request_cost is out.
+    let too_expensive = Catalog {
+        endpoints: vec![endpoint(
+            "acme",
+            "gpt-4o",
+            128_000,
+            Some(price(5.0, 20.0)),
+            caps(true, false, true),
+            true,
+        )],
+        providers: vec![provider("acme", true, 1)],
+    };
+    let error = choose(
+        &router,
+        &TestLive::default(),
+        &too_expensive,
+        "low",
+        None,
+        &tiny_body(),
+    )
+    .expect_err("over ceiling");
+    match error {
+        RouteError::NoEligible { excluded, .. } => assert!(
+            excluded
+                .iter()
+                .any(|entry| entry.reason.contains("exceeds mode `low` ceiling")),
+            "{excluded:?}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn budget_exhaustion_degrades_low_to_free() {
+    let catalog = standard_catalog();
+    let router = standard_router();
+    let mut live = TestLive::default();
+    live.budgets.insert("low".to_owned(), 0.0);
+
+    let decision = choose(&router, &live, &catalog, "low", None, &tiny_body()).expect("degraded");
+    assert_eq!(decision.mode.as_deref(), Some("free"));
+    assert_eq!(decision.mode_from.as_deref(), Some("low"));
+    assert!(decision.degraded.contains(&"budget".to_owned()));
+    assert_eq!(decision.model_id, "free-glm");
+    let header = decision.header_value();
+    assert!(header.contains("mode=low->free"), "{header}");
+    assert!(header.contains("degraded=budget"), "{header}");
+}
+
+#[test]
+fn unknown_price_is_absent_from_capped_modes_and_present_in_best() {
+    let catalog = Catalog {
+        endpoints: vec![endpoint(
+            "acme",
+            "unknown-price",
+            128_000,
+            None,
+            caps(true, false, true),
+            true,
+        )],
+        providers: vec![provider("acme", true, 1)],
+    };
+    let router = standard_router();
+    for mode in ["free", "low"] {
+        let error = choose(
+            &router,
+            &TestLive::default(),
+            &catalog,
+            mode,
+            None,
+            &tiny_body(),
+        )
+        .expect_err("unknown price must be ineligible");
+        match error {
+            RouteError::NoEligible { excluded, .. } => assert!(
+                excluded
+                    .iter()
+                    .any(|entry| entry.reason.contains("price unknown")),
+                "{excluded:?}"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+    let decision = choose(
+        &router,
+        &TestLive::default(),
+        &catalog,
+        "best",
+        None,
+        &tiny_body(),
+    )
+    .expect("best admits unknown price");
+    assert_eq!(decision.model_id, "unknown-price");
+    assert!(decision.price.is_none());
+}
+
+#[test]
+fn hedging_is_cost_gated_for_paid_arms() {
+    let catalog = Catalog {
+        endpoints: vec![
+            endpoint(
+                "acme",
+                "qwen-3-32b",
+                128_000,
+                Some(price(0.10, 0.20)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "deepseek",
+                "deepseek-chat",
+                256_000,
+                Some(price(0.14, 0.28)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("acme", true, 1), provider("deepseek", true, 1)],
+    };
+    let router = standard_router();
+    let body =
+        with_stream(json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":100}));
+
+    let mut generous = TestLive::default();
+    generous.budgets.insert("low".to_owned(), 1.0);
+    let decision = choose(&router, &generous, &catalog, "low", None, &body).expect("hedge");
+    assert!(
+        decision.hedge.is_some(),
+        "duplicate is cheap against $1: {decision:?}"
+    );
+
+    let mut tight = TestLive::default();
+    tight.budgets.insert("low".to_owned(), 0.0001);
+    let decision = choose(&router, &tight, &catalog, "low", None, &body).expect("no hedge");
+    assert!(
+        decision.hedge.is_none(),
+        "duplicate {:?} must not race 20% of $0.0001",
+        decision.hedge
+    );
+
+    // Free arms race freely because the duplicate costs nothing.
+    let free_catalog = Catalog {
+        endpoints: vec![
+            endpoint(
+                "acme",
+                "free-glm",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "local",
+                "llama-small",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(false, false, false),
+                true,
+            ),
+        ],
+        providers: vec![provider("acme", true, 1), provider("local", true, 1)],
+    };
+    let free_body =
+        with_stream(json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":100}));
+    let decision = choose(
+        &router,
+        &TestLive::default(),
+        &free_catalog,
+        "free-fast",
+        None,
+        &free_body,
+    )
+    .expect("free hedge");
+    assert!(decision.hedge.is_some());
+}
+
+#[test]
+fn a_tool_loop_keeps_its_endpoint_and_logs_it() {
+    let catalog = Catalog {
+        endpoints: vec![
+            endpoint(
+                "acme",
+                "qwen-3-32b",
+                128_000,
+                Some(price(0.10, 0.20)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "deepseek",
+                "deepseek-chat",
+                256_000,
+                Some(price(0.14, 0.28)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("acme", true, 1), provider("deepseek", true, 1)],
+    };
+    let mut improved = catalog.clone();
+    improved.endpoints.push(endpoint(
+        "cheap",
+        "glm-4-flash",
+        128_000,
+        Some(price(0.01, 0.01)),
+        caps(true, false, true),
+        true,
+    ));
+    improved.providers.push(provider("cheap", true, 1));
+
+    let router = standard_router();
+    let live = TestLive::default();
+    let body = with_tools(with_tool_history(tiny_body()));
+    let mut endpoints = Vec::new();
+    for turn in 0..3 {
+        let pool = if turn == 0 { &catalog } else { &improved };
+        let decision =
+            choose(&router, &live, pool, "low", Some("agent-loop"), &body).expect("turn");
+        endpoints.push(format!("{}/{}", decision.provider_id, decision.model_id));
+        router.confirm_success(
+            Some("agent-loop"),
+            &decision.provider_id,
+            &decision.model_id,
+        );
+    }
+    assert_eq!(endpoints[0], endpoints[1]);
+    assert_eq!(endpoints[1], endpoints[2]);
+
+    let log = router.decisions(10);
+    let logged = log
+        .iter()
+        .take(3)
+        .map(|record| format!("{}/{}", record.provider_id, record.model_id))
+        .collect::<Vec<_>>();
+    assert!(
+        logged.iter().all(|endpoint| endpoint == &endpoints[0]),
+        "{logged:?}"
+    );
+}
+
+#[test]
+fn dropping_tools_is_refused_mid_tool_loop() {
+    let catalog = Catalog {
+        endpoints: vec![
+            endpoint(
+                "acme",
+                "gemma-7b",
+                128_000,
+                Some(price(0.05, 0.10)),
+                caps(false, false, false),
+                true,
+            ),
+            endpoint(
+                "local",
+                "llama-small",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(false, false, false),
+                true,
+            ),
+        ],
+        providers: vec![provider("acme", true, 1), provider("local", true, 1)],
+    };
+    let router = standard_router();
+    let live = TestLive::default();
+
+    // Clean history: tools may be dropped, and the reason is recorded.
+    let clean = choose(&router, &live, &catalog, "low", None, &tiny_body()).expect("clean");
+    assert!(clean.degraded.contains(&"tools".to_owned()));
+
+    // Tool history: dropping tools would corrupt the loop, so the request fails.
+    let dirty = with_tool_history(tiny_body());
+    let error = choose(&router, &live, &catalog, "low", None, &dirty)
+        .expect_err("must not drop tools mid-loop");
+    match error {
+        RouteError::NoEligible { excluded, .. } => assert!(
+            excluded
+                .iter()
+                .any(|entry| entry.reason.contains("tool calling")),
+            "{excluded:?}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn on_device_is_the_last_resort_when_an_apple_endpoint_exists() {
+    let catalog = Catalog {
+        endpoints: vec![endpoint(
+            "apple",
+            "apple-3b",
+            4_096,
+            Some(price(0.0, 0.0)),
+            caps(false, false, false),
+            true,
+        )],
+        providers: vec![provider("apple", true, 1)],
+    };
+    let router = standard_router();
+    let body = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":64});
+    let decision =
+        choose(&router, &TestLive::default(), &catalog, "free", None, &body).expect("on-device");
+    assert_eq!(decision.provider_id, "apple");
+    assert_eq!(decision.model_id, "apple-3b");
+    assert!(decision.degraded.contains(&"on-device".to_owned()));
+    assert!(decision.header_value().contains("on-device"));
+}
+
+#[test]
+fn a_session_pin_holds_across_turns_and_expires_with_the_ttl() {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let router = make_router(modes(), QualityTable::default(), clock.clone());
+    let live = TestLive::default();
+    let first = Catalog {
+        endpoints: vec![
+            endpoint(
+                "acme",
+                "gpt-4o",
+                128_000,
+                Some(price(2.5, 10.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "acme",
+                "llama-3.3-70b",
+                128_000,
+                Some(price(0.59, 0.79)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("acme", true, 2)],
+    };
+    let mut better = first.clone();
+    better.endpoints.push(endpoint(
+        "acme",
+        "claude-3-5-sonnet",
+        200_000,
+        Some(price(3.0, 15.0)),
+        caps(true, false, true),
+        true,
+    ));
+
+    let decision = choose(&router, &live, &first, "best", Some("s1"), &tiny_body()).expect("first");
+    assert_eq!(decision.model_id, "gpt-4o");
+    router.confirm_success(Some("s1"), &decision.provider_id, &decision.model_id);
+
+    let pinned = choose(&router, &live, &better, "best", Some("s1"), &tiny_body()).expect("pinned");
+    assert_eq!(pinned.model_id, "gpt-4o");
+    assert!(pinned.why.contains(&"affinity".to_owned()));
+
+    clock.advance_secs(31 * 60);
+    let expired =
+        choose(&router, &live, &better, "best", Some("s1"), &tiny_body()).expect("expired");
+    assert_eq!(expired.model_id, "claude-3-5-sonnet");
+    assert!(!expired.why.contains(&"affinity".to_owned()));
+}
+
+#[test]
+fn objectives_match_the_documented_formulas() {
+    // Two identical, free models whose only difference is learned health.
+    let catalog = Catalog {
+        endpoints: vec![
+            endpoint(
+                "fast",
+                "llama-3.3-70b",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "slow",
+                "llama-3.3-70b",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("fast", true, 1), provider("slow", true, 1)],
+    };
+    let router = standard_router();
+    let mut live = TestLive::default();
+    live.headroom.insert("slow".to_owned(), 0.1);
+    live.reliability
+        .insert(("slow".to_owned(), "llama-3.3-70b".to_owned()), 0.5);
+    live.latency
+        .insert(("slow".to_owned(), "llama-3.3-70b".to_owned()), 0.2);
+
+    let decision = choose(&router, &live, &catalog, "free", None, &tiny_body()).expect("quality");
+    assert_eq!(decision.provider_id, "fast");
+    // health = .4*1 + .3*1 + .3*1; quality .78.
+    let expected = 0.55 * 0.78 + 0.35;
+    assert!(
+        (decision.score - expected).abs() < 1e-9,
+        "{} vs {expected}",
+        decision.score
+    );
+
+    let slow_only = Catalog {
+        endpoints: vec![endpoint(
+            "slow",
+            "llama-3.3-70b",
+            128_000,
+            Some(price(0.0, 0.0)),
+            caps(true, false, true),
+            true,
+        )],
+        providers: vec![provider("slow", true, 1)],
+    };
+    let slow = choose(&router, &live, &slow_only, "free", None, &tiny_body()).expect("slow");
+    assert!(decision.score > slow.score);
+
+    // `value` uses sqrt(quality * cost_score).
+    let value_mode = Mode {
+        id: "value".to_owned(),
+        label: "Value".to_owned(),
+        max_price: PriceCeiling {
+            input: 10.0,
+            output: 10.0,
+        },
+        max_request_cost: Some(1.0),
+        monthly_budget: 0.0,
+        min_quality: 0.0,
+        objective: Objective::Value,
+        on_budget_end: OnBudgetEnd::Fail,
+    };
+    let value_router = make_router(
+        vec![value_mode],
+        QualityTable::default(),
+        Arc::new(ManualClock::new(NOW)),
+    );
+    let paid = Catalog {
+        endpoints: vec![
+            endpoint(
+                "acme",
+                "qwen-3-32b",
+                128_000,
+                Some(price(0.10, 0.20)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "acme",
+                "llama-3.3-70b",
+                128_000,
+                Some(price(0.59, 0.79)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("acme", true, 2)],
+    };
+    let decision = choose(
+        &value_router,
+        &TestLive::default(),
+        &paid,
+        "value",
+        None,
+        &tiny_body(),
+    )
+    .expect("value");
+    assert!(
+        decision.score > 0.0 && decision.score <= 1.0,
+        "{}",
+        decision.score
+    );
+    assert!(
+        decision.why.contains(&"value".to_owned()) || decision.why.contains(&"cost".to_owned())
+    );
+}
+
+#[test]
+fn normalizer_detects_caps_and_computes_a_stable_session_key() {
+    let router = standard_router();
+    let body = with_tools(with_vision(with_json(json!({
+        "messages": [
+            {"role": "system", "content": "be terse"},
+            {"role": "user", "content": "hello"}
+        ],
+        "stream": true
+    }))));
+    let request = router
+        .request_with_session("free", None, None, &body)
+        .expect("request");
+    assert!(request.normalized.tools);
+    assert!(request.normalized.vision);
+    assert!(request.normalized.json_schema);
+    assert!(request.normalized.stream);
+    let key = request.normalized.session_key.clone().expect("hash key");
+    assert_eq!(key.len(), 64);
+
+    let again = router
+        .request_with_session("free", None, None, &body)
+        .expect("request");
+    assert_eq!(again.normalized.session_key.as_deref(), Some(key.as_str()));
+
+    let header = router
+        .request_with_session("free", None, Some("client-session"), &body)
+        .expect("request");
+    assert_eq!(
+        header.normalized.session_key.as_deref(),
+        Some("client-session")
+    );
+}
+
+#[test]
+fn max_tokens_is_clamped_to_the_model_output_limit() {
+    let catalog = Catalog {
+        endpoints: vec![Endpoint {
+            model: UpstreamModel {
+                id: "claude-3-5-sonnet".to_owned(),
+                context_length: Some(200_000),
+                max_output_tokens: Some(256),
+                text_output: true,
+                pricing: Some(price(1.0, 2.0)),
+                supported_parameters: Vec::new(),
+                capabilities: caps(true, false, true),
+            },
+            ..endpoint(
+                "acme",
+                "claude-3-5-sonnet",
+                200_000,
+                Some(price(1.0, 2.0)),
+                caps(true, false, true),
+                true,
+            )
+        }],
+        providers: vec![provider("acme", true, 1)],
+    };
+    let router = standard_router();
+    let body = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":4096});
+    let decision =
+        choose(&router, &TestLive::default(), &catalog, "best", None, &body).expect("clamped");
+    assert_eq!(decision.max_tokens, 256);
+    assert!(decision.worst_case > 0.0);
+}
+
+#[test]
+fn routing_p99_stays_under_five_milliseconds_in_debug() {
+    let mut endpoints = Vec::new();
+    let prices = [0.0, 0.05, 0.1, 0.2, 0.59, 1.0, 2.5, 3.0];
+    for provider_index in 0..10 {
+        for model_index in 0..10 {
+            let id = match model_index % 4 {
+                0 => "llama-3.3-70b",
+                1 => "qwen-3-32b",
+                2 => "mistral-small",
+                _ => "deepseek-chat",
+            };
+            let mut endpoint = endpoint(
+                &format!("p{provider_index}"),
+                &format!("{id}-{provider_index}-{model_index}"),
+                200_000,
+                Some(price(
+                    prices[model_index % prices.len()],
+                    prices[(model_index + 1) % prices.len()],
+                )),
+                caps(true, true, true),
+                true,
+            );
+            endpoint.provider_index = provider_index;
+            endpoints.push(endpoint);
+        }
+    }
+    let catalog = Catalog {
+        endpoints,
+        providers: (0..10)
+            .map(|index| provider(&format!("p{index}"), true, 10))
+            .collect(),
+    };
+    let router = standard_router();
+    let live = TestLive::default();
+
+    for _ in 0..100 {
+        let _ = choose(&router, &live, &catalog, "low", None, &tiny_body());
+    }
+
+    let iterations = 10_000;
+    let mut timings = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let started = Instant::now();
+        let request = router
+            .request_with_session("low", None, None, &tiny_body())
+            .expect("request");
+        let _ = router.choose_with(&request, &catalog, &live);
+        timings.push(started.elapsed().as_nanos() as u64);
+    }
+    timings.sort_unstable();
+    let p99 = timings[(iterations * 99 / 100).min(iterations - 1)];
+    println!("routing p99: {:.3} ms", p99 as f64 / 1_000_000.0);
+    assert!(p99 < 5_000_000, "routing p99 {} ns exceeds 5 ms", p99);
+}

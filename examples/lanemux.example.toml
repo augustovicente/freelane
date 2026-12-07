@@ -85,6 +85,8 @@ preset = "ollama"
 # and how much of the total is estimated rather than reported.
 
 [quality]
-# Curated family -> 0.0–1.0. Loaded in M1; consumed by scoring in M3.
-"glm" = 0.88
-"qwen" = 0.80
+# Curated family -> 0.0–1.0. The built-in table ships with the code; entries
+# here override it, and `default` sets the unknown-family score (0.55).
+# "glm" = 0.88
+# "qwen" = 0.80
+# default = 0.55
