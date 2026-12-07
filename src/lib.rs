@@ -17,6 +17,7 @@ pub mod presets;
 pub mod pricing;
 pub mod provider;
 pub mod quality;
+pub mod response;
 pub mod router;
 pub mod secret;
 pub mod server;

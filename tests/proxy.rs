@@ -693,3 +693,88 @@ base_url = "{upstream_base}/v1"
         })
     );
 }
+
+// ---- M11: wrapper artefacts never reach the caller ----------------------
+
+const WRAPPED_BODY: &[u8] = br#"{"id":"chatcmpl-wrapped","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"<final_answer>first, unsent</final_answer><final_answer>the settled answer</final_answer>"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4}}"#;
+
+async fn wrapped_chat() -> Response {
+    json_response(Bytes::from_static(WRAPPED_BODY))
+}
+
+async fn wrapped_stream() -> Response {
+    let chunks = vec![
+        Ok::<_, std::io::Error>(Bytes::from_static(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<final_\"}}]}\n\n",
+        )),
+        Ok(Bytes::from_static(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer>the settled answer</final_answer>\"}}]}\n\n",
+        )),
+        Ok(Bytes::from_static(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
+        )),
+        Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+    ];
+    sse(Body::from_stream(futures_util::stream::iter(chunks)))
+}
+
+#[tokio::test]
+async fn wrapper_tags_are_stripped_from_non_streamed_replies() {
+    let upstream = models_router(vec![model("fake-model", 131_072, true, true)])
+        .route("/v1/chat/completions", post(wrapped_chat));
+    let (upstream_base, _upstream) = spawn(upstream).await;
+    let (proxy, _proxy, _state) = start_proxy(&config_for(
+        "acme",
+        &format!("{upstream_base}/v1"),
+        r#"{ kind = "all" }"#,
+    ))
+    .await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{proxy}/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "model": "acme/fake-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": false
+        }))
+        .send()
+        .await
+        .expect("proxy request");
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "the settled answer"
+    );
+    assert_eq!(body["usage"]["completion_tokens"], 4);
+}
+
+#[tokio::test]
+async fn wrapper_tags_are_stripped_from_streams_split_across_chunks() {
+    let upstream = models_router(vec![model("fake-model", 131_072, true, true)])
+        .route("/v1/chat/completions", post(wrapped_stream));
+    let (upstream_base, _upstream) = spawn(upstream).await;
+    let (proxy, _proxy, _state) = start_proxy(&config_for(
+        "acme",
+        &format!("{upstream_base}/v1"),
+        r#"{ kind = "all" }"#,
+    ))
+    .await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{proxy}/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "model": "acme/fake-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .expect("proxy request");
+    let text = response.text().await.expect("stream body");
+    assert!(!text.contains("<final_"), "{text}");
+    assert!(!text.contains("</final_answer>"), "{text}");
+    assert!(text.contains("the settled answer"), "{text}");
+    assert!(text.contains("\"usage\""), "{text}");
+}

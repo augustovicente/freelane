@@ -1854,7 +1854,20 @@ pub fn install_service(env: &SetupEnv, no_service: bool, dry_run: bool) -> Servi
             }
         }
         let mut started = false;
-        if changed && env.commands_enabled {
+        if env.commands_enabled {
+            // A LaunchAgent captures its environment at bootstrap time.
+            // `bootstrap` refuses an already-loaded label and `kickstart -k`
+            // starts the process with the *old* environment, so a rotated
+            // `LANEMUX_KEY` would leave a service that rejects every client.
+            // Boot the label out first, then bootstrap the plist we just wrote.
+            let _ = env.command(
+                "launchctl",
+                &[
+                    "bootout".to_owned(),
+                    format!("gui/{}", uid()),
+                    path.display().to_string(),
+                ],
+            );
             let args = vec![
                 "bootstrap".to_owned(),
                 format!("gui/{}", uid()),
