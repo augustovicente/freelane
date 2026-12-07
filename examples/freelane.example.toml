@@ -1,10 +1,9 @@
 # freelane.toml — M1 example.
 #
-# Copy this to ./freelane.toml (or ~/.config/freelane/freelane.toml) and
-# replace the references. Credentials are always references: `env:NAME`,
-# `keychain:service`, or `gh:cli`. A literal key is rejected on purpose.
+# Copy to ./freelane.toml (or ~/.config/freelane/freelane.toml) and adjust.
+# Credentials are always references: `env:NAME`, `keychain:service`, or
+# `gh:cli`. A literal key is rejected on purpose.
 #
-# Then:
 #   export FREELANE_KEY="$(openssl rand -hex 32)"
 #   cargo run -- serve
 #   curl -s http://127.0.0.1:8787/v1/models \
@@ -21,22 +20,21 @@ sticky_ttl_minutes = 30
 # 0.0 means paid models are never eligible. M1 only routes free models.
 max_cost = 0.0
 
-# A preset fills base_url, auth, free and limits. Override any field.
-# This preset reads env:OPENROUTER_API_KEY; on macOS you can switch to
-# keychain:freelane/openrouter after storing the key with `freelane providers add`.
-[providers.openrouter]
-preset = "openrouter"
-
-# Anything OpenAI-compatible works with no code and no preset.
-[providers.myllm]
-base_url = "http://127.0.0.1:8081/v1"
-auth = { type = "none" }
-free = { kind = "all" }
-limits = { rpm = 60 }
-
-# A local runtime already running on the standard port.
+# A local runtime on the standard port. Works offline and needs no key.
 [providers.ollama]
 preset = "ollama"
+
+# A preset fills base_url, auth, free and limits. This one reads
+# env:OPENROUTER_API_KEY (or override with key = "keychain:..." on macOS).
+# [providers.openrouter]
+# preset = "openrouter"
+
+# Anything OpenAI-compatible works with no code and no preset.
+# [providers.myllm]
+# base_url = "http://127.0.0.1:8081/v1"
+# auth = { type = "none" }
+# free = { kind = "all" }
+# limits = { rpm = 60 }
 
 [quality]
 # Curated family -> 0.0–1.0. Loaded in M1; consumed by scoring in M3.
