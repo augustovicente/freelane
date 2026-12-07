@@ -1420,6 +1420,9 @@ pub fn install_apple_service(env: &SetupEnv, no_service: bool, dry_run: bool) ->
             note: "lanemux-apple is not installed".to_owned(),
         };
     };
+    // The helper path is only read inside the macOS block; keep the binding
+    // used on other platforms so clippy stays quiet.
+    let _ = &helper;
 
     if dry_run {
         return ServiceOutcome {

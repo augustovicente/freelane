@@ -119,6 +119,7 @@ jobs:
   # runners do not have. Build one universal helper here and hand it to the
   # darwin artifact jobs.
   build-apple-bridge:
+    if: ${{ !github.event.pull_request }}
     runs-on: "macos-26"
     steps:
       - uses: actions/checkout@v6
@@ -126,12 +127,16 @@ jobs:
           persist-credentials: false
           submodules: recursive
       - name: Build universal lanemux-apple
-        run: swift build -c release --package-path apple --arch arm64 --arch x86_64
+        run: |
+          swift build -c release --package-path apple --arch arm64 --arch x86_64
+          bin="$(swift build -c release --package-path apple --arch arm64 --arch x86_64 --show-bin-path)"
+          test -x "$bin/lanemux-apple"
+          cp "$bin/lanemux-apple" lanemux-apple
       - name: Upload the bridge
         uses: actions/upload-artifact@v7
         with:
           name: lanemux-apple
-          path: apple/.build/out/Products/Release/lanemux-apple
+          path: lanemux-apple
           if-no-files-found: error
 
   build-local-artifacts:
