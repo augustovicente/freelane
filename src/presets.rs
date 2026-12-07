@@ -4,6 +4,8 @@
 //! the user's provider block, and a provider that is not listed here works
 //! exactly the same way with an explicit block.
 
+use crate::pricing::PricePreference;
+
 /// How a preset authenticates. The env name is only a default reference; the
 /// user may replace it with `key = "keychain:..."`.
 #[derive(Debug, Clone, Copy)]
@@ -35,6 +37,7 @@ pub struct Preset {
     pub auth: PresetAuth,
     pub free: PresetFree,
     pub limits: PresetLimits,
+    pub pricing: PricePreference,
     /// M0 quirks live next to the value that needs them.
     pub notes: &'static str,
 }
@@ -60,6 +63,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://openrouter.ai/api/v1",
         auth: PresetAuth::Env("OPENROUTER_API_KEY"),
         free: PresetFree::PricingZero,
+        pricing: PricePreference::Provider,
         limits: limits(20, 50),
         notes: "widest free pool; /models is public so sync costs nothing",
     },
@@ -68,6 +72,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://opencode.ai/zen/v1",
         auth: PresetAuth::Env("OPENCODE_API_KEY"),
         free: PresetFree::PricingZero,
+        pricing: PricePreference::Provider,
         limits: limits(20, 100),
         notes: "promotions rotate out without notice; 402 means evict, do not retry",
     },
@@ -76,6 +81,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://opencode.ai/zen/v1",
         auth: PresetAuth::Env("OPENCODE_API_KEY"),
         free: PresetFree::PricingZero,
+        pricing: PricePreference::Provider,
         limits: limits(20, 100),
         notes: "plan windows; base URL to be confirmed in M0",
     },
@@ -84,6 +90,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.githubcopilot.com",
         auth: PresetAuth::GitHubCopilot,
         free: PresetFree::Allow(&["gpt-4.1", "gpt-4o", "claude-sonnet-4"]),
+        pricing: PricePreference::Provider,
         limits: PresetLimits {
             rpm: None,
             rpd: None,
@@ -96,6 +103,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "stdio://lanemux-apple",
         auth: PresetAuth::None,
         free: PresetFree::All,
+        pricing: PricePreference::AllFree,
         limits: NO_LIMITS,
         notes: "on-device, ~4k context, last resort; bridge arrives in M4",
     },
@@ -104,6 +112,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.groq.com/openai/v1",
         auth: PresetAuth::Env("GROQ_API_KEY"),
         free: PresetFree::PricingZero,
+        pricing: PricePreference::Provider,
         limits: limits(30, 1_000),
         notes: "very fast; free tier is per-model",
     },
@@ -112,6 +121,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.cerebras.ai/v1",
         auth: PresetAuth::Env("CEREBRAS_API_KEY"),
         free: PresetFree::PricingZero,
+        pricing: PricePreference::Provider,
         limits: limits(30, 1_000),
         notes: "fast",
     },
@@ -120,6 +130,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.together.xyz/v1",
         auth: PresetAuth::Env("TOGETHER_API_KEY"),
         free: PresetFree::Allow(&[]),
+        pricing: PricePreference::Provider,
         limits: limits(20, 50),
         notes: "free list is explicit; list the models you can use",
     },
@@ -128,6 +139,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.mistral.ai/v1",
         auth: PresetAuth::Env("MISTRAL_API_KEY"),
         free: PresetFree::Allow(&[]),
+        pricing: PricePreference::Provider,
         limits: limits(20, 50),
         notes: "free list is explicit",
     },
@@ -136,6 +148,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.deepseek.com/v1",
         auth: PresetAuth::Env("DEEPSEEK_API_KEY"),
         free: PresetFree::Allow(&[]),
+        pricing: PricePreference::Provider,
         limits: limits(20, 50),
         notes: "free list is explicit",
     },
@@ -144,6 +157,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         auth: PresetAuth::Env("GEMINI_API_KEY"),
         free: PresetFree::PricingZero,
+        pricing: PricePreference::Provider,
         limits: limits(15, 1_000),
         notes: "OpenAI-compatible path; pricing metadata varies by model",
     },
@@ -152,6 +166,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "http://127.0.0.1:11434/v1",
         auth: PresetAuth::None,
         free: PresetFree::All,
+        pricing: PricePreference::AllFree,
         limits: NO_LIMITS,
         notes: "auto-detected local runtime",
     },
@@ -160,6 +175,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "http://127.0.0.1:1234/v1",
         auth: PresetAuth::None,
         free: PresetFree::All,
+        pricing: PricePreference::AllFree,
         limits: NO_LIMITS,
         notes: "auto-detected local runtime",
     },
@@ -168,6 +184,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "http://127.0.0.1:8000/v1",
         auth: PresetAuth::None,
         free: PresetFree::All,
+        pricing: PricePreference::AllFree,
         limits: NO_LIMITS,
         notes: "auto-detected local runtime",
     },
@@ -176,6 +193,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "http://127.0.0.1:8080/v1",
         auth: PresetAuth::None,
         free: PresetFree::All,
+        pricing: PricePreference::AllFree,
         limits: NO_LIMITS,
         notes: "auto-detected local runtime",
     },

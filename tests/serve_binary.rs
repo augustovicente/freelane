@@ -79,6 +79,14 @@ free = {{ kind = "all" }}
         .arg(&config_path)
         .env("LANEMUX_KEY", "serve-test-key")
         .env("RUST_LOG", "warn")
+        .env("LANEMUX_MODELS_DEV", "off")
+        .env(
+            "LANEMUX_STATE_DIR",
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-tmp")
+                .join(format!("serve-state-{}", std::process::id())),
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

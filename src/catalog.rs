@@ -1,7 +1,7 @@
-//! The in-memory catalog built from each provider's `/models` endpoint.
+//! The in-memory catalog: endpoints, resolved prices and provider status.
 //!
-//! M1 discovers once at startup. M2 replaces this with a diffing sync loop;
-//! the shape stays the same so routing does not have to change.
+//! M1 discovered once at startup. M2 keeps the same endpoint shape and adds a
+//! diffing sync loop ([`sync`]) that hot-swaps the catalog without a restart.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,6 +9,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 
 use crate::model::UpstreamModel;
+use crate::pricing::{PriceBook, ResolvedPrice};
 use crate::provider::Provider;
 use crate::spec::FreeRule;
 
@@ -19,6 +20,14 @@ pub struct Endpoint {
     pub provider_id: String,
     pub model: UpstreamModel,
     pub free: bool,
+    /// The price that admission and spend actually use, with provenance.
+    pub price: Option<ResolvedPrice>,
+}
+
+impl Endpoint {
+    pub fn pricing(&self) -> Option<crate::model::Pricing> {
+        self.price.map(|resolved| resolved.pricing)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -55,11 +64,35 @@ impl Catalog {
             .filter(|endpoint| endpoint.free)
             .count()
     }
+
+    /// Models this provider currently contributes, in catalog order.
+    pub fn models_for(&self, provider_index: usize) -> Vec<UpstreamModel> {
+        self.endpoints
+            .iter()
+            .filter(|endpoint| endpoint.provider_index == provider_index)
+            .map(|endpoint| endpoint.model.clone())
+            .collect()
+    }
+}
+
+/// One provider's contribution to a catalog build.
+struct ProviderData {
+    index: usize,
+    id: String,
+    base_url: String,
+    free_rule: FreeRule,
+    models: Vec<UpstreamModel>,
+    error: Option<String>,
+    reachable: bool,
 }
 
 /// Ask every provider for its catalog concurrently. Failures are data, not
 /// startup errors: a dead provider must not stop the gateway from serving.
-pub async fn discover(providers: &[Arc<dyn Provider>], timeout: Duration) -> Catalog {
+pub async fn discover(
+    providers: &[Arc<dyn Provider>],
+    timeout: Duration,
+    prices: &PriceBook,
+) -> Catalog {
     let results = join_all(providers.iter().enumerate().map(|(index, provider)| {
         let id = provider.id().to_owned();
         let base_url = provider.spec().base_url.clone();
@@ -71,64 +104,163 @@ pub async fn discover(providers: &[Arc<dyn Provider>], timeout: Duration) -> Cat
     }))
     .await;
 
+    let data = results
+        .into_iter()
+        .map(|(index, id, base_url, free_rule, outcome)| match outcome {
+            Ok(Ok(models)) => ProviderData {
+                index,
+                id,
+                base_url,
+                free_rule,
+                models,
+                error: None,
+                reachable: true,
+            },
+            Ok(Err(error)) => ProviderData {
+                index,
+                id,
+                base_url,
+                free_rule,
+                models: Vec::new(),
+                error: Some(error.to_string()),
+                reachable: false,
+            },
+            Err(_) => ProviderData {
+                index,
+                id,
+                base_url,
+                free_rule,
+                models: Vec::new(),
+                error: Some(format!(
+                    "catalog request timed out after {}s",
+                    timeout.as_secs()
+                )),
+                reachable: false,
+            },
+        })
+        .collect::<Vec<_>>();
+
+    assemble(providers, data, prices)
+}
+
+/// Refresh the catalog. `only` limits the fetch to one provider (the forced
+/// refresh after a burst of `404`/`402`); a failed refresh keeps the previous
+/// models instead of evicting a working pool.
+pub async fn sync(
+    providers: &[Arc<dyn Provider>],
+    current: &Catalog,
+    prices: &PriceBook,
+    only: Option<&str>,
+    timeout: Duration,
+) -> Catalog {
+    let selected = providers
+        .iter()
+        .enumerate()
+        .filter(|(_, provider)| only.is_none_or(|wanted| provider.id() == wanted))
+        .map(|(index, provider)| (index, provider.clone()))
+        .collect::<Vec<_>>();
+
+    let results = join_all(selected.into_iter().map(|(index, provider)| async move {
+        let outcome = tokio::time::timeout(timeout, provider.list_models()).await;
+        (index, outcome)
+    }))
+    .await;
+
+    let fetched = results
+        .into_iter()
+        .map(|(index, outcome)| {
+            (
+                index,
+                match outcome {
+                    Ok(Ok(models)) => Some(models),
+                    _ => None,
+                },
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+
+    let data = providers
+        .iter()
+        .enumerate()
+        .map(|(index, provider)| {
+            let previous = current.models_for(index);
+            let error = match fetched.get(&index) {
+                // Not selected: keep serving the last known model list.
+                None => None,
+                Some(Some(_)) => None,
+                Some(None) => {
+                    Some("catalog refresh failed; keeping the previous snapshot".to_owned())
+                }
+            };
+            let reachable = match fetched.get(&index) {
+                None => current
+                    .providers
+                    .get(index)
+                    .map(|status| status.reachable)
+                    .unwrap_or(true),
+                Some(Some(_)) => true,
+                Some(None) => false,
+            };
+            let models = match fetched.get(&index) {
+                Some(Some(models)) => models.clone(),
+                _ => previous,
+            };
+            ProviderData {
+                index,
+                id: provider.id().to_owned(),
+                base_url: provider.spec().base_url.clone(),
+                free_rule: provider.spec().free.clone(),
+                models,
+                error,
+                reachable,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    assemble(providers, data, prices)
+}
+
+fn assemble(
+    providers: &[Arc<dyn Provider>],
+    data: Vec<ProviderData>,
+    prices: &PriceBook,
+) -> Catalog {
     let mut catalog = Catalog::default();
 
-    for (index, id, base_url, free_rule, outcome) in results {
-        match outcome {
-            Ok(Ok(mut models)) => {
-                models.sort_by(|left, right| left.id.cmp(&right.id));
-                let model_count = models.len();
-                let free_count = models
-                    .iter()
-                    .filter(|model| free_rule.is_free(model))
-                    .count();
+    for mut provider in data {
+        provider
+            .models
+            .sort_by(|left, right| left.id.cmp(&right.id));
 
-                for model in models {
-                    let free = free_rule.is_free(&model);
-                    catalog.endpoints.push(Endpoint {
-                        provider_index: index,
-                        provider_id: id.clone(),
-                        model,
-                        free,
-                    });
-                }
+        let spec = providers
+            .get(provider.index)
+            .map(|provider| provider.spec());
+        let mut free_count = 0;
 
-                catalog.providers.push(ProviderStatus {
-                    id,
-                    base_url,
-                    reachable: true,
-                    model_count,
-                    free_count,
-                    error: None,
-                    free_rule,
-                });
+        for model in &provider.models {
+            let free = provider.free_rule.is_free(model);
+            if free {
+                free_count += 1;
             }
-            Ok(Err(error)) => {
-                catalog.providers.push(ProviderStatus {
-                    id,
-                    base_url,
-                    reachable: false,
-                    model_count: 0,
-                    free_count: 0,
-                    error: Some(error.to_string()),
-                    free_rule,
-                });
-            }
-            Err(_) => {
-                catalog.providers.push(ProviderStatus {
-                    id,
-                    base_url,
-                    reachable: false,
-                    model_count: 0,
-                    free_count: 0,
-                    error: Some(format!(
-                        "catalog request timed out after {}s",
-                        timeout.as_secs()
-                    )),
-                    free_rule,
-                });
-            }
+            let price = spec.and_then(|spec| prices.resolve(spec, model));
+            catalog.endpoints.push(Endpoint {
+                provider_index: provider.index,
+                provider_id: provider.id.clone(),
+                model: model.clone(),
+                free,
+                price,
+            });
         }
+
+        catalog.providers.push(ProviderStatus {
+            id: provider.id,
+            base_url: provider.base_url,
+            reachable: provider.reachable,
+            model_count: provider.models.len(),
+            free_count,
+            error: provider.error,
+            free_rule: provider.free_rule,
+        });
     }
 
     // Stable order: config provider order, then model id.
@@ -137,4 +269,106 @@ pub async fn discover(providers: &[Arc<dyn Provider>], timeout: Duration) -> Cat
     });
 
     catalog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Capabilities, Pricing};
+    use crate::pricing::PriceSource;
+    use crate::spec::{AuthStrategy, ProviderSpec};
+    use axum::http::HeaderMap;
+
+    fn spec(id: &str) -> Arc<dyn Provider> {
+        struct Stub(ProviderSpec);
+        impl Provider for Stub {
+            fn id(&self) -> &str {
+                &self.0.id
+            }
+            fn spec(&self) -> &ProviderSpec {
+                &self.0
+            }
+            fn list_models(
+                &self,
+            ) -> crate::provider::ProviderFuture<
+                '_,
+                Result<Vec<UpstreamModel>, crate::provider::UpstreamError>,
+            > {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn chat(
+                &self,
+                _request: crate::provider::ChatRequest,
+            ) -> crate::provider::ProviderFuture<
+                '_,
+                Result<crate::provider::ChatResponse, crate::provider::UpstreamError>,
+            > {
+                Box::pin(async {
+                    Err(crate::provider::UpstreamError::Unimplemented(
+                        "stub".to_owned(),
+                    ))
+                })
+            }
+        }
+        Arc::new(Stub(ProviderSpec {
+            id: id.to_owned(),
+            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            auth: AuthStrategy::None,
+            free: FreeRule::All,
+            limits: Default::default(),
+            headers: HeaderMap::new(),
+            pricing: Default::default(),
+        }))
+    }
+
+    #[test]
+    fn endpoints_carry_resolved_prices() {
+        let providers = vec![spec("local")];
+        let data = vec![ProviderData {
+            index: 0,
+            id: "local".to_owned(),
+            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            free_rule: FreeRule::All,
+            models: vec![UpstreamModel {
+                id: "m".to_owned(),
+                context_length: Some(4_096),
+                pricing: None,
+                supported_parameters: Vec::new(),
+                capabilities: Capabilities::default(),
+            }],
+            error: None,
+            reachable: true,
+        }];
+        // AllFree comes from the preset/config, not from the free rule.
+        let prices = PriceBook::default();
+        let catalog = assemble(&providers, data, &prices);
+        assert_eq!(catalog.endpoints.len(), 1);
+        // The stub's default preference is Provider and its model has no
+        // price, so it stays unknown.
+        assert!(catalog.endpoints[0].price.is_none());
+        assert!(catalog.endpoints[0].free);
+        assert_eq!(catalog.providers[0].free_count, 1);
+    }
+
+    #[test]
+    fn unknown_prices_stay_none() {
+        let endpoint = Endpoint {
+            provider_index: 0,
+            provider_id: "a".to_owned(),
+            model: UpstreamModel {
+                id: "m".to_owned(),
+                context_length: None,
+                pricing: Some(Pricing {
+                    prompt: 0.0,
+                    completion: 0.0,
+                }),
+                supported_parameters: Vec::new(),
+                capabilities: Capabilities::default(),
+            },
+            free: true,
+            price: None,
+        };
+        let _ = PriceSource::Provider;
+        assert!(endpoint.pricing().is_none());
+    }
 }

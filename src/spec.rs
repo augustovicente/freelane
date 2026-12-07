@@ -7,7 +7,10 @@ use std::fmt;
 
 use axum::http::HeaderMap;
 
+use std::collections::HashMap;
+
 use crate::model::UpstreamModel;
+use crate::pricing::PricePreference;
 use crate::secret::SecretRef;
 
 /// How to authenticate an upstream request.
@@ -98,6 +101,25 @@ pub struct HeaderLimits {
     pub reset: Option<String>,
 }
 
+/// Where a provider's prices should come from. Provider-specific so a
+/// reseller can force models.dev while a local runtime declares everything
+/// free.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderPricing {
+    pub preference: PricePreference,
+    /// Provider-scoped model overrides, keyed by upstream model id.
+    pub overrides: HashMap<String, crate::model::Pricing>,
+}
+
+impl Default for ProviderPricing {
+    fn default() -> Self {
+        Self {
+            preference: PricePreference::Provider,
+            overrides: HashMap::new(),
+        }
+    }
+}
+
 /// Everything the provider layer needs, and nothing vendor-specific.
 #[derive(Debug, Clone)]
 pub struct ProviderSpec {
@@ -108,6 +130,8 @@ pub struct ProviderSpec {
     pub limits: Limits,
     /// Extra non-secret headers (for example OpenRouter attribution headers).
     pub headers: HeaderMap,
+    /// Price trust preference and any provider-local overrides.
+    pub pricing: ProviderPricing,
 }
 
 impl ProviderSpec {
