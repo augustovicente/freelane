@@ -82,6 +82,9 @@ pub struct BootstrapOptions {
     /// M4 gates routing on observed evidence. Tests inject declared caps with
     /// `Off`; production defaults to `Enforce`.
     pub admission: AdmissionMode,
+    /// Test seam for desktop notifications. `None` uses a no-op sink; `serve`
+    /// injects the macOS `osascript` notifier explicitly.
+    pub notifier: Option<Arc<dyn crate::state::Notifier>>,
 }
 
 impl Default for BootstrapOptions {
@@ -92,6 +95,7 @@ impl Default for BootstrapOptions {
             models_dev: None,
             fetch_models_dev: false,
             admission: AdmissionMode::Enforce,
+            notifier: None,
         }
     }
 }
@@ -197,8 +201,13 @@ pub async fn bootstrap_with(
         .store_path
         .clone()
         .unwrap_or_else(store::default_db_path);
-    let runtime = RuntimeState::open(&store_path, &config, clock)
-        .with_context(|| format!("opening state at {}", store_path.display()))?;
+    let runtime = match options.notifier.clone() {
+        Some(notifier) => {
+            RuntimeState::open_with_notifier(&store_path, &config, options.clock.clone(), notifier)
+        }
+        None => RuntimeState::open(&store_path, &config, options.clock.clone()),
+    }
+    .with_context(|| format!("opening state at {}", store_path.display()))?;
     let evidence = crate::admission::Evidence::from_records(
         crate::store::load_evidence(&store_path).unwrap_or_default(),
     );
@@ -513,6 +522,7 @@ async fn chat_completions(
                 error.retry_after(),
             );
             state.note_sync_error(&decision.provider_id, kind);
+            sync_credential_rejection(&state, &decision.provider_id, kind);
             release_reservation(&state, &decision, reserved);
             state.router.break_pin(decision.session.as_deref());
             state.runtime.record_request(RequestRecord {
@@ -707,6 +717,7 @@ fn observe_arm_failure(
         error.retry_after(),
     );
     state.note_sync_error(provider, kind);
+    sync_credential_rejection(state, provider, kind);
     state.runtime.record_request(RequestRecord {
         at: state.runtime.now_ms(),
         provider: provider.to_owned(),
@@ -726,6 +737,36 @@ fn release_reservation(state: &AppState, decision: &Decision, reserved: f64) {
     if let Some(mode) = decision.mode.as_deref() {
         state.runtime.release_budget(mode, reserved);
     }
+}
+
+/// A Copilot `401`/`402`/`403` is a credential event, not just an endpoint
+/// failure. Persist it, WARN once and (unless disabled) raise a desktop
+/// notification. The provider boundary records the status and body; this pulls
+/// that snapshot into the shared runtime/doctor view.
+fn sync_credential_rejection(state: &AppState, provider: &str, kind: FailureKind) {
+    if !matches!(kind, FailureKind::Auth | FailureKind::Quota) {
+        return;
+    }
+    let Some(provider_impl) = state
+        .providers
+        .iter()
+        .find(|candidate| candidate.id() == provider)
+    else {
+        return;
+    };
+    let Some(rejection) = provider_impl.credential_rejection() else {
+        return;
+    };
+    if state
+        .runtime
+        .last_rejection_for(provider)
+        .is_some_and(|existing| rejection.at <= existing.at)
+    {
+        return;
+    }
+    state
+        .runtime
+        .record_rejection(provider, rejection.status, &rejection.message);
 }
 
 /// A hedge arm that was dispatched and lost. This is not an endpoint failure:
@@ -1161,6 +1202,14 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     };
 
     let healthy = catalog.providers.iter().any(|provider| provider.reachable);
+    let last_rejection = state.runtime.last_rejection().map(|rejection| {
+        json!({
+            "provider": rejection.provider,
+            "at": clock::iso_utc(rejection.at),
+            "status": rejection.status,
+            "message": rejection.message,
+        })
+    });
 
     Ok(respond(
         Json(json!({
@@ -1170,6 +1219,7 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
             "quota": quota,
             "budgets": budgets,
             "endpoints": endpoints,
+            "last_rejection": last_rejection,
             "sync": {
                 "interval_ms": interval_ms,
                 "last_sync": clock::iso_utc(last_sync),
@@ -1908,6 +1958,7 @@ pub async fn serve(config_path: PathBuf, no_compression: bool) -> anyhow::Result
         } else {
             AdmissionMode::Enforce
         },
+        notifier: Some(Arc::new(crate::state::OsascriptNotifier)),
         ..BootstrapOptions::default()
     };
     let state = bootstrap_with(config, key, options).await?;

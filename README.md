@@ -124,6 +124,8 @@ curl -fsSL https://raw.githubusercontent.com/augustovicente/lanemux/main/install
 lanemux init        # detect what you already have, verify, write, install service
 ```
 
+If this account's Copilot token exchange is unavailable, `lanemux init --copilot-direct` writes `direct_token_fallback = true` for the Copilot provider. That sends the `gh auth token` credential directly to the Copilot account host with the VS Code Copilot identity headers, which is a terms-of-service judgement you are making; it is off by default and never enabled from an environment variable.
+
 macOS release archives and the Homebrew formula also install `lanemux-apple`, the on-device `FoundationModels` bridge on `127.0.0.1:8790`. Linux archives do not contain it, so Apple Intelligence is unavailable there.
 
 `init` finds credentials you already installed — your OpenCode auth store, env vars, `gh auth token` for Copilot, local runtimes on their default ports — verifies them against the live APIs, prices the catalog, and writes the config. See [`docs/SETUP.md`](docs/SETUP.md).

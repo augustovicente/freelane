@@ -27,6 +27,12 @@ min_saving = 0.15
 compress_system = false
 # terse_directive = "Answer telegraphically: ..."
 
+# A provider credential rejection always WARNs; this controls the macOS
+# notification. `lanemux doctor` and /_system/health keep the last rejection
+# either way.
+[notify]
+provider_rejected = true
+
 # free and low are built in; redefine them here only to change a field.
 [modes.free]
 label = "Free"

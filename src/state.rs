@@ -4,9 +4,9 @@
 //! post a [`WriteOp`] to the store's writer thread, so the request hot path is
 //! never blocked on disk.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -17,8 +17,8 @@ use crate::config::Config;
 use crate::mode::Mode;
 use crate::provider::UpstreamError;
 use crate::store::{
-    Database, EndpointRecord, OutcomeRecord, QuotaRecord, RequestRecord, SpendRecord, WriteOp,
-    Writer,
+    Database, EndpointRecord, OutcomeRecord, QuotaRecord, RejectionRecord, RequestRecord,
+    SpendRecord, WriteOp, Writer,
 };
 
 pub const BREAKER_WINDOW: usize = 20;
@@ -383,6 +383,76 @@ pub struct RuntimeState {
     latency: RwLock<HashMap<(String, String), f64>>,
     /// EWMA of `reported_prompt_tokens / estimated_input_tokens` per provider.
     calibration: RwLock<HashMap<String, f64>>,
+    /// Last credential rejection per provider, in memory and persisted.
+    rejections: RwLock<HashMap<String, Rejection>>,
+    /// Providers already notified in the current rejection episode.
+    notified: Mutex<HashSet<String>>,
+    notify_enabled: bool,
+    notifier: Arc<dyn Notifier>,
+}
+
+/// One credential rejection, exactly as `doctor` and `/_system/health` show it.
+#[derive(Debug, Clone)]
+pub struct Rejection {
+    pub provider: String,
+    pub at: i64,
+    pub status: u16,
+    pub message: String,
+}
+
+impl Rejection {
+    pub fn line(&self) -> String {
+        format!(
+            "{} HTTP {} at {}: {}",
+            self.provider,
+            self.status,
+            crate::clock::iso_utc(self.at),
+            self.message.replace('\n', " ")
+        )
+    }
+}
+
+/// A desktop notification sink. The default implementation shells out to
+/// macOS `osascript`; an absent command or a display failure is ignored so a
+/// notification can never affect a request.
+pub trait Notifier: Send + Sync {
+    fn notify(&self, title: &str, body: &str);
+}
+
+pub struct OsascriptNotifier;
+
+impl Notifier for OsascriptNotifier {
+    fn notify(&self, title: &str, body: &str) {
+        let script = format!(
+            "display notification {} with title {}",
+            osascript_string(body),
+            osascript_string(title)
+        );
+        if let Ok(mut child) = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .spawn()
+        {
+            // Reap the child off the request path; dropping it without waiting
+            // would leave a zombie on Unix.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+/// The default when no notifier is injected: tests and one-off processes must
+/// not pop desktop notifications. `serve` wires `OsascriptNotifier` explicitly.
+pub struct NoopNotifier;
+
+impl Notifier for NoopNotifier {
+    fn notify(&self, _title: &str, _body: &str) {}
+}
+
+fn osascript_string(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 /// The latency term saturates at this target: 1 s TTFT scores 0.5.
@@ -394,6 +464,15 @@ const EWMA_ALPHA: f64 = 0.2;
 
 impl RuntimeState {
     pub fn open(path: &Path, config: &Config, clock: Arc<dyn Clock>) -> anyhow::Result<Self> {
+        Self::open_with_notifier(path, config, clock, Arc::new(NoopNotifier))
+    }
+
+    pub fn open_with_notifier(
+        path: &Path,
+        config: &Config,
+        clock: Arc<dyn Clock>,
+        notifier: Arc<dyn Notifier>,
+    ) -> anyhow::Result<Self> {
         let now = clock.now_ms();
         let database = Database::open(path)
             .with_context(|| format!("opening the state database {}", path.display()))?;
@@ -406,6 +485,9 @@ impl RuntimeState {
             .context("loading breaker outcomes")?;
         let stored_spend = database.load_spend().context("loading the spend ledger")?;
         let stored_quota = database.load_quota().context("loading the quota ledger")?;
+        let stored_rejections = database
+            .load_rejections()
+            .context("loading credential rejections")?;
 
         let mut breakers: HashMap<(String, String), Breaker> = HashMap::new();
         for record in stored_outcomes {
@@ -512,6 +594,21 @@ impl RuntimeState {
             .map(|mode| (mode.id.clone(), mode.monthly_budget))
             .collect();
 
+        let rejections = stored_rejections
+            .into_iter()
+            .map(|record| {
+                (
+                    record.provider.clone(),
+                    Rejection {
+                        provider: record.provider,
+                        at: record.at,
+                        status: record.status,
+                        message: record.message,
+                    },
+                )
+            })
+            .collect();
+
         let state = Self {
             clock,
             writer: Writer::spawn(database),
@@ -524,6 +621,10 @@ impl RuntimeState {
             budgets,
             latency: RwLock::new(HashMap::new()),
             calibration: RwLock::new(HashMap::new()),
+            rejections: RwLock::new(rejections),
+            notified: Mutex::new(HashSet::new()),
+            notify_enabled: config.notify.provider_rejected,
+            notifier,
         };
 
         // Persist rolling windows so a restart never hands back spent quota.
@@ -614,6 +715,12 @@ impl RuntimeState {
         status: u16,
         latency_ms: Option<u64>,
     ) {
+        // A successful request re-arms the rejection signal, so a later
+        // credential failure notifies again.
+        self.notified
+            .lock()
+            .expect("notified lock")
+            .remove(provider);
         if let Some(latency_ms) = latency_ms {
             let mut latency = self.latency.write().expect("latency lock");
             let entry = latency
@@ -671,6 +778,85 @@ impl RuntimeState {
                 }
             }
         }
+    }
+
+    /// Record a final credential rejection. The WARN is once per rejection
+    /// episode per provider; a later success re-arms it. Persisted so `doctor`
+    /// can show it from a different process.
+    pub fn record_rejection(&self, provider: &str, status: u16, message: &str) {
+        let at = self.now_ms();
+        let rejection = Rejection {
+            provider: provider.to_owned(),
+            at,
+            status,
+            message: message.to_owned(),
+        };
+        self.rejections
+            .write()
+            .expect("rejections lock")
+            .insert(provider.to_owned(), rejection.clone());
+        self.writer.send(WriteOp::Rejection(RejectionRecord {
+            provider: provider.to_owned(),
+            at,
+            status,
+            message: message.to_owned(),
+        }));
+
+        let first = self
+            .notified
+            .lock()
+            .expect("notified lock")
+            .insert(provider.to_owned());
+        if !first {
+            return;
+        }
+        tracing::warn!(
+            provider = %provider,
+            status,
+            "provider credential rejected: {message}"
+        );
+        if self.notify_enabled {
+            self.notifier.notify(
+                "lanemux",
+                &format!(
+                    "GitHub Copilot rejected the credential (HTTP {status}). Run `lanemux doctor` for details."
+                ),
+            );
+        }
+    }
+
+    pub fn last_rejection(&self) -> Option<Rejection> {
+        self.rejections
+            .read()
+            .expect("rejections lock")
+            .values()
+            .max_by_key(|rejection| rejection.at)
+            .cloned()
+    }
+
+    pub fn last_rejection_for(&self, provider: &str) -> Option<Rejection> {
+        self.rejections
+            .read()
+            .expect("rejections lock")
+            .get(provider)
+            .cloned()
+    }
+
+    pub fn rejections(&self) -> Vec<Rejection> {
+        let mut rejections = self
+            .rejections
+            .read()
+            .expect("rejections lock")
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        rejections.sort_by(|left, right| {
+            right
+                .at
+                .cmp(&left.at)
+                .then(left.provider.cmp(&right.provider))
+        });
+        rejections
     }
 
     /// Adopt a monthly allowance reported by the provider's own control plane.
