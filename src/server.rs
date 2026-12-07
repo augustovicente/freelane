@@ -22,15 +22,17 @@ use tracing::{info, warn};
 
 use crate::catalog::{self, Catalog};
 use crate::config::Config;
+use crate::mode::Class;
 use crate::model::Capabilities;
 use crate::provider::{
     ChatBody, ChatRequest, HttpProvider, Provider, UnavailableProvider, UpstreamError, build_client,
 };
-use crate::router::{Decision, Excluded, RouteError, RouteRequest, Router, VIRTUAL_MODELS};
+use crate::router::{Decision, Excluded, RouteError, Router};
 use crate::secret::Secret;
 use crate::spec::{AuthStrategy, ProviderSpec};
 
-const DECISION_HEADER: &str = "x-freelane-decision";
+const DECISION_HEADER: &str = "x-lanemux-decision";
+const MODE_HEADER: &str = "x-lanemux-mode";
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -53,7 +55,7 @@ pub async fn bootstrap(config: Config, key: Secret) -> anyhow::Result<AppState> 
         .map(|spec| build_provider(spec.clone(), client.clone()))
         .collect::<Vec<_>>();
     let catalog = catalog::discover(&providers, CATALOG_TIMEOUT).await;
-    let router = Router::new(config.router.max_cost);
+    let router = Router::new(config.modes.clone(), config.router.default_mode.clone());
 
     Ok(AppState {
         config: Arc::new(config),
@@ -102,22 +104,18 @@ async fn list_models(
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers)?;
 
-    let mut data = Vec::with_capacity(VIRTUAL_MODELS.len() + state.catalog.endpoints.len());
-    for model in VIRTUAL_MODELS {
-        data.push(json!({
-            "id": model.id,
-            "object": "model",
-            "created": 0,
-            "owned_by": "freelane",
-            "freelane": {
-                "virtual": true,
-                "requires": {
-                    "tools": model.requirements.tools,
-                    "vision": model.requirements.vision,
-                    "min_context": model.requirements.min_context,
-                }
-            }
-        }));
+    let mut data = Vec::with_capacity(
+        1 + state.config.modes.len() * Class::ALL.len() + state.catalog.endpoints.len(),
+    );
+    data.push(virtual_model_json(
+        "auto",
+        &state.config.router.default_mode,
+        Class::Auto,
+    ));
+    for mode in &state.config.modes {
+        for (model_id, class) in mode.model_ids() {
+            data.push(virtual_model_json(&model_id, &mode.id, class));
+        }
     }
 
     for endpoint in &state.catalog.endpoints {
@@ -126,7 +124,7 @@ async fn list_models(
             "object": "model",
             "created": 0,
             "owned_by": &endpoint.provider_id,
-            "freelane": {
+            "lanemux": {
                 "provider": &endpoint.provider_id,
                 "upstream_id": &endpoint.model.id,
                 "free": endpoint.free,
@@ -140,6 +138,26 @@ async fn list_models(
         Json(json!({"object": "list", "data": data})).into_response(),
         "none/none why=catalog",
     ))
+}
+
+fn virtual_model_json(id: &str, mode: &str, class: Class) -> Value {
+    let requirements = class.requirements();
+    json!({
+        "id": id,
+        "object": "model",
+        "created": 0,
+        "owned_by": "lanemux",
+        "lanemux": {
+            "virtual": true,
+            "mode": mode,
+            "class": class.as_str(),
+            "requires": {
+                "tools": requirements.tools,
+                "vision": requirements.vision,
+                "min_context": requirements.min_context,
+            }
+        }
+    })
 }
 
 async fn chat_completions(
@@ -160,7 +178,14 @@ async fn chat_completions(
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::bad_request("request body must include a string `model`"))?;
 
-    let route_request = RouteRequest::parse(model).map_err(ApiError::from_route)?;
+    let header_mode = headers
+        .get(MODE_HEADER)
+        .and_then(|value| value.to_str().ok());
+
+    let route_request = state
+        .router
+        .request(model, header_mode, &payload)
+        .map_err(ApiError::from_route)?;
     let decision = state
         .router
         .choose(&route_request, &state.catalog)
@@ -392,7 +417,7 @@ impl ApiError {
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid_api_key",
-            "missing or invalid Authorization header; send `Authorization: Bearer $FREELANE_KEY`",
+            "missing or invalid Authorization header; send `Authorization: Bearer $LANEMUX_KEY`",
             "none/none why=unauthorized",
         )
     }
@@ -413,10 +438,24 @@ impl ApiError {
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
                 "unknown_model",
-                format!("unknown model `{model}`; use a virtual model id or `<provider>/<model>`"),
+                format!(
+                    "unknown model `{model}`; use `auto`, a mode id, `<mode>-<class>`, \
+                     or `<provider>/<model>`"
+                ),
                 "none/none why=unknown-model",
             ),
-            RouteError::NoEligible { model, excluded } => {
+            RouteError::UnknownMode { name, available } => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "unknown_mode",
+                format!("unknown mode `{name}`; available modes: {available}"),
+                "none/none why=unknown-mode",
+            ),
+            RouteError::NoEligible {
+                model,
+                mode,
+                excluded,
+            } => {
                 let details = excluded
                     .iter()
                     .map(|entry| match &entry.model {
@@ -429,9 +468,12 @@ impl ApiError {
                     .join("; ");
 
                 let message = if details.is_empty() {
-                    format!("no eligible free model for `{model}`; no providers are configured")
+                    format!(
+                        "no eligible model for `{model}` in mode `{mode}`; \
+                         no providers are configured"
+                    )
                 } else {
-                    format!("no eligible free model for `{model}`; excluded: {details}")
+                    format!("no eligible model for `{model}` in mode `{mode}`; excluded: {details}")
                 };
 
                 let mut error = Self::new(
@@ -537,13 +579,13 @@ fn excluded_json(excluded: &[Excluded]) -> Value {
 }
 
 pub fn client_key_from_env() -> anyhow::Result<Secret> {
-    match std::env::var("FREELANE_KEY") {
+    match std::env::var("LANEMUX_KEY") {
         Ok(value) if !value.trim().is_empty() => Ok(Secret::new(value.trim())),
         _ => anyhow::bail!(
-            "FREELANE_KEY is not set, so freelane refuses to start.\n\n\
+            "LANEMUX_KEY is not set, so lanemux refuses to start.\n\n\
              Set a local client key first, for example:\n\
-             \x20 export FREELANE_KEY=\"$(openssl rand -hex 32)\"\n\n\
-             Clients must send: Authorization: Bearer $FREELANE_KEY"
+             \x20 export LANEMUX_KEY=\"$(openssl rand -hex 32)\"\n\n\
+             Clients must send: Authorization: Bearer $LANEMUX_KEY"
         ),
     }
 }
@@ -568,7 +610,7 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
     if bind != "127.0.0.1" && bind != "::1" && bind != "localhost" {
         warn!(
             bind = %bind,
-            "freelane is binding beyond localhost; the one-bearer-key model assumes a local client"
+            "lanemux is binding beyond localhost; the one-bearer-key model assumes a local client"
         );
     }
 
@@ -577,7 +619,7 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         .with_context(|| format!("binding {address}"))?;
     let local = listener.local_addr().context("reading the bound address")?;
 
-    println!("freelane listening on http://{local}/v1");
+    println!("lanemux listening on http://{local}/v1");
     for provider in &state.catalog.providers {
         match &provider.error {
             None => println!(

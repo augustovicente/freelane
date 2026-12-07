@@ -93,7 +93,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "apple",
-        base_url: "stdio://freelane-apple",
+        base_url: "stdio://lanemux-apple",
         auth: PresetAuth::None,
         free: PresetFree::All,
         limits: NO_LIMITS,

@@ -114,7 +114,7 @@ pub trait Provider: Send + Sync {
 
 pub fn build_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
-        .user_agent(format!("freelane/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("lanemux/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(90))
         .build()

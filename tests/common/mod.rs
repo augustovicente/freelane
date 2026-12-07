@@ -19,9 +19,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use freelane::config::Config;
-use freelane::secret::Secret;
-use freelane::server::{AppState, bootstrap, build_router};
+use lanemux::config::Config;
+use lanemux::secret::Secret;
+use lanemux::server::{AppState, bootstrap, build_router};
 
 pub const KEY: &str = "test-client-key";
 
@@ -59,7 +59,7 @@ pub fn config_for(provider: &str, upstream: &str, free_rule: &str) -> String {
     format!(
         r#"
 [router]
-max_cost = 0.0
+default_mode = "free"
 
 [providers.{provider}]
 base_url = "{upstream}"

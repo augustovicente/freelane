@@ -58,12 +58,12 @@ async fn non_stream_passthrough_is_byte_identical() {
     assert_eq!(response.status(), StatusCode::OK);
     let decision = response
         .headers()
-        .get("x-freelane-decision")
+        .get("x-lanemux-decision")
         .expect("decision header")
         .to_str()
         .expect("header text")
         .to_owned();
-    assert_eq!(decision, "acme/fake-model why=pinned,free");
+    assert_eq!(decision, "acme/fake-model mode=pin why=pinned");
 
     let body = response.bytes().await.expect("response body");
     assert_eq!(&body[..], FIXED_BODY);
@@ -253,7 +253,7 @@ async fn client_abort_cancels_the_upstream_request() {
 /// 5. A literal key in config is rejected with the documented fix.
 #[test]
 fn literal_key_in_config_is_rejected() {
-    let error = freelane::config::Config::parse(
+    let error = lanemux::config::Config::parse(
         r#"
         [providers.openrouter]
         base_url = "https://openrouter.ai/api/v1"
@@ -265,8 +265,126 @@ fn literal_key_in_config_is_rejected() {
 
     let message = error.to_string();
     assert!(message.contains("literal secret"), "{message}");
-    assert!(message.contains("freelane providers add"), "{message}");
+    assert!(message.contains("lanemux providers add"), "{message}");
     assert!(!message.contains("sk-or-v1-this-is-a-literal-secret"));
+}
+
+/// 5b. `free` mode cannot select a non-zero-price model, and the
+/// `X-Lanemux-Mode` header overrides the default mode.
+#[tokio::test]
+async fn free_mode_rejects_paid_models_and_header_overrides_the_mode() {
+    let paid = json!({
+        "id": "a-paid-model",
+        "context_length": 200_000,
+        "pricing": {"prompt": "0.0000002", "completion": "0.0000002"},
+        "supported_parameters": ["tools"]
+    });
+    let free = model("z-free-model", 200_000, true, true);
+    let upstream = models_router(vec![paid, free]).route("/v1/chat/completions", post(fixed_chat));
+    let (upstream_base, _upstream) = spawn(upstream).await;
+
+    let config = format!(
+        r#"
+[router]
+default_mode = "low"
+
+[providers.acme]
+base_url = "{upstream_base}/v1"
+auth = {{ type = "none" }}
+free = {{ kind = "pricing_zero" }}
+"#
+    );
+    let (proxy, _proxy, _state) = start_proxy(&config).await;
+    let client = reqwest::Client::new();
+
+    // The default mode is `low`, and this paid model fits its ceiling.
+    let low_response = client
+        .post(format!("{proxy}/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "model": "auto",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("low request");
+    assert_eq!(low_response.status(), StatusCode::OK);
+    let low_decision = low_response
+        .headers()
+        .get("x-lanemux-decision")
+        .and_then(|value| value.to_str().ok())
+        .expect("low decision")
+        .to_owned();
+    assert!(
+        low_decision.starts_with("acme/a-paid-model mode=low "),
+        "{low_decision}"
+    );
+
+    // Overriding the mode to `free` must skip the paid model.
+    let free_response = client
+        .post(format!("{proxy}/chat/completions"))
+        .bearer_auth(KEY)
+        .header("x-lanemux-mode", "free")
+        .json(&json!({
+            "model": "auto",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("free request");
+    assert_eq!(free_response.status(), StatusCode::OK);
+    let free_decision = free_response
+        .headers()
+        .get("x-lanemux-decision")
+        .and_then(|value| value.to_str().ok())
+        .expect("free decision")
+        .to_owned();
+    assert!(
+        free_decision.starts_with("acme/z-free-model mode=free "),
+        "{free_decision}"
+    );
+
+    // Explicit `free` model id with only a paid model must be a 503, not a
+    // silent spend.
+    let paid_only = models_router(vec![json!({
+        "id": "paid-only",
+        "context_length": 200_000,
+        "pricing": {"prompt": "0.0000002", "completion": "0.0000002"},
+        "supported_parameters": ["tools"]
+    })])
+    .route("/v1/chat/completions", post(fixed_chat));
+    let (paid_only_base, _paid_only) = spawn(paid_only).await;
+    let paid_only_config = format!(
+        r#"
+[router]
+default_mode = "free"
+
+[providers.acme]
+base_url = "{paid_only_base}/v1"
+auth = {{ type = "none" }}
+free = {{ kind = "pricing_zero" }}
+"#
+    );
+    let (paid_only_proxy, _paid_only_proxy, _state) = start_proxy(&paid_only_config).await;
+    let rejected = client
+        .post(format!("{paid_only_proxy}/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "model": "free",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("paid-only request");
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = rejected.json().await.expect("JSON error");
+    assert_eq!(body["error"]["code"], "no_eligible_model");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("mode `free`")
+    );
 }
 
 /// 6. `auto` with no eligible model returns 503 listing every provider and why.
@@ -282,7 +400,7 @@ async fn auto_with_no_eligible_model_returns_503_listing_providers() {
     let config = format!(
         r#"
 [router]
-max_cost = 0.0
+default_mode = "free"
 
 [providers.a]
 base_url = "{upstream_base}/v1"
@@ -359,9 +477,9 @@ async fn pinned_model_on_a_dead_upstream_returns_a_clear_error() {
     assert_eq!(
         response
             .headers()
-            .get("x-freelane-decision")
+            .get("x-lanemux-decision")
             .and_then(|value| value.to_str().ok()),
-        Some("dead/model-x why=pinned,free")
+        Some("dead/model-x mode=pin why=pinned")
     );
 
     let body: Value = response.json().await.expect("JSON error");
@@ -375,7 +493,7 @@ async fn pinned_model_on_a_dead_upstream_returns_a_clear_error() {
 #[tokio::test]
 async fn provider_added_only_by_config_is_routable() {
     assert!(
-        freelane::presets::get("acme").is_none(),
+        lanemux::presets::get("acme").is_none(),
         "the test provider must not be a preset"
     );
 
@@ -409,7 +527,7 @@ async fn provider_added_only_by_config_is_routable() {
     assert_eq!(response.status(), StatusCode::OK);
     let decision = response
         .headers()
-        .get("x-freelane-decision")
+        .get("x-lanemux-decision")
         .expect("decision header")
         .to_str()
         .expect("header text");
@@ -458,11 +576,16 @@ async fn models_and_admin_routes_are_authenticated() {
         .collect::<Vec<_>>();
     for virtual_id in [
         "auto",
-        "auto-fast",
-        "auto-smart",
-        "auto-long",
-        "auto-vision",
-        "apple",
+        "free",
+        "free-fast",
+        "free-smart",
+        "free-long",
+        "free-vision",
+        "low",
+        "low-fast",
+        "low-smart",
+        "low-long",
+        "low-vision",
     ] {
         assert!(ids.contains(&virtual_id), "missing {virtual_id}: {ids:?}");
     }

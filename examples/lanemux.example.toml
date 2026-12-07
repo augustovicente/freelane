@@ -1,0 +1,72 @@
+# lanemux.toml — M1 example.
+#
+# Copy to ./lanemux.toml (or ~/.config/lanemux/lanemux.toml) and adjust.
+# Credentials are always references: `env:NAME`, `keychain:service`, or
+# `gh:cli`. A literal key is rejected on purpose.
+#
+#   export LANEMUX_KEY="$(openssl rand -hex 32)"
+#   cargo run -- serve
+#   curl -s http://127.0.0.1:8787/v1/models \
+#     -H "Authorization: Bearer $LANEMUX_KEY"
+
+[server]
+port = 8787
+bind = "127.0.0.1"
+
+[router]
+hedge_after_ms = 900
+max_attempts = 3
+sticky_ttl_minutes = 30
+default_mode = "free"
+
+# free and low are built in; redefine them here only to change a field.
+[modes.free]
+label = "Free"
+max_price = { input = 0.0, output = 0.0 }
+max_request_cost = 0.0
+monthly_budget = 0.0
+min_quality = 0.0
+objective = "quality"
+on_budget_end = "fail"
+
+[modes.low]
+label = "Low cost"
+max_price = { input = 0.50, output = 1.50 }
+max_request_cost = 0.02
+monthly_budget = 10.0
+min_quality = 0.55
+objective = "cost"
+on_budget_end = "degrade"
+
+# `best` is a custom mode for local runtimes, whose /models payload usually
+# carries no price. M2 adds models.dev; until then an uncapped mode is the only
+# way to route an unpriced local model.
+[modes.best]
+label = "Best available"
+max_price = { input = 1000.0, output = 1000.0 }
+max_request_cost = "unlimited"
+monthly_budget = 0.0
+min_quality = 0.0
+objective = "quality"
+on_budget_end = "fail"
+
+# A local runtime on the standard port. Works offline and needs no key.
+[providers.ollama]
+preset = "ollama"
+
+# A preset fills base_url, auth, free and limits. This one reads
+# env:OPENROUTER_API_KEY (or override with key = "keychain:..." on macOS).
+# [providers.openrouter]
+# preset = "openrouter"
+
+# Anything OpenAI-compatible works with no code and no preset.
+# [providers.myllm]
+# base_url = "http://127.0.0.1:8081/v1"
+# auth = { type = "none" }
+# free = { kind = "all" }
+# limits = { rpm = 60 }
+
+[quality]
+# Curated family -> 0.0–1.0. Loaded in M1; consumed by scoring in M3.
+"glm" = 0.88
+"qwen" = 0.80

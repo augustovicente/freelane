@@ -1,4 +1,4 @@
-//! `freelane.toml` loading, preset merging and credential resolution.
+//! `lanemux.toml` loading, preset merging and credential resolution.
 //!
 //! Configuration is read once at startup. Every credential reference is
 //! resolved here, not on the request path.
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 
+use crate::mode::{Mode, Objective, OnBudgetEnd, PriceCeiling};
 use crate::presets::{self, PresetAuth, PresetFree};
 use crate::secret::{SecretError, SecretRef};
 use crate::spec::{AuthStrategy, FreeRule, HeaderLimits, Limits, ProviderSpec};
@@ -20,11 +21,13 @@ pub const DEFAULT_BIND: &str = "127.0.0.1";
 pub const DEFAULT_HEDGE_AFTER_MS: u64 = 900;
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 pub const DEFAULT_STICKY_TTL_MINUTES: u64 = 30;
+pub const DEFAULT_MODE: &str = "low";
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub server: ServerConfig,
     pub router: RouterConfig,
+    pub modes: Vec<Mode>,
     pub providers: Vec<ProviderSpec>,
     pub quality: HashMap<String, f64>,
 }
@@ -40,12 +43,11 @@ pub struct RouterConfig {
     pub hedge_after_ms: u64,
     pub max_attempts: u32,
     pub sticky_ttl_minutes: u64,
-    /// 0.0 means paid models are never eligible.
-    pub max_cost: f64,
+    pub default_mode: String,
 }
 
 impl Config {
-    /// Load a file and apply `FREELANE_*` overrides.
+    /// Load a file and apply `LANEMUX_*` overrides.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
             path: path.to_path_buf(),
@@ -76,11 +78,16 @@ impl Config {
             None => RawRouter::default(),
         };
 
-        if !router.max_cost.is_finite() || router.max_cost < 0.0 {
-            return Err(ConfigError::Invalid(format!(
-                "router.max_cost must be a finite, non-negative number (got {})",
-                router.max_cost
-            )));
+        let modes = parse_modes(document.get("modes"))?;
+        if !modes.iter().any(|mode| mode.id == router.default_mode) {
+            return Err(ConfigError::UnknownDefaultMode {
+                name: router.default_mode,
+                available: modes
+                    .iter()
+                    .map(|mode| mode.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
         }
 
         let quality = match document.get("quality") {
@@ -102,34 +109,42 @@ impl Config {
                 hedge_after_ms: router.hedge_after_ms,
                 max_attempts: router.max_attempts,
                 sticky_ttl_minutes: router.sticky_ttl_minutes,
-                max_cost: router.max_cost,
+                default_mode: router.default_mode,
             },
+            modes,
             providers,
             quality,
         })
     }
 
     pub fn apply_env(&mut self) -> Result<(), ConfigError> {
-        if let Some(value) = env_optional("FREELANE_PORT")? {
+        if let Some(value) = env_optional("LANEMUX_PORT")? {
             self.server.port = value.parse::<u16>().map_err(|err| {
-                ConfigError::Invalid(format!("FREELANE_PORT must be a port number: {err}"))
+                ConfigError::Invalid(format!("LANEMUX_PORT must be a port number: {err}"))
             })?;
         }
-        if let Some(value) = env_optional("FREELANE_BIND")? {
+        if let Some(value) = env_optional("LANEMUX_BIND")? {
             self.server.bind = value;
         }
-        if let Some(value) = env_optional("FREELANE_MAX_COST")? {
-            let parsed = value.parse::<f64>().map_err(|err| {
-                ConfigError::Invalid(format!("FREELANE_MAX_COST must be a number: {err}"))
-            })?;
-            if !parsed.is_finite() || parsed < 0.0 {
-                return Err(ConfigError::Invalid(
-                    "FREELANE_MAX_COST must be finite and non-negative".to_owned(),
-                ));
+        if let Some(value) = env_optional("LANEMUX_DEFAULT_MODE")? {
+            if !self.modes.iter().any(|mode| mode.id == value) {
+                return Err(ConfigError::UnknownDefaultMode {
+                    name: value,
+                    available: self
+                        .modes
+                        .iter()
+                        .map(|mode| mode.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
             }
-            self.router.max_cost = parsed;
+            self.router.default_mode = value;
         }
         Ok(())
+    }
+
+    pub fn mode(&self, id: &str) -> Option<&Mode> {
+        self.modes.iter().find(|mode| mode.id == id)
     }
 }
 
@@ -144,13 +159,13 @@ fn env_optional(name: &str) -> Result<Option<String>, ConfigError> {
     }
 }
 
-/// Resolve the config path: explicit flag, `FREELANE_CONFIG`, project file,
+/// Resolve the config path: explicit flag, `LANEMUX_CONFIG`, project file,
 /// then the user config directory.
 pub fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, ConfigError> {
     if let Some(path) = explicit {
         return Ok(path);
     }
-    if let Ok(value) = env::var("FREELANE_CONFIG") {
+    if let Ok(value) = env::var("LANEMUX_CONFIG") {
         if !value.trim().is_empty() {
             return Ok(PathBuf::from(value));
         }
@@ -158,7 +173,7 @@ pub fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, ConfigE
 
     let mut searched = Vec::new();
     if let Ok(cwd) = env::current_dir() {
-        let project = cwd.join("freelane.toml");
+        let project = cwd.join("lanemux.toml");
         if project.is_file() {
             return Ok(project);
         }
@@ -166,7 +181,7 @@ pub fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, ConfigE
     }
 
     if let Some(config_home) = user_config_dir() {
-        let user = config_home.join("freelane").join("freelane.toml");
+        let user = config_home.join("lanemux").join("lanemux.toml");
         if user.is_file() {
             return Ok(user);
         }
@@ -418,12 +433,12 @@ impl Default for RawServer {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct RawRouter {
     hedge_after_ms: u64,
     max_attempts: u32,
     sticky_ttl_minutes: u64,
-    max_cost: f64,
+    default_mode: String,
 }
 
 impl Default for RawRouter {
@@ -432,9 +447,179 @@ impl Default for RawRouter {
             hedge_after_ms: DEFAULT_HEDGE_AFTER_MS,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             sticky_ttl_minutes: DEFAULT_STICKY_TTL_MINUTES,
-            max_cost: 0.0,
+            default_mode: DEFAULT_MODE.to_owned(),
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawMode {
+    label: Option<String>,
+    max_price: Option<RawPriceCeiling>,
+    max_request_cost: Option<RawMaxRequestCost>,
+    monthly_budget: Option<f64>,
+    min_quality: Option<f64>,
+    objective: Option<String>,
+    on_budget_end: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawPriceCeiling {
+    input: Option<f64>,
+    output: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawMaxRequestCost {
+    Number(f64),
+    Text(String),
+}
+
+impl RawMode {
+    fn into_mode(self, id: &str, base: Mode) -> Result<Mode, ConfigError> {
+        validate_mode_id(id)?;
+
+        let max_price = match self.max_price {
+            Some(price) => {
+                let input = price.input.unwrap_or(base.max_price.input);
+                let output = price.output.unwrap_or(base.max_price.output);
+                validate_price(id, "max_price.input", input)?;
+                validate_price(id, "max_price.output", output)?;
+                PriceCeiling { input, output }
+            }
+            None => base.max_price,
+        };
+
+        let max_request_cost = match self.max_request_cost {
+            Some(cost) => parse_max_request_cost(id, cost)?,
+            None => base.max_request_cost,
+        };
+
+        let monthly_budget = self.monthly_budget.unwrap_or(base.monthly_budget);
+        validate_price(id, "monthly_budget", monthly_budget)?;
+
+        let min_quality = self.min_quality.unwrap_or(base.min_quality);
+        if !min_quality.is_finite() || !(0.0..=1.0).contains(&min_quality) {
+            return Err(ConfigError::Invalid(format!(
+                "mode `{id}`: min_quality must be between 0.0 and 1.0 (got {min_quality})"
+            )));
+        }
+
+        let objective = match self.objective {
+            Some(value) => Objective::parse(&value).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "mode `{id}`: unknown objective `{value}`; use quality, cost or value"
+                ))
+            })?,
+            None => base.objective,
+        };
+
+        let on_budget_end = match self.on_budget_end {
+            Some(value) => OnBudgetEnd::parse(&value).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "mode `{id}`: unknown on_budget_end `{value}`; use degrade or fail"
+                ))
+            })?,
+            None => base.on_budget_end,
+        };
+
+        let label = match self.label {
+            Some(label) if !label.trim().is_empty() => label,
+            Some(_) => {
+                return Err(ConfigError::Invalid(format!(
+                    "mode `{id}`: label must not be empty"
+                )));
+            }
+            None => base.label,
+        };
+
+        Ok(Mode {
+            id: id.to_owned(),
+            label,
+            max_price,
+            max_request_cost,
+            monthly_budget,
+            min_quality,
+            objective,
+            on_budget_end,
+        })
+    }
+}
+
+fn parse_modes(value: Option<&toml::Value>) -> Result<Vec<Mode>, ConfigError> {
+    let mut modes = vec![Mode::free(), Mode::low()];
+    let Some(value) = value else {
+        return Ok(modes);
+    };
+
+    let table = value.as_table().ok_or_else(|| {
+        ConfigError::Invalid("`modes` must be a table of `[modes.<id>]` blocks".to_owned())
+    })?;
+
+    for (id, block) in table {
+        let raw = block
+            .clone()
+            .try_into::<RawMode>()
+            .map_err(|err| ConfigError::Invalid(format!("invalid mode `{id}`: {err}")))?;
+
+        if let Some(index) = modes.iter().position(|mode| mode.id == *id) {
+            let base = modes[index].clone();
+            modes[index] = raw.into_mode(id, base)?;
+        } else {
+            modes.push(raw.into_mode(id, Mode::default_for(id))?);
+        }
+    }
+
+    Ok(modes)
+}
+
+fn validate_mode_id(id: &str) -> Result<(), ConfigError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Invalid("mode id must not be empty".to_owned()));
+    }
+    if trimmed == "auto" {
+        return Err(ConfigError::Invalid(
+            "`auto` is reserved for the default mode; choose another mode id".to_owned(),
+        ));
+    }
+    if trimmed.contains('/') || trimmed.chars().any(char::is_whitespace) {
+        return Err(ConfigError::Invalid(format!(
+            "mode id `{id}` must not contain `/` or whitespace"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_price(id: &str, field: &str, value: f64) -> Result<(), ConfigError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(ConfigError::Invalid(format!(
+            "mode `{id}`: {field} must be finite and non-negative (got {value})"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_max_request_cost(id: &str, value: RawMaxRequestCost) -> Result<Option<f64>, ConfigError> {
+    let parsed = match value {
+        RawMaxRequestCost::Number(number) => Some(number),
+        RawMaxRequestCost::Text(text) => match text.trim() {
+            "unlimited" | "none" | "infinite" => None,
+            other => Some(other.parse::<f64>().map_err(|err| {
+                ConfigError::Invalid(format!(
+                    "mode `{id}`: max_request_cost must be a number or `unlimited`: {err}"
+                ))
+            })?),
+        },
+    };
+
+    if let Some(value) = parsed {
+        validate_price(id, "max_request_cost", value)?;
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -569,6 +754,9 @@ pub enum ConfigError {
     #[error("unknown preset `{name}`; available presets: {available}")]
     UnknownPreset { name: String, available: String },
 
+    #[error("unknown default_mode `{name}`; available modes: {available}")]
+    UnknownDefaultMode { name: String, available: String },
+
     #[error("provider `{provider}` (`{field}`): {source}")]
     Secret {
         provider: String,
@@ -578,7 +766,7 @@ pub enum ConfigError {
     },
 
     #[error(
-        "no freelane config found (looked at {searched}); create one from examples/freelane.example.toml"
+        "no lanemux config found (looked at {searched}); create one from examples/lanemux.example.toml"
     )]
     NotFound { searched: String },
 }
@@ -688,7 +876,7 @@ mod tests {
 
         let message = error.to_string();
         assert!(message.contains("literal secret"), "{message}");
-        assert!(message.contains("freelane providers add"), "{message}");
+        assert!(message.contains("lanemux providers add"), "{message}");
         assert!(!message.contains("sk-or-v1-literal-secret"), "{message}");
     }
 
@@ -700,8 +888,125 @@ mod tests {
         assert_eq!(config.router.hedge_after_ms, 900);
         assert_eq!(config.router.max_attempts, 3);
         assert_eq!(config.router.sticky_ttl_minutes, 30);
-        assert_eq!(config.router.max_cost, 0.0);
+        assert_eq!(config.router.default_mode, "low");
         assert!(config.providers.is_empty());
+
+        let free = config.mode("free").expect("built-in free mode");
+        assert_eq!(free.label, "Free");
+        assert_eq!(free.max_request_cost, Some(0.0));
+        assert_eq!(free.monthly_budget, 0.0);
+        assert_eq!(free.objective, Objective::Quality);
+        assert_eq!(free.on_budget_end, OnBudgetEnd::Fail);
+
+        let low = config.mode("low").expect("built-in low mode");
+        assert_eq!(low.max_price.input, 0.50);
+        assert_eq!(low.max_price.output, 1.50);
+        assert_eq!(low.max_request_cost, Some(0.02));
+        assert_eq!(low.min_quality, 0.55);
+        assert_eq!(low.objective, Objective::Cost);
+        assert_eq!(low.on_budget_end, OnBudgetEnd::Degrade);
+    }
+
+    #[test]
+    fn custom_modes_merge_with_builtins_and_extend_the_list() {
+        let config = Config::parse(
+            r#"
+            [router]
+            default_mode = "balanced"
+
+            [modes.balanced]
+            label = "Balanced"
+            max_price = { input = 2.0, output = 6.0 }
+            max_request_cost = 0.10
+            monthly_budget = 25.0
+            min_quality = 0.7
+            objective = "value"
+            on_budget_end = "degrade"
+
+            [modes.free]
+            max_request_cost = "unlimited"
+            "#,
+        )
+        .expect("modes");
+
+        assert_eq!(config.router.default_mode, "balanced");
+        assert!(config.mode("free").is_some());
+        assert!(config.mode("low").is_some());
+        let balanced = config.mode("balanced").expect("balanced");
+        assert_eq!(balanced.label, "Balanced");
+        assert_eq!(balanced.max_price.input, 2.0);
+        assert_eq!(balanced.max_request_cost, Some(0.10));
+        assert_eq!(balanced.monthly_budget, 25.0);
+        assert_eq!(balanced.min_quality, 0.7);
+        assert_eq!(balanced.objective, Objective::Value);
+        // The built-in free block is merged, not replaced.
+        assert_eq!(config.mode("free").expect("free").max_request_cost, None);
+    }
+
+    #[test]
+    fn unknown_default_mode_is_rejected() {
+        let error = Config::parse(
+            r#"
+            [router]
+            default_mode = "missing"
+            "#,
+        )
+        .expect_err("unknown default mode");
+        let message = error.to_string();
+        assert!(message.contains("missing"), "{message}");
+        assert!(message.contains("free"), "{message}");
+        assert!(message.contains("low"), "{message}");
+    }
+
+    #[test]
+    fn auto_is_reserved_as_a_mode_id() {
+        let error = Config::parse(
+            r#"
+            [modes.auto]
+            label = "nope"
+            "#,
+        )
+        .expect_err("auto is reserved");
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
+
+    #[test]
+    fn old_max_cost_is_rejected() {
+        let error = Config::parse(
+            r#"
+            [router]
+            max_cost = 0.0
+            "#,
+        )
+        .expect_err("max_cost was replaced by modes");
+        assert!(error.to_string().contains("max_cost"), "{error}");
+    }
+
+    #[test]
+    fn integer_mode_numbers_are_accepted() {
+        let config = Config::parse(
+            r#"
+            [modes.free]
+            max_price = { input = 0, output = 0 }
+            max_request_cost = 0
+            monthly_budget = 0
+            min_quality = 0
+            "#,
+        )
+        .expect("TOML integers are valid numbers");
+        assert_eq!(
+            config.mode("free").expect("free").max_request_cost,
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let example = include_str!("../examples/lanemux.example.toml");
+        let config = Config::parse(example).expect("example config");
+        assert!(config.mode("free").is_some());
+        assert!(config.mode("low").is_some());
+        assert!(config.mode("best").is_some());
     }
 
     #[test]

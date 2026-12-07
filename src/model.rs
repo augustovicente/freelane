@@ -38,6 +38,14 @@ impl Pricing {
     pub fn is_zero(&self) -> bool {
         self.prompt == 0.0 && self.completion == 0.0
     }
+
+    pub fn input_per_mtok(&self) -> f64 {
+        self.prompt * 1_000_000.0
+    }
+
+    pub fn output_per_mtok(&self) -> f64 {
+        self.completion * 1_000_000.0
+    }
 }
 
 /// One model as reported upstream. Unknown or missing fields stay `None`

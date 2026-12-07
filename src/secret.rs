@@ -1,7 +1,7 @@
 //! Credential references.
 //!
 //! A provider credential is always a reference: `env:NAME`, `keychain:service`
-//! or `gh:cli`. A literal secret in `freelane.toml` is a hard error because
+//! or `gh:cli`. A literal secret in `lanemux.toml` is a hard error because
 //! configuration files end up in dotfiles repositories and backups.
 
 use std::fmt;
@@ -193,8 +193,8 @@ pub enum SecretError {
     Empty,
 
     #[error(
-        "credential is a literal secret, which freelane rejects because config files get committed. \
-         Move it out of freelane.toml and run `freelane providers add` (or use `env:NAME`, \
+        "credential is a literal secret, which lanemux rejects because config files get committed. \
+         Move it out of lanemux.toml and run `lanemux providers add` (or use `env:NAME`, \
          `keychain:service`, `gh:cli`)"
     )]
     Literal,
@@ -236,7 +236,7 @@ mod tests {
         let err = SecretRef::parse("sk-live-this-is-a-secret").unwrap_err();
         let message = err.to_string();
         assert!(message.contains("literal secret"), "{message}");
-        assert!(message.contains("freelane providers add"), "{message}");
+        assert!(message.contains("lanemux providers add"), "{message}");
         // The value itself must never be echoed.
         assert!(!message.contains("sk-live"), "{message}");
     }
@@ -256,8 +256,8 @@ mod tests {
     fn env_references_resolve_at_load() {
         // SAFETY: tests in this crate are single-threaded per test process for
         // this variable name; no other test reads it.
-        unsafe { std::env::set_var("FREELANE_TEST_SECRET", "hunter2") };
-        let reference = SecretRef::parse("env:FREELANE_TEST_SECRET").expect("env ref");
+        unsafe { std::env::set_var("LANEMUX_TEST_SECRET", "hunter2") };
+        let reference = SecretRef::parse("env:LANEMUX_TEST_SECRET").expect("env ref");
         assert_eq!(reference.expose(), "hunter2");
         assert!(!format!("{reference:?}").contains("hunter2"));
     }

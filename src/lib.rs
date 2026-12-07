@@ -1,4 +1,4 @@
-//! freelane — a local, OpenAI-compatible router for free models.
+//! lanemux — a local, OpenAI-compatible gateway with selectable cost modes.
 //!
 //! M1 is deliberately small: configuration resolves provider credentials,
 //! the provider layer speaks OpenAI-compatible HTTP, and the router picks the
@@ -6,6 +6,7 @@
 
 pub mod catalog;
 pub mod config;
+pub mod mode;
 pub mod model;
 pub mod presets;
 pub mod provider;

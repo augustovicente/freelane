@@ -1,19 +1,19 @@
 [package]
-name = "freelane"
+name = "lanemux"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "A local OpenAI-compatible router that always answers with a free model"
+description = "A local AI gateway with selectable cost modes"
 license = "MIT"
-repository = "https://github.com/augustovicente/freelane"
+repository = "https://github.com/augustovicente/lanemux"
 readme = "README.md"
 
 [[bin]]
-name = "freelane"
+name = "lanemux"
 path = "src/main.rs"
 
 [lib]
-name = "freelane"
+name = "lanemux"
 path = "src/lib.rs"
 
 [dependencies]

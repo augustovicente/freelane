@@ -47,10 +47,10 @@ fn write_config(contents: &str, port: u16) -> PathBuf {
     path
 }
 
-/// The real binary, not just the router in-process: `freelane serve` against a
+/// The real binary, not just the router in-process: `lanemux serve` against a
 /// fake upstream must proxy a streamed tool-calling request.
 #[tokio::test]
-async fn freelane_serve_proxies_a_streamed_tool_call() {
+async fn lanemux_serve_proxies_a_streamed_tool_call() {
     let upstream = models_router(vec![model("serve-model", 131_072, true, true)])
         .route("/v1/chat/completions", post(tool_stream));
     let (upstream_base, _upstream) = spawn(upstream).await;
@@ -63,7 +63,7 @@ port = {port}
 bind = "127.0.0.1"
 
 [router]
-max_cost = 0.0
+default_mode = "free"
 
 [providers.acme]
 base_url = "{upstream_base}/v1"
@@ -73,16 +73,16 @@ free = {{ kind = "all" }}
     );
     let config_path = write_config(&config, port);
 
-    let child = Command::new(env!("CARGO_BIN_EXE_freelane"))
+    let child = Command::new(env!("CARGO_BIN_EXE_lanemux"))
         .arg("serve")
         .arg("--config")
         .arg(&config_path)
-        .env("FREELANE_KEY", "serve-test-key")
+        .env("LANEMUX_KEY", "serve-test-key")
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn freelane serve");
+        .expect("spawn lanemux serve");
     let _gateway = Gateway(child);
 
     let client = reqwest::Client::new();
@@ -102,7 +102,7 @@ free = {{ kind = "all" }}
             _ => tokio::time::sleep(Duration::from_millis(100)).await,
         }
     }
-    assert!(ready, "freelane serve did not become ready on {base}");
+    assert!(ready, "lanemux serve did not become ready on {base}");
 
     let response = client
         .post(format!("{base}/v1/chat/completions"))

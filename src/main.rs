@@ -5,9 +5,9 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "freelane",
+    name = "lanemux",
     version,
-    about = "A local OpenAI-compatible router that always answers with a free model"
+    about = "A local OpenAI-compatible gateway with selectable cost modes"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -19,7 +19,7 @@ enum Command {
     ///
     /// Run the local OpenAI-compatible gateway in the foreground.
     Serve {
-        /// Path to freelane.toml (defaults to ./freelane.toml, then ~/.config).
+        /// Path to lanemux.toml (defaults to ./lanemux.toml, then ~/.config).
         #[arg(long, short, value_name = "PATH")]
         config: Option<PathBuf>,
     },
@@ -32,8 +32,8 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Command::Serve { config } => {
-            let path = freelane::config::resolve_config_path(config)?;
-            freelane::server::serve(path).await?;
+            let path = lanemux::config::resolve_config_path(config)?;
+            lanemux::server::serve(path).await?;
         }
     }
 
@@ -42,6 +42,6 @@ async fn main() -> anyhow::Result<()> {
 
 fn init_tracing() {
     let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("freelane=info"));
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("lanemux=info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }

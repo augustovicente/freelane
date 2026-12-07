@@ -10,7 +10,7 @@ target/
 *.db
 *.db-wal
 *.db-shm
-freelane.toml
+lanemux.toml
 .env
 .env.*
 
