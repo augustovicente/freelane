@@ -71,6 +71,26 @@ free = { kind = "all" }
 
 Free detection should trust `pricing`, not the `:free` name — they normally agree, and when they do not, price wins. `supported_parameters` is a useful hint (`tools`, `structured_outputs`) but admission still verifies. Two limits apply at once (per-minute and per-day), so the ledger needs both windows. Highest churn of any provider: this is the one that most justifies frequent sync.
 
+### Field notes from a live catalog (2026-12-07)
+
+Pulled from OpenRouter's public `/models`, which needs no key — this is the shape `list_models()` has to handle:
+
+| Measure | Value |
+| --- | --- |
+| models listed | 464 |
+| `pricing.prompt == 0 && pricing.completion == 0` | 15 |
+| …that output only text | 13 |
+| …with `tools` in `supported_parameters` | 13 |
+| …with ≥ 64k context | 15 |
+
+Three things this settled:
+
+- **The free pool is thin.** 15 of 464 models, on the provider with the widest free selection. One provider is not a pool; cross-provider failover is the product, not a nicety.
+- **Price is not enough.** Two of the 15 are text-to-audio generators. Eligibility must check `output_modalities`.
+- **`pricing_zero` beats name matching.** One free ID is `~recursive/flint-latest:free`, a variant alias that an `id_suffix` rule would have to special-case. Price is the honest signal, which is why it is the default.
+
+Also worth knowing: `openrouter/free` is itself a router over OpenRouter's free models. It is a legitimate last remote candidate — but it hides which model answered, so it scores low on affinity and never qualifies for `auto-long` or `auto-vision`.
+
 ### OpenCode / OpenCode Go
 
 Free models are promotional, not a tier. A `402` means "this model is no longer free", which is an eviction signal — mark it paid, refresh the catalog, never retry. No published quota, so conservative seeds and `429` learning.

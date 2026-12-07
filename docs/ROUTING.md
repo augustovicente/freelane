@@ -21,8 +21,12 @@ eligible = endpoints.filter(e =>
   && ledger(e).remaining > 0
   && caps(e) ⊇ req.required                          // tools, vision, json_schema
   && e.context >= req.estTokens + req.maxTokens
+  && e.output_modalities.contains(Text)              // never route chat to an audio model
+  && req.input_modalities ⊆ e.input_modalities
 )
 ```
+
+The modality line is not theoretical. Of the 15 zero-priced models in OpenRouter's catalog on 2026-12-07, two are text-to-audio generators with `pricing: 0`. A free filter alone would happily send a chat completion to one of them and get a truncated audio payload back.
 
 Note what is *not* here: price ranking, "cheapest wins", any notion of credits. Free is binary. If `eligible` is empty the request does not proceed to scoring — it proceeds to the degradation ladder.
 
