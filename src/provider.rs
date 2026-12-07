@@ -162,7 +162,7 @@ pub trait Provider: Send + Sync {
         retry_after: Option<Duration>,
         body: &str,
     ) -> UpstreamError {
-        map_upstream_error(status, retry_after, body)
+        map_provider_error(self.spec(), status, retry_after, body)
     }
 }
 
@@ -327,7 +327,7 @@ impl HttpProvider {
                         return Err(error);
                     }
                 }
-                return Err(map_upstream_error(status, retry_after, &body));
+                return Err(self.map_error(status, retry_after, &body));
             }
 
             let models = if self.copilot.is_some() {
@@ -395,7 +395,7 @@ impl HttpProvider {
                     return Err(error);
                 }
             }
-            return Err(map_upstream_error(status, retry_after, &body));
+            return Err(self.map_error(status, retry_after, &body));
         }
 
         if request.stream() {
@@ -538,6 +538,29 @@ pub fn map_upstream_error(
     }
 }
 
+/// The single error-mapping table plus provider context. A `401` names the auth
+/// strategy and header that was actually sent, because the provider's own text
+/// ("api_key_expired") otherwise reads as a key rotation when the header was
+/// the real problem. The header value is never included.
+pub fn map_provider_error(
+    spec: &ProviderSpec,
+    status: StatusCode,
+    retry_after: Option<Duration>,
+    body: &str,
+) -> UpstreamError {
+    let error = map_upstream_error(status, retry_after, body);
+    match (status, error) {
+        (StatusCode::UNAUTHORIZED, UpstreamError::Auth { message }) => UpstreamError::Auth {
+            message: format!(
+                "{} 401 auth: request sent {}: {message}",
+                spec.id,
+                spec.auth.describe()
+            ),
+        },
+        (_, error) => error,
+    }
+}
+
 fn extract_error_message(body: &str, status: StatusCode) -> String {
     if let Ok(value) = serde_json::from_str::<Value>(body) {
         if let Some(message) = value
@@ -580,6 +603,7 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
 
     #[test]
     fn error_table_covers_the_documented_status_codes() {
@@ -623,6 +647,68 @@ mod tests {
             r#"{"error":{"message":"invalid api key","type":"auth_error"}}"#,
         );
         assert!(error.to_string().contains("invalid api key"));
+    }
+
+    #[test]
+    fn a_401_names_the_auth_strategy_and_header_but_never_the_secret() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            HeaderValue::from_static("sk-zen-super-secret-value"),
+        );
+        let spec = ProviderSpec {
+            id: "opencode".to_owned(),
+            base_url: "https://opencode.ai/zen/v1".to_owned(),
+            auth: AuthStrategy::Header(headers),
+            free: crate::spec::FreeRule::PricingZero,
+            limits: Default::default(),
+            headers: HeaderMap::new(),
+            pricing: Default::default(),
+            direct_token_fallback: false,
+        };
+        let error = map_provider_error(
+            &spec,
+            StatusCode::UNAUTHORIZED,
+            None,
+            r#"{"code":"api_key_expired","message":"this API key has expired"}"#,
+        );
+        let message = error.to_string();
+        assert!(message.contains("opencode 401 auth"), "{message}");
+        assert!(message.contains("header x-api-key"), "{message}");
+        assert!(message.contains("strategy: header"), "{message}");
+        assert!(message.contains("this API key has expired"), "{message}");
+        assert!(!message.contains("sk-zen-super-secret-value"), "{message}");
+    }
+
+    #[test]
+    fn a_401_on_bearer_auth_names_the_authorization_header() {
+        let spec = ProviderSpec {
+            id: "acme".to_owned(),
+            base_url: "https://example.invalid/v1".to_owned(),
+            auth: AuthStrategy::Bearer(crate::secret::SecretRef::from_resolved(
+                "keychain:test",
+                crate::secret::Secret::new("test-secret"),
+            )),
+            free: crate::spec::FreeRule::None,
+            limits: Default::default(),
+            headers: HeaderMap::new(),
+            pricing: Default::default(),
+            direct_token_fallback: false,
+        };
+        let message = map_provider_error(
+            &spec,
+            StatusCode::UNAUTHORIZED,
+            None,
+            r#"{"error":{"message":"invalid api key"}}"#,
+        )
+        .to_string();
+        assert!(message.contains("acme 401 auth"), "{message}");
+        assert!(
+            message.contains("header authorization: Bearer"),
+            "{message}"
+        );
+        assert!(message.contains("strategy: bearer"), "{message}");
+        assert!(!message.contains("test-secret"), "{message}");
     }
 
     #[test]

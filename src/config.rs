@@ -339,6 +339,16 @@ fn build_provider(
                 })?;
                 AuthStrategy::Bearer(reference)
             }
+            Some(PresetAuth::Header { header, env }) => {
+                let reference = SecretRef::parse(&format!("env:{env}")).map_err(|source| {
+                    ConfigError::Secret {
+                        provider: id.clone(),
+                        field: "preset auth".to_owned(),
+                        source,
+                    }
+                })?;
+                single_header_strategy(&id, header, reference)?
+            }
             Some(PresetAuth::GitHubCopilot) => {
                 let token = SecretRef::parse("gh:cli").map_err(|source| ConfigError::Secret {
                     provider: id.clone(),
@@ -775,9 +785,22 @@ fn parse_pricing_overrides(
 #[serde(tag = "type", rename_all = "snake_case")]
 enum RawAuth {
     None,
-    Bearer { key: String },
-    Header { headers: BTreeMap<String, String> },
-    GithubCopilot { token: String },
+    Bearer {
+        key: String,
+    },
+    Header {
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        /// Shorthand for a single header: `{ type = "header", header = "...",
+        /// key = "env:..." }`.
+        #[serde(default)]
+        header: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+    },
+    GithubCopilot {
+        token: String,
+    },
 }
 
 impl RawAuth {
@@ -792,35 +815,53 @@ impl RawAuth {
                 })?;
                 Ok(AuthStrategy::Bearer(reference))
             }
-            Self::Header { headers } => {
-                if headers.is_empty() {
-                    return Err(ConfigError::Invalid(format!(
-                        "provider `{provider}` uses auth.type=header but sets no headers"
-                    )));
+            Self::Header {
+                headers,
+                header,
+                key,
+            } => match (headers.is_empty(), header, key) {
+                (false, None, None) => {
+                    let mut map = HeaderMap::new();
+                    for (name, value) in headers {
+                        let header_name =
+                            HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                                ConfigError::Invalid(format!(
+                                    "provider `{provider}` has an invalid header name `{name}`: {err}"
+                                ))
+                            })?;
+                        let reference =
+                            SecretRef::parse(&value).map_err(|source| ConfigError::Secret {
+                                provider: provider.to_owned(),
+                                field: format!("auth.headers.{name}"),
+                                source,
+                            })?;
+                        let header_value =
+                            HeaderValue::from_str(reference.expose()).map_err(|err| {
+                                ConfigError::Invalid(format!(
+                                    "provider `{provider}` has an invalid value for header \
+                                     `{name}`: {err}"
+                                ))
+                            })?;
+                        map.insert(header_name, header_value);
+                    }
+                    Ok(AuthStrategy::Header(map))
                 }
-                let mut map = HeaderMap::new();
-                for (name, value) in headers {
-                    let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
-                        ConfigError::Invalid(format!(
-                            "provider `{provider}` has an invalid header name `{name}`: {err}"
-                        ))
-                    })?;
+                (true, Some(header), Some(key)) => {
                     let reference =
-                        SecretRef::parse(&value).map_err(|source| ConfigError::Secret {
+                        SecretRef::parse(&key).map_err(|source| ConfigError::Secret {
                             provider: provider.to_owned(),
-                            field: format!("auth.headers.{name}"),
+                            field: "auth.key".to_owned(),
                             source,
                         })?;
-                    let header_value =
-                        HeaderValue::from_str(reference.expose()).map_err(|err| {
-                            ConfigError::Invalid(format!(
-                                "provider `{provider}` has an invalid value for header `{name}`: {err}"
-                            ))
-                        })?;
-                    map.insert(header_name, header_value);
+                    single_header_strategy(provider, &header, reference)
                 }
-                Ok(AuthStrategy::Header(map))
-            }
+                (true, None, None) => Err(ConfigError::Invalid(format!(
+                    "provider `{provider}` uses auth.type=header but sets no headers"
+                ))),
+                _ => Err(ConfigError::Invalid(format!(
+                    "provider `{provider}` must set either `headers` or `header` + `key`, not both"
+                ))),
+            },
             Self::GithubCopilot { token } => {
                 let reference = SecretRef::parse(&token).map_err(|source| ConfigError::Secret {
                     provider: provider.to_owned(),
@@ -831,6 +872,28 @@ impl RawAuth {
             }
         }
     }
+}
+
+/// A single credential header (`x-api-key`) is a common enough shape that it
+/// gets a one-line form; presets use this instead of spelling out a map.
+fn single_header_strategy(
+    provider: &str,
+    header: &str,
+    reference: SecretRef,
+) -> Result<AuthStrategy, ConfigError> {
+    let header_name = HeaderName::from_bytes(header.as_bytes()).map_err(|err| {
+        ConfigError::Invalid(format!(
+            "provider `{provider}` has an invalid header name `{header}`: {err}"
+        ))
+    })?;
+    let header_value = HeaderValue::from_str(reference.expose()).map_err(|err| {
+        ConfigError::Invalid(format!(
+            "provider `{provider}` has an invalid value for header `{header}`: {err}"
+        ))
+    })?;
+    let mut map = HeaderMap::new();
+    map.insert(header_name, header_value);
+    Ok(AuthStrategy::Header(map))
 }
 
 #[derive(Debug, Deserialize)]
@@ -996,6 +1059,69 @@ mod tests {
             }
             other => panic!("expected a missing env error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn opencode_presets_resolve_to_x_api_key_header_auth() {
+        // SAFETY: this test is the only one that reads or writes this variable.
+        unsafe { std::env::set_var("OPENCODE_API_KEY", "zen-test-secret-abcd") };
+        let config = Config::parse(
+            r#"
+            [providers.opencode]
+            preset = "opencode"
+
+            [providers.opencode-go]
+            preset = "opencode-go"
+            "#,
+        );
+        unsafe { std::env::remove_var("OPENCODE_API_KEY") };
+        let config = config.expect("both zen presets load");
+        assert_eq!(config.providers.len(), 2);
+        for provider in &config.providers {
+            assert_eq!(provider.base_url, "https://opencode.ai/zen/v1");
+            match &provider.auth {
+                AuthStrategy::Header(headers) => {
+                    assert_eq!(headers.len(), 1);
+                    let value = headers.get("x-api-key").expect("x-api-key header");
+                    assert_eq!(value.to_str().unwrap(), "zen-test-secret-abcd");
+                    assert!(headers.get("authorization").is_none());
+                }
+                other => panic!("{} must use header auth, got {other:?}", provider.id),
+            }
+        }
+    }
+
+    #[test]
+    fn header_auth_shorthand_parses_and_rejects_mixed_forms() {
+        // SAFETY: unique variable name used only by this test.
+        unsafe { std::env::set_var("LANEMUX_M9A_HEADER_KEY", "header-test-secret") };
+        let config = Config::parse(
+            r#"
+            [providers.zen]
+            base_url = "https://opencode.ai/zen/v1"
+            auth = { type = "header", header = "x-api-key", key = "env:LANEMUX_M9A_HEADER_KEY" }
+            "#,
+        );
+        unsafe { std::env::remove_var("LANEMUX_M9A_HEADER_KEY") };
+        let config = config.expect("header shorthand");
+        match &config.providers[0].auth {
+            AuthStrategy::Header(headers) => {
+                assert_eq!(
+                    headers.get("x-api-key").expect("header").to_str().unwrap(),
+                    "header-test-secret"
+                );
+            }
+            other => panic!("expected header auth, got {other:?}"),
+        }
+
+        let mixed = Config::parse(
+            r#"
+            [providers.zen]
+            base_url = "https://opencode.ai/zen/v1"
+            auth = { type = "header", headers = { "x-api-key" = "env:NOPE" }, header = "x-api-key", key = "env:NOPE" }
+            "#,
+        );
+        assert!(mixed.is_err(), "mixing headers with header+key must fail");
     }
 
     #[test]

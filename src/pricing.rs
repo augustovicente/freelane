@@ -356,6 +356,7 @@ mod tests {
     fn model(id: &str, pricing: Option<Pricing>) -> UpstreamModel {
         UpstreamModel {
             id: id.to_owned(),
+            family: None,
             context_length: Some(131_072),
             max_output_tokens: None,
             text_output: true,

@@ -11,7 +11,14 @@ use crate::pricing::PricePreference;
 #[derive(Debug, Clone, Copy)]
 pub enum PresetAuth {
     None,
+    /// `Authorization: Bearer <env value>`.
     Env(&'static str),
+    /// A provider-specific header, for vendors that do not read
+    /// `Authorization` (OpenCode Zen reads `x-api-key`).
+    Header {
+        header: &'static str,
+        env: &'static str,
+    },
     GitHubCopilot,
 }
 
@@ -70,20 +77,27 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "opencode",
         base_url: "https://opencode.ai/zen/v1",
-        auth: PresetAuth::Env("OPENCODE_API_KEY"),
+        auth: PresetAuth::Header {
+            header: "x-api-key",
+            env: "OPENCODE_API_KEY",
+        },
         free: PresetFree::PricingZero,
         pricing: PricePreference::Provider,
         limits: limits(20, 100),
-        notes: "promotions rotate out without notice; 402 means evict, do not retry",
+        notes: "Zen reads x-api-key, not Authorization; /models prices are nested per Mtok; \
+                promotions rotate out without notice; 402 means evict, do not retry",
     },
     Preset {
         name: "opencode-go",
         base_url: "https://opencode.ai/zen/v1",
-        auth: PresetAuth::Env("OPENCODE_API_KEY"),
+        auth: PresetAuth::Header {
+            header: "x-api-key",
+            env: "OPENCODE_API_KEY",
+        },
         free: PresetFree::PricingZero,
         pricing: PricePreference::Provider,
         limits: limits(20, 100),
-        notes: "plan windows; base URL to be confirmed in M0",
+        notes: "same endpoint and x-api-key header as opencode; plan windows differ",
     },
     Preset {
         name: "copilot",

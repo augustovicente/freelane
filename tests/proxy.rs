@@ -620,3 +620,76 @@ async fn models_and_admin_routes_are_authenticated() {
     assert_eq!(catalog["models"][0]["free"], true);
     assert_eq!(catalog["models"][0]["capabilities"]["tools"], true);
 }
+
+/// 14. Zen's nested model shape reaches the router: a free request with only
+/// the `opencode` preset configured picks a parsed free model.
+#[tokio::test]
+async fn free_mode_routes_to_a_zen_free_model_when_only_opencode_is_configured() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/zen_models.json")).expect("zen fixture");
+    let models = fixture["data"].as_array().cloned().unwrap_or_default();
+    let upstream = models_router(models).route("/v1/chat/completions", post(fixed_chat));
+    let (upstream_base, _upstream) = spawn(upstream).await;
+
+    let config = format!(
+        r#"
+[router]
+default_mode = "free"
+
+[providers.opencode]
+preset = "opencode"
+base_url = "{upstream_base}/v1"
+"#
+    );
+    // SAFETY: this variable is only read by the preset under test.
+    unsafe { std::env::set_var("OPENCODE_API_KEY", "zen-test-key-1234") };
+    let started = start_proxy(&config).await;
+    unsafe { std::env::remove_var("OPENCODE_API_KEY") };
+    let (proxy, _proxy, state) = started;
+
+    let catalog = state.catalog();
+    let provider = catalog.provider("opencode").expect("opencode status");
+    assert_eq!(provider.model_count, 4);
+    assert_eq!(provider.free_count, 3);
+    assert!(provider.error.is_none(), "{:?}", provider.error);
+
+    let response = reqwest::Client::new()
+        .post(format!("{proxy}/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "model": "free",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("free request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let decision = response
+        .headers()
+        .get("x-lanemux-decision")
+        .expect("decision header")
+        .to_str()
+        .expect("decision text")
+        .to_owned();
+    assert!(decision.starts_with("opencode/"), "{decision}");
+    assert!(
+        decision.contains("deepseek-v4.1-flash-free") || decision.contains("mimo-v2.6-flash-free"),
+        "{decision}"
+    );
+
+    let pin = decision.split(' ').next().expect("pinned id");
+    let model_id = pin.trim_start_matches("opencode/");
+    let endpoint = catalog
+        .endpoint("opencode", model_id)
+        .expect("chosen endpoint");
+    assert_eq!(endpoint.model.context_length, Some(200_000));
+    assert_eq!(endpoint.model.max_output_tokens, Some(32_000));
+    assert!(endpoint.model.capabilities.tools);
+    assert_eq!(
+        endpoint.price.map(|price| price.pricing),
+        Some(lanemux::model::Pricing {
+            prompt: 0.0,
+            completion: 0.0
+        })
+    );
+}

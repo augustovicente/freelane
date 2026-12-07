@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -215,6 +216,8 @@ impl AppleHealth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectedAuth {
     Bearer,
+    /// A single credential header, e.g. `x-api-key` for OpenCode Zen.
+    Header(&'static str),
     GitHubCopilot,
     None,
 }
@@ -367,11 +370,7 @@ fn detect_auth_store(env: &SetupEnv, notes: &mut Vec<String>) -> Vec<DetectedPro
             id: id.to_owned(),
             base_url: preset.base_url.to_owned(),
             source: format!("{} ({kind})", path.display()),
-            auth: if matches!(preset.auth, crate::presets::PresetAuth::GitHubCopilot) {
-                DetectedAuth::GitHubCopilot
-            } else {
-                DetectedAuth::Bearer
-            },
+            auth: detected_auth(preset),
             secret: Some(Secret::new(key.trim())),
             free: free_rule(preset),
             limits: limits(preset),
@@ -403,7 +402,7 @@ fn detect_env(env: &SetupEnv, notes: &mut Vec<String>) -> Vec<DetectedProvider> 
                 id: (*id).to_owned(),
                 base_url: preset.base_url.to_owned(),
                 source: format!("env:{variable}"),
-                auth: DetectedAuth::Bearer,
+                auth: detected_auth(preset),
                 secret: Some(Secret::new(value)),
                 free: free_rule(preset),
                 limits: limits(preset),
@@ -595,6 +594,41 @@ fn preset_for(id: &str) -> Option<&'static crate::presets::Preset> {
     crate::presets::get(id)
 }
 
+fn detected_auth(preset: &crate::presets::Preset) -> DetectedAuth {
+    match preset.auth {
+        crate::presets::PresetAuth::None => DetectedAuth::None,
+        crate::presets::PresetAuth::Env(_) => DetectedAuth::Bearer,
+        crate::presets::PresetAuth::Header { header, .. } => DetectedAuth::Header(header),
+        crate::presets::PresetAuth::GitHubCopilot => DetectedAuth::GitHubCopilot,
+    }
+}
+
+/// Turn a detected credential into the strategy used to verify it. Detection
+/// knows how a vendor wants its key presented; verification must use exactly
+/// that, or a good key looks expired.
+fn resolved_auth(auth: &DetectedAuth, secret: Option<&Secret>) -> AuthStrategy {
+    match (auth, secret) {
+        (DetectedAuth::Bearer, Some(secret)) => AuthStrategy::Resolved(secret.clone()),
+        (DetectedAuth::Header(name), Some(secret)) => {
+            let mut headers = HeaderMap::new();
+            if let (Ok(header_name), Ok(header_value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(secret.expose()),
+            ) {
+                headers.insert(header_name, header_value);
+            }
+            AuthStrategy::Header(headers)
+        }
+        (DetectedAuth::GitHubCopilot, Some(secret)) => AuthStrategy::GitHubCopilot {
+            token: crate::secret::SecretRef::from_resolved(
+                "gh:cli",
+                crate::secret::Secret::new(secret.expose()),
+            ),
+        },
+        _ => AuthStrategy::None,
+    }
+}
+
 fn free_rule(preset: &crate::presets::Preset) -> FreeRule {
     match preset.free {
         crate::presets::PresetFree::PricingZero => FreeRule::PricingZero,
@@ -762,16 +796,7 @@ async fn verify_one(detected: DetectedProvider, client: reqwest::Client) -> Veri
     let spec = ProviderSpec {
         id: detected.id.clone(),
         base_url: detected.base_url.clone(),
-        auth: match (&detected.auth, &detected.secret) {
-            (DetectedAuth::Bearer, Some(secret)) => AuthStrategy::Resolved(secret.clone()),
-            (DetectedAuth::GitHubCopilot, Some(secret)) => AuthStrategy::GitHubCopilot {
-                token: crate::secret::SecretRef::from_resolved(
-                    "gh:cli",
-                    crate::secret::Secret::new(secret.expose()),
-                ),
-            },
-            _ => AuthStrategy::None,
-        },
+        auth: resolved_auth(&detected.auth, detected.secret.as_ref()),
         free: detected.free.clone(),
         limits: detected.limits.clone(),
         headers: Default::default(),
@@ -881,6 +906,10 @@ pub fn render_config(providers: &[VerifiedProvider], allow_paid: bool) -> String
         match detected.auth {
             DetectedAuth::Bearer => out.push_str(&format!(
                 "key = \"keychain:{}{}\"\n",
+                KEYCHAIN_PREFIX, detected.id
+            )),
+            DetectedAuth::Header(header) => out.push_str(&format!(
+                "auth = {{ type = \"header\", header = \"{header}\", key = \"keychain:{}{}\" }}\n",
                 KEYCHAIN_PREFIX, detected.id
             )),
             DetectedAuth::GitHubCopilot => {
@@ -2122,7 +2151,7 @@ fn prompt_missing(_env: &SetupEnv, detection: &mut DetectReport, filter: &[Strin
             id: (*id).to_owned(),
             base_url: preset.base_url.to_owned(),
             source: "prompt".to_owned(),
-            auth: DetectedAuth::Bearer,
+            auth: detected_auth(preset),
             secret: Some(Secret::new(answer)),
             free: free_rule(preset),
             limits: limits(preset),
@@ -2229,10 +2258,7 @@ fn build_runtime_providers(
             let spec = ProviderSpec {
                 id: detected.id.clone(),
                 base_url: provider.base_url.clone(),
-                auth: match (&detected.auth, &detected.secret) {
-                    (DetectedAuth::Bearer, Some(secret)) => AuthStrategy::Resolved(secret.clone()),
-                    _ => AuthStrategy::None,
-                },
+                auth: resolved_auth(&detected.auth, detected.secret.as_ref()),
                 free: detected.free.clone(),
                 limits: detected.limits.clone(),
                 headers: Default::default(),

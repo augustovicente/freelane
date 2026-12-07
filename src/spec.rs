@@ -34,6 +34,32 @@ impl AuthStrategy {
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
     }
+
+    /// Secret-free description of how the credential goes on the wire. Used in
+    /// `401` messages so "expired key" is never the whole explanation.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::None => "no credential header (strategy: none)".to_owned(),
+            Self::Bearer(_) | Self::Resolved(_) => {
+                "header authorization: Bearer (strategy: bearer)".to_owned()
+            }
+            Self::Header(headers) => {
+                let names = headers
+                    .keys()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if names.is_empty() {
+                    "no credential header (strategy: header)".to_owned()
+                } else {
+                    format!("header {names} (strategy: header)")
+                }
+            }
+            Self::GitHubCopilot { .. } => {
+                "header authorization: Bearer (strategy: github_copilot)".to_owned()
+            }
+        }
+    }
 }
 
 impl fmt::Debug for AuthStrategy {

@@ -937,6 +937,7 @@ free = {{ kind = "all" }}
 fn upstream_model() -> UpstreamModel {
     UpstreamModel {
         id: "free-glm".to_owned(),
+        family: None,
         context_length: Some(131_072),
         max_output_tokens: Some(4_096),
         text_output: true,
