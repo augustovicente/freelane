@@ -1423,6 +1423,7 @@ fn objectives_match_the_documented_formulas() {
         max_request_cost: Some(1.0),
         monthly_budget: 0.0,
         min_quality: 0.0,
+        unknown_quality: lanemux::mode::UnknownQuality::Allow,
         objective: Objective::Value,
         on_budget_end: OnBudgetEnd::Fail,
         compression: lanemux::compression::Compression::None,
@@ -1804,7 +1805,7 @@ fn a_dated_snapshot_ranks_below_an_undated_alias_and_newer_snapshot() {
 }
 
 #[test]
-fn scarcity_makes_a_monthly_pool_lose_at_equal_quality_but_not_at_higher_quality() {
+fn scarcity_makes_a_monthly_pool_lose_but_a_hard_request_can_still_spend_it() {
     let catalog = Catalog {
         endpoints: vec![
             endpoint(
@@ -1837,8 +1838,8 @@ fn scarcity_makes_a_monthly_pool_lose_at_equal_quality_but_not_at_higher_quality
     assert_eq!(decision.provider_id, "free", "{decision:?}");
     assert!(decision.why.contains(&"scarcity".to_owned()) || decision.breakdown.scarcity < 1.0);
 
-    // A nearly-empty pool is unattractive, not forbidden: the better model can
-    // still spend the good quota when it is genuinely better.
+    // A nearly-empty pool is unattractive, not forbidden: a genuinely hard
+    // numeric request can still spend the good quota, and says so.
     let hard = Catalog {
         endpoints: vec![
             endpoint(
@@ -1860,8 +1861,9 @@ fn scarcity_makes_a_monthly_pool_lose_at_equal_quality_but_not_at_higher_quality
         ],
         providers: vec![provider("metered", true, 1), provider("free", true, 1)],
     };
-    let decision = choose(&router, &live, &hard, "free", None, &tiny_body()).expect("hard");
+    let decision = choose(&router, &live, &hard, "free", None, &numeric_body()).expect("hard");
     assert_eq!(decision.provider_id, "metered", "{decision:?}");
+    assert!(decision.why.contains(&"scarcity-escape".to_owned()));
 }
 
 fn numeric_body() -> Value {
@@ -1938,5 +1940,223 @@ fn the_numeric_heuristic_falls_back_when_no_better_model_is_eligible() {
     .expect("fallback");
     assert_eq!(decision.model_id, "gpt-search-a");
     assert!(decision.why.contains(&"numeric-heuristic".to_owned()));
+    assert!(decision.why.contains(&"fallback".to_owned()));
+}
+
+// ---- M12: reachable low, calibrated scarcity and honest numerics ----------
+
+#[test]
+fn an_unknown_quality_model_is_eligible_in_low_but_strict_excludes_it() {
+    let catalog = Catalog {
+        endpoints: vec![endpoint(
+            "acme",
+            "mystery-model",
+            128_000,
+            Some(price(0.0, 0.0)),
+            caps(true, false, true),
+            true,
+        )],
+        providers: vec![provider("acme", true, 1)],
+    };
+    let clock = Arc::new(ManualClock::new(NOW));
+
+    // Default policy: unknown quality is eligible in `low`.
+    let router = make_router(modes(), QualityTable::default(), clock.clone());
+    let decision = choose(
+        &router,
+        &TestLive::default(),
+        &catalog,
+        "low",
+        None,
+        &tiny_body(),
+    )
+    .expect("unknown quality is eligible under allow");
+    assert_eq!(decision.model_id, "mystery-model");
+    assert!(!decision.breakdown.quality_known);
+    assert!(decision.breakdown.quality_confidence < 1.0);
+
+    // Strict restores the pre-M12 exclusion.
+    let mut strict = Mode::low();
+    strict.unknown_quality = lanemux::mode::UnknownQuality::Strict;
+    let router = make_router(
+        vec![Mode::free(), strict.clone(), Mode::best()],
+        QualityTable::default(),
+        clock,
+    );
+    let error = choose(
+        &router,
+        &TestLive::default(),
+        &catalog,
+        "low",
+        None,
+        &tiny_body(),
+    )
+    .expect_err("strict excludes unknown quality");
+    match error {
+        RouteError::NoEligible { excluded, .. } => assert!(
+            excluded
+                .iter()
+                .any(|entry| entry.reason.contains("unknown_quality = strict")),
+            "{excluded:?}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // A curated family still routes under strict: only unknown evidence is out.
+    let known = Catalog {
+        endpoints: vec![endpoint(
+            "acme",
+            "glm-4-flash",
+            128_000,
+            Some(price(0.01, 0.01)),
+            caps(true, false, true),
+            true,
+        )],
+        providers: vec![provider("acme", true, 1)],
+    };
+    let decision = choose(
+        &router,
+        &TestLive::default(),
+        &known,
+        "low",
+        None,
+        &tiny_body(),
+    )
+    .expect("known quality survives strict");
+    assert_eq!(decision.model_id, "glm-4-flash");
+}
+
+#[test]
+fn scarcity_loses_a_close_pool_at_55_percent_and_yields_at_95_percent() {
+    let mut models = HashMap::new();
+    models.insert("mid-model".to_owned(), 0.86);
+    let quality = QualityTable::from_config_with_models(&HashMap::new(), &models);
+    let clock = Arc::new(ManualClock::new(NOW));
+
+    let close = Catalog {
+        endpoints: vec![
+            endpoint(
+                "metered",
+                "gpt-4o",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "free",
+                "gpt-4o",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("metered", true, 1), provider("free", true, 1)],
+    };
+    let router = make_router(modes(), quality.clone(), clock.clone());
+
+    // 55% remaining in a monthly pool is 0.33 in the state's term.
+    let mut live = TestLive::default();
+    live.scarcity.insert("metered".to_owned(), 0.33);
+    let decision = choose(&router, &live, &close, "low", None, &tiny_body()).expect("55%");
+    assert_eq!(decision.provider_id, "free", "{decision:?}");
+    assert!(decision.why.contains(&"scarcity".to_owned()));
+
+    // 95% remaining is 0.57; the better model can still win on quality.
+    let strong = Catalog {
+        endpoints: vec![
+            endpoint(
+                "metered",
+                "gpt-4.1",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "free",
+                "qwen-3-32b",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("metered", true, 1), provider("free", true, 1)],
+    };
+    let mut live = TestLive::default();
+    live.scarcity.insert("metered".to_owned(), 0.57);
+    let decision = choose(&router, &live, &strong, "low", None, &tiny_body()).expect("95%");
+    assert_eq!(decision.provider_id, "metered", "{decision:?}");
+
+    // At 30% even one quality band lower wins.
+    let band = Catalog {
+        endpoints: vec![
+            endpoint(
+                "metered",
+                "gpt-4.1",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "free",
+                "mid-model",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("metered", true, 1), provider("free", true, 1)],
+    };
+    let mut live = TestLive::default();
+    live.scarcity.insert("metered".to_owned(), 0.18);
+    let decision = choose(&router, &live, &band, "low", None, &tiny_body()).expect("30%");
+    assert_eq!(decision.provider_id, "free", "{decision:?}");
+
+    // A hard numeric request keeps the escape hatch and says so.
+    let mut live = TestLive::default();
+    live.scarcity.insert("metered".to_owned(), 0.18);
+    let decision = choose(&router, &live, &strong, "low", None, &numeric_body()).expect("hard");
+    assert_eq!(decision.provider_id, "metered", "{decision:?}");
+    assert!(decision.why.contains(&"scarcity-escape".to_owned()));
+}
+
+#[test]
+fn a_numeric_request_served_without_a_reasoning_model_is_flagged() {
+    let catalog = Catalog {
+        endpoints: vec![endpoint(
+            "acme",
+            "plain-chat",
+            128_000,
+            Some(price(0.0, 0.0)),
+            caps(true, false, true),
+            true,
+        )],
+        providers: vec![provider("acme", true, 1)],
+    };
+    let router = make_router(
+        vec![Mode::free()],
+        QualityTable::default(),
+        Arc::new(ManualClock::new(NOW)),
+    );
+    let decision = choose(
+        &router,
+        &TestLive::default(),
+        &catalog,
+        "free",
+        None,
+        &numeric_body(),
+    )
+    .expect("numeric fallback");
+    assert_eq!(
+        decision.warning.as_deref(),
+        Some("arithmetic-request-served-by-non-reasoning-model")
+    );
+    assert!(decision.why.contains(&"numeric-heuristic".to_owned()));
+    assert!(decision.why.contains(&"no-reasoning-capable".to_owned()));
     assert!(decision.why.contains(&"fallback".to_owned()));
 }

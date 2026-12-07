@@ -17,9 +17,9 @@ use tracing::warn;
 use crate::catalog::{Catalog, Endpoint};
 use crate::clock::{Clock, SystemClock};
 use crate::compression::CompressionReport;
-use crate::mode::{Class, Mode, Objective, Requirements};
+use crate::mode::{Class, Mode, Objective, Requirements, UnknownQuality};
 use crate::pricing::ResolvedPrice;
-use crate::quality::{QualityTable, Role};
+use crate::quality::{QualityTable, Role, UNKNOWN_QUALITY_CONFIDENCE};
 use crate::sha256;
 
 /// Used when the request does not declare `max_tokens`. A provider's default
@@ -38,6 +38,24 @@ pub const DEFAULT_HEDGE_AFTER_MS: u64 = 900;
 pub const DEFAULT_STICKY_TTL_MINUTES: u64 = 30;
 const SWITCH_WINDOW_MS: i64 = 5 * 60 * 1_000;
 const SCORE_EPSILON: f64 = 1e-12;
+/// Maximum fraction of a score a nearly-empty metered pool may lose. The
+/// curve is quadratic and starts at `SCARCITY_KNEE`, so a pool with most of
+/// its allowance left keeps its quality advantage.
+const SCARCITY_DEFAULT_WEIGHT: f64 = 0.90;
+const SCARCITY_KNEE: f64 = 0.60;
+/// A hard (numeric) request may still spend a scarce pool down to this score
+/// factor, so the best model remains reachable when the answer needs it.
+const HARD_REQUEST_SCARCITY_FLOOR: f64 = 0.98;
+
+/// The scarcity penalty. `observed` is the state's remaining-fraction term:
+/// unbounded is 1.0, and a metered monthly window at 57% remaining is 0.342.
+/// The knee and the quadratic keep 95% remaining almost free while making
+/// 55% lose a close contest to an unbounded pool.
+fn scarcity_penalty(observed: f64, weight: f64) -> f64 {
+    let scarcity = observed.clamp(0.0, 1.0);
+    let shortfall = ((SCARCITY_KNEE - scarcity).max(0.0) / SCARCITY_KNEE).clamp(0.0, 1.0);
+    1.0 - weight.clamp(0.0, 1.0) * shortfall * shortfall
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RequestEstimate {
@@ -143,52 +161,116 @@ impl Normalized {
     }
 }
 
-/// Conservative arithmetic/comparison detector. One signal is noise ("the
-/// 2024 release"); two independent signals are a request that a search-tuned
-/// variant should not answer alone.
+/// Arithmetic/comparison intent detector. Presence of a number is not intent:
+/// "5.4 million records" and "launched in 2019" are descriptions. A cue such
+/// as `per`, `ratio`, `cheaper`, `versus`, `divide` or `times more` states
+/// that the answer requires arithmetic, and a bare expression or a
+/// comparison over two units of measure is its own evidence.
 fn numeric_request(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let mut signals = 0;
-    if lower.contains('%') || lower.contains("percent") {
-        signals += 1;
-    }
-    if [
+
+    const INTENT_CUES: &[&str] = &[
         "cheaper",
-        "expensive",
-        "per ",
+        "cheapest",
+        "most expensive",
+        "least expensive",
+        "ratio",
         "versus",
         " vs ",
-        "ratio",
-        "rank",
-        "compare",
-        "comparison",
+        " vs.",
+        "divide",
+        "divided by",
+        "times more",
+        "times as",
+        "how many times",
         "cost per",
         "price per",
-    ]
-    .iter()
-    .any(|word| lower.contains(word))
-    {
-        signals += 1;
+        "per 1,000",
+        "per 1000",
+        "per unit",
+        "per contact",
+        "per person",
+        "per request",
+        "per token",
+        "return on investment",
+        "rate of return",
+        "roi",
+        "percent",
+        "%",
+        "percentile",
+    ];
+    if INTENT_CUES.iter().any(|cue| lower.contains(cue)) {
+        return true;
     }
-    if has_number_with_unit(&lower) {
-        signals += 1;
+
+    const COMPARISON_CUES: &[&str] = &[
+        "compare",
+        "comparison",
+        "larger",
+        "smaller",
+        "greater",
+        "higher",
+        "lower",
+        "more than",
+        "less than",
+        "which is",
+        "rank",
+        "ordering",
+        "best value",
+        "worst value",
+    ];
+    let compares = COMPARISON_CUES.iter().any(|cue| lower.contains(cue));
+    let units = number_with_unit_count(&lower);
+    let numbers = number_count(&lower);
+
+    // An explicit arithmetic expression is intent on its own when there is at
+    // least one other number to operate on.
+    if has_arithmetic_expression(&lower) && numbers >= 2 {
+        return true;
     }
-    if has_table_line(text) {
-        signals += 1;
+
+    // A comparison over two quantities with mixed units is arithmetic even
+    // without the word "cheaper": "which is larger: 8.9k or 12k".
+    if compares && numbers >= 2 && units >= 2 {
+        return true;
     }
-    if has_arithmetic_expression(&lower) {
-        signals += 1;
-    }
-    signals >= 2
+
+    // `per` is weaker than `cost per`, but "12 USD per 100 contacts" is
+    // unmistakably a rate. Require two numbers and a unit so ordinary prose
+    // with "per" does not trigger.
+    let per_rate = contains_word(&lower, "per") && numbers >= 2 && units >= 2;
+    per_rate || (compares && has_table_line(text))
 }
 
-fn has_number_with_unit(text: &str) -> bool {
+fn contains_word(text: &str, word: &str) -> bool {
+    text.split(|character: char| !character.is_ascii_alphanumeric())
+        .any(|part| part == word)
+}
+
+fn number_count(text: &str) -> usize {
+    let mut count = 0;
+    let mut in_number = false;
+    for byte in text.bytes() {
+        if byte.is_ascii_digit() {
+            if !in_number {
+                count += 1;
+                in_number = true;
+            }
+        } else if !matches!(byte, b'.' | b',') {
+            in_number = false;
+        }
+    }
+    count
+}
+
+fn number_with_unit_count(text: &str) -> usize {
     const UNITS: &[&str] = &[
         "usd", "brl", "eur", "gbp", "r$", "$", "€", "£", "kg", "km", "ms", "kb", "mb", "gb", "tb",
         "tok", "token", "tokens", "hour", "hr", "min", "sec", "second", "day", "month", "year",
-        "unit", "units", "contact", "contacts", "%",
+        "unit", "units", "contact", "contacts", "%", "k", "m", "b",
     ];
     let bytes = text.as_bytes();
+    let mut count = 0;
     for (index, byte) in bytes.iter().enumerate() {
         if !byte.is_ascii_digit() {
             continue;
@@ -200,10 +282,10 @@ fn has_number_with_unit(text: &str) -> bool {
             .iter()
             .any(|unit| rest.starts_with(unit) || head.trim_end().ends_with(unit))
         {
-            return true;
+            count += 1;
         }
     }
-    false
+    count
 }
 
 fn has_table_line(text: &str) -> bool {
@@ -222,7 +304,7 @@ fn has_arithmetic_expression(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.windows(3).any(|window| {
         window[0].is_ascii_digit()
-            && matches!(window[1], b'+' | b'-' | b'*' | b'/' | b'=' | b'x')
+            && matches!(window[1], b'+' | b'*' | b'/' | b'=')
             && (window[2].is_ascii_digit() || window[2] == b' ')
     }) || text.contains(" = ")
 }
@@ -317,6 +399,12 @@ pub struct ScoreBreakdown {
     pub quality_recency: f64,
     /// `search` or `reasoning` when the model id advertises a role.
     pub role: Option<String>,
+    /// Where the quality number came from (`curated-family`, `derived`, …).
+    pub quality_evidence: Option<String>,
+    /// False when quality had no evidence at all.
+    pub quality_known: bool,
+    /// Confidence penalty applied to the quality term when it is unknown.
+    pub quality_confidence: f64,
     pub cost_score: f64,
     pub reliability: f64,
     pub latency: f64,
@@ -358,7 +446,7 @@ impl Default for RoutingPolicy {
     fn default() -> Self {
         Self {
             scarcity: true,
-            scarcity_weight: 0.10,
+            scarcity_weight: SCARCITY_DEFAULT_WEIGHT,
             numeric_heuristic: true,
         }
     }
@@ -391,6 +479,8 @@ pub struct Decision {
     pub mode_from: Option<String>,
     pub why: Vec<String>,
     pub degraded: Vec<String>,
+    /// A response header warning for a known limitation of the choice.
+    pub warning: Option<String>,
     /// The price in force at dispatch. Spend is charged from this snapshot,
     /// never from the catalog's current price.
     pub price: Option<ResolvedPrice>,
@@ -448,6 +538,7 @@ pub struct DecisionRecord {
     pub score: f64,
     pub why: Vec<String>,
     pub degraded: Vec<String>,
+    pub warning: Option<String>,
     pub breakdown: ScoreBreakdown,
     pub hedge: Option<String>,
     pub compression: Option<String>,
@@ -601,9 +692,11 @@ struct Candidate {
     expected_cost: f64,
     max_tokens: u64,
     quality: f64,
+    quality_known: bool,
     family: Option<String>,
     role: Option<Role>,
     numeric_ready: bool,
+    hard_request: bool,
     headroom: f64,
     affinity: f64,
     cost_score: f64,
@@ -852,12 +945,21 @@ impl Router {
             Some(endpoint) => {
                 let max_tokens = clamp_max_tokens(request.estimate.max_tokens, endpoint);
                 let (worst, expected) = costs(endpoint, request, max_tokens, live, provider);
-                let evaluated = self.quality.evaluate(&endpoint.model.id);
+                let evaluated = self
+                    .quality
+                    .evaluate_with_context(&endpoint.model.id, endpoint.model.context_length);
                 let breakdown = ScoreBreakdown {
                     quality: evaluated.score,
                     quality_base: evaluated.base,
                     quality_recency: evaluated.recency,
                     role: evaluated.role.map(|role| role.as_str().to_owned()),
+                    quality_evidence: Some(evaluated.evidence.as_str().to_owned()),
+                    quality_known: evaluated.known,
+                    quality_confidence: if evaluated.known {
+                        1.0
+                    } else {
+                        UNKNOWN_QUALITY_CONFIDENCE
+                    },
                     score: 1.0,
                     ..ScoreBreakdown::default()
                 };
@@ -870,6 +972,7 @@ impl Router {
                     mode_from: None,
                     why: vec!["pinned".to_owned()],
                     degraded: Vec::new(),
+                    warning: None,
                     price: endpoint.price,
                     worst_case: worst,
                     expected_cost: expected,
@@ -891,6 +994,7 @@ impl Router {
                 mode_from: None,
                 why: vec!["pinned".to_owned()],
                 degraded: Vec::new(),
+                warning: None,
                 price: None,
                 worst_case: 0.0,
                 expected_cost: 0.0,
@@ -1227,17 +1331,26 @@ impl Router {
             }
         };
 
-        let evaluated = self.quality.evaluate(&model.id);
+        let evaluated = self
+            .quality
+            .evaluate_with_context(&model.id, model.context_length);
         let quality = evaluated.score;
         let family = evaluated.family.clone();
         let role = evaluated.role;
         if family.is_none() {
             self.warn_unknown_family(&endpoint.provider_id, &model.id, None);
         }
-        if quality + f64::EPSILON < mode.min_quality {
+        if evaluated.known {
+            if quality + f64::EPSILON < mode.min_quality {
+                return Err(format!(
+                    "quality {:.2} below mode `{}` floor {:.2}",
+                    quality, mode.id, mode.min_quality
+                ));
+            }
+        } else if mode.unknown_quality == UnknownQuality::Strict {
             return Err(format!(
-                "quality {:.2} below mode `{}` floor {:.2}",
-                quality, mode.id, mode.min_quality
+                "quality unknown and mode `{}` has unknown_quality = strict",
+                mode.id
             ));
         }
 
@@ -1265,22 +1378,41 @@ impl Router {
         };
         let class = request.class().unwrap_or(Class::Auto);
         let health = health_score(class, reliability, latency, headroom);
-        // Unproven models carry a confidence penalty in scoring and lose every
-        // ordering tie to a proven model.
+        // An unproven endpoint and an unknown quality both carry a confidence
+        // penalty. Known quality has no penalty; unknown quality is never
+        // silently treated as average.
         let confidence = if proven { 1.0 } else { 0.85 };
+        let quality_confidence = if evaluated.known {
+            1.0
+        } else {
+            UNKNOWN_QUALITY_CONFIDENCE
+        };
+        let effective_quality = quality * quality_confidence;
         let reasoning_penalty = reasoning_penalty(class, &model.id);
-        let raw_score =
-            objective_score(mode.objective, class, quality, cost_score, health, affinity);
+        let raw_score = objective_score(
+            mode.objective,
+            class,
+            effective_quality,
+            cost_score,
+            health,
+            affinity,
+        );
         let (reliability_weight, latency_weight, headroom_weight) = health_weights(class);
         let (primary_weight, health_weight, affinity_weight) = objective_weights(class);
-        let scarcity_factor = if self.policy.scarcity {
-            1.0 - self.policy.scarcity_weight.clamp(0.0, 1.0) * (1.0 - scarcity.clamp(0.0, 1.0))
-        } else {
-            1.0
-        };
         let numeric = self.policy.numeric_heuristic && request.normalized.numeric;
         let numeric_ready = role != Some(Role::Search)
             && (role == Some(Role::Reasoning) || quality + f64::EPSILON >= 0.90);
+        let hard_request = numeric && numeric_ready;
+        let mut scarcity_factor = if self.policy.scarcity {
+            scarcity_penalty(scarcity, self.policy.scarcity_weight)
+        } else {
+            1.0
+        };
+        // The escape hatch: a genuinely hard request may still spend the good
+        // quota even when the pool is nearly empty. The decision says so.
+        if hard_request {
+            scarcity_factor = scarcity_factor.max(HARD_REQUEST_SCARCITY_FLOOR);
+        }
         let numeric_factor = if numeric && !numeric_ready { 0.85 } else { 1.0 };
         let role_factor = match role {
             Some(Role::Search) if numeric => 0.50,
@@ -1298,6 +1430,9 @@ impl Router {
             quality_base: evaluated.base,
             quality_recency: evaluated.recency,
             role: role.map(|role| role.as_str().to_owned()),
+            quality_evidence: Some(evaluated.evidence.as_str().to_owned()),
+            quality_known: evaluated.known,
+            quality_confidence,
             cost_score,
             reliability,
             latency,
@@ -1333,9 +1468,11 @@ impl Router {
             expected_cost,
             max_tokens,
             quality,
+            quality_known: evaluated.known,
             family,
             role,
             numeric_ready,
+            hard_request,
             headroom,
             affinity,
             cost_score,
@@ -1370,6 +1507,9 @@ impl Router {
             }
         }
 
+        let numeric_heuristic = self.policy.numeric_heuristic && request.normalized.numeric;
+        let reasoning_capable = candidates.iter().any(|candidate| candidate.numeric_ready);
+        let no_reasoning_capable = numeric_heuristic && !reasoning_capable;
         let chosen = candidates.remove(0);
         let runner_up = candidates.first().cloned();
         let pinned_now = pin
@@ -1381,7 +1521,6 @@ impl Router {
         }
 
         let class = request.class().unwrap_or(Class::Auto);
-        let numeric_heuristic = self.policy.numeric_heuristic && request.normalized.numeric;
         let mut why = why_terms(
             mode,
             class,
@@ -1389,6 +1528,7 @@ impl Router {
             runner_up.as_ref(),
             pinned_now,
             numeric_heuristic,
+            no_reasoning_capable,
         );
         if why.is_empty() {
             why.push(objective_term(mode.objective).to_owned());
@@ -1412,6 +1552,8 @@ impl Router {
             mode_from,
             why,
             degraded,
+            warning: no_reasoning_capable
+                .then(|| "arithmetic-request-served-by-non-reasoning-model".to_owned()),
             price: chosen.price,
             worst_case: chosen.worst_case,
             expected_cost: chosen.expected_cost,
@@ -1506,7 +1648,9 @@ impl Router {
         let id = self.next_decision_id.fetch_add(1, Ordering::SeqCst);
         let mut steps = degraded.to_vec();
         steps.push("on-device".to_owned());
-        let evaluated = self.quality.evaluate(&endpoint.model.id);
+        let evaluated = self
+            .quality
+            .evaluate_with_context(&endpoint.model.id, endpoint.model.context_length);
         Some(Decision {
             id,
             provider_id: endpoint.provider_id.clone(),
@@ -1516,6 +1660,7 @@ impl Router {
             mode_from: None,
             why: vec!["on-device".to_owned()],
             degraded: steps,
+            warning: None,
             price: endpoint.price,
             worst_case: 0.0,
             expected_cost: 0.0,
@@ -1527,6 +1672,13 @@ impl Router {
                 quality_base: evaluated.base,
                 quality_recency: evaluated.recency,
                 role: evaluated.role.map(|role| role.as_str().to_owned()),
+                quality_evidence: Some(evaluated.evidence.as_str().to_owned()),
+                quality_known: evaluated.known,
+                quality_confidence: if evaluated.known {
+                    1.0
+                } else {
+                    UNKNOWN_QUALITY_CONFIDENCE
+                },
                 ..ScoreBreakdown::default()
             },
             hedge: None,
@@ -1635,6 +1787,7 @@ impl Router {
             score: decision.score,
             why: decision.why.clone(),
             degraded: decision.degraded.clone(),
+            warning: decision.warning.clone(),
             breakdown: decision.breakdown.clone(),
             hedge: decision
                 .hedge
@@ -1728,7 +1881,7 @@ impl Router {
             warn!(
                 model = %model_id,
                 family = %key,
-                "unknown model family; using quality.default"
+                "unknown model family; deriving quality from catalog metadata"
             );
         }
     }
@@ -1849,6 +2002,8 @@ fn compare_candidates(left: &Candidate, right: &Candidate) -> std::cmp::Ordering
         right.score.total_cmp(&left.score)
     };
     score
+        // At equal scores, proven quality outranks unknown quality.
+        .then(right.quality_known.cmp(&left.quality_known))
         .then(left.expected_cost.total_cmp(&right.expected_cost))
         .then(right.headroom.total_cmp(&left.headroom))
         .then(left.switches.cmp(&right.switches))
@@ -1871,6 +2026,7 @@ fn why_terms(
     runner_up: Option<&Candidate>,
     pinned: bool,
     numeric_heuristic: bool,
+    no_reasoning_capable: bool,
 ) -> Vec<String> {
     let mut terms = Vec::new();
     terms.push(objective_term(mode.objective).to_owned());
@@ -1879,6 +2035,9 @@ fn why_terms(
     }
     if numeric_heuristic {
         terms.push("numeric-heuristic".to_owned());
+        if no_reasoning_capable {
+            terms.push("no-reasoning-capable".to_owned());
+        }
         if !chosen.numeric_ready {
             terms.push("fallback".to_owned());
         }
@@ -1897,6 +2056,9 @@ fn why_terms(
         || runner_up.is_some_and(|runner| runner.breakdown.scarcity < 1.0 - SCORE_EPSILON)
     {
         terms.push("scarcity".to_owned());
+        if chosen.hard_request {
+            terms.push("scarcity-escape".to_owned());
+        }
     }
     if let Some(runner) = runner_up {
         if (chosen.quality - runner.quality).abs() > SCORE_EPSILON {
@@ -1960,4 +2122,69 @@ fn split_class(model: &str) -> Option<(&str, Class)> {
     let (base, suffix) = model.rsplit_once('-')?;
     let class = Class::from_suffix(suffix)?;
     Some((base, class))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The five real prompts from the run that motivated M12. Exactly two are
+    /// arithmetic; the other three are descriptive prose that happens to
+    /// contain numbers.
+    const FIXTURE_PROMPTS: &[(&str, bool)] = &[
+        (
+            "An investment of $10,000 grows to $15,000 over three years.              What is the return on investment?",
+            true,
+        ),
+        (
+            "Describe Berlin as a city: its history, neighbourhoods and culture.",
+            false,
+        ),
+        (
+            "Our site indexes 5.4 million records across 12 categories and              serves 8.9k customers.",
+            false,
+        ),
+        (
+            "Which categories have the largest gaps between article counts and              page views?",
+            false,
+        ),
+        (
+            "Summarise the launch gaps: the 8.9k tier 1 rollout and the 2019              tier 2 rollout.",
+            false,
+        ),
+    ];
+
+    #[test]
+    fn the_five_fixture_prompts_trigger_exactly_as_recorded() {
+        for (prompt, expected) in FIXTURE_PROMPTS {
+            assert_eq!(
+                numeric_request(prompt),
+                *expected,
+                "numeric heuristic disagreed on: {prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_quantity_or_a_year_is_not_arithmetic() {
+        for prompt in [
+            "The system holds 5.4 million records.",
+            "Published in 2019, the report has 8.9k tier 1 entries.",
+            "Berlin has 12 districts.",
+        ] {
+            assert!(!numeric_request(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn comparison_and_rate_intent_still_triggers() {
+        for prompt in [
+            "Which is larger: 8.9k or 12k?",
+            "Compare 12 USD per 100 contacts versus 15 USD per 90 contacts.",
+            "How many times more is 550b than 1.7b?",
+            "Divide 120 by 8 and give the ratio.",
+        ] {
+            assert!(numeric_request(prompt), "{prompt}");
+        }
+    }
 }

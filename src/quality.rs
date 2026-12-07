@@ -9,12 +9,25 @@
 //! a date in the model id, and role tags (`search`, `reasoning`). Family alone
 //! made every `gpt*` model score identically; those three refinements are what
 //! let one family expose distinct, defensible scores.
+//!
+//! M12 separates *evidence* from the placeholder: a model with no curated
+//! entry is scored from a reported parameter count (or, weakly, a context
+//! window), and a model with neither is `known = false` instead of silently
+//! receiving an average. The mode's `unknown_quality` policy decides whether
+//! that unknown model may be admitted.
 
 use std::collections::HashMap;
 
-/// Unknown families get this score. 0.55 is exactly `low`'s floor, so an
-/// unknown family is "probably usable" rather than silently rejected.
+/// The placeholder score for a model with no quality evidence at all. It is
+/// deliberately not a floor: [`QualityScore::known`] is false, so a mode can
+/// admit it under its `unknown_quality = "allow"` policy with a confidence
+/// penalty instead of silently treating it as an average model.
 pub const DEFAULT_UNKNOWN_QUALITY: f64 = 0.55;
+
+/// Applied when quality is unknown. The score is a placeholder, so ranking
+/// uses it and a mode that admits unknown quality never lets it outrank a
+/// model with actual evidence at equal other terms.
+pub const UNKNOWN_QUALITY_CONFIDENCE: f64 = 0.85;
 
 /// The shipped curated set. Keys are lowercase substrings of model ids.
 pub const DEFAULT_FAMILIES: &[(&str, f64)] = &[
@@ -82,6 +95,32 @@ impl Role {
     }
 }
 
+/// Where a score came from. This is what makes "unknown" a fact rather than a
+/// magic number: only `Default` means there was no evidence at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityEvidence {
+    /// An explicit `[quality.models]` entry.
+    CuratedModel,
+    /// A curated family named in the model id.
+    CuratedFamily,
+    /// No curated entry, but the id or catalog reports a parameter count or
+    /// a context window.
+    Derived,
+    /// Nothing to go on. Admission depends on the mode's unknown policy.
+    Default,
+}
+
+impl QualityEvidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CuratedModel => "curated-model",
+            Self::CuratedFamily => "curated-family",
+            Self::Derived => "derived",
+            Self::Default => "default",
+        }
+    }
+}
+
 /// The full quality evaluation, not just the final number. The routing
 /// breakdown records this so an ordering can be explained without reading the
 /// source.
@@ -94,6 +133,10 @@ pub struct QualityScore {
     /// Multiplicative recency factor in `(0, 1]`; 1 for an undated alias.
     pub recency: f64,
     pub role: Option<Role>,
+    pub evidence: QualityEvidence,
+    /// True when there is curated or parameter-count evidence. A context-only
+    /// seed is `Derived` but still not proven.
+    pub known: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -182,16 +225,37 @@ impl QualityTable {
         (evaluated.score, evaluated.family)
     }
 
-    /// Full evaluation with the inputs that explain the number.
+    /// Full evaluation with the inputs that explain the number. Catalog
+    /// context length is optional; parameter size is read from the id when
+    /// present.
     pub fn evaluate(&self, model_id: &str) -> QualityScore {
+        self.evaluate_with_context(model_id, None)
+    }
+
+    /// Evaluation that also uses catalog metadata. The curated table stays
+    /// authoritative: an explicit model or family entry wins over a derived
+    /// value. Only a model with neither a curated entry nor any metadata is
+    /// `unknown`.
+    pub fn evaluate_with_context(
+        &self,
+        model_id: &str,
+        context_length: Option<u64>,
+    ) -> QualityScore {
         let family = self.family(model_id).map(str::to_owned);
-        let family_score = family
-            .as_deref()
-            .and_then(|family| self.families.get(family).copied())
-            .unwrap_or(self.default);
-        let (base, exact_override) = match self.model_override(model_id) {
-            Some((score, exact)) => (score, exact),
-            None => (family_score, false),
+        let (base, evidence, known, exact_override) = match self.model_override(model_id) {
+            Some((score, exact)) => (score, QualityEvidence::CuratedModel, true, exact),
+            None => match family.as_deref() {
+                Some(family) => (
+                    self.families.get(family).copied().unwrap_or(self.default),
+                    QualityEvidence::CuratedFamily,
+                    true,
+                    false,
+                ),
+                None => match derived_quality(model_id, context_length) {
+                    Some((score, proven)) => (score, QualityEvidence::Derived, proven, false),
+                    None => (self.default, QualityEvidence::Default, false, false),
+                },
+            },
         };
         let recency = if exact_override {
             1.0
@@ -204,6 +268,8 @@ impl QualityTable {
             base,
             recency,
             role: role(model_id),
+            evidence,
+            known,
         }
     }
 
@@ -231,6 +297,93 @@ impl QualityTable {
         }
         best.map(|(_, exact, score)| (score, exact))
     }
+}
+
+/// Derive a quality estimate from metadata that already exists. Parameter
+/// count is the strongest available signal: a 550B model and a 1.7B model are
+/// not the same kind of endpoint even when neither family is curated. A large
+/// context window adds a small bonus because long-context variants carry more
+/// capability, not because context alone makes a model good.
+fn derived_quality(model_id: &str, context_length: Option<u64>) -> Option<(f64, bool)> {
+    let parameters = parameter_billions(model_id);
+    let context_bonus = context_bonus(context_length);
+    match parameters {
+        Some(parameters) => {
+            let size = parameters.max(0.1);
+            let score = 0.40 + 0.15 * size.log10() + context_bonus;
+            // A reported parameter count is real quality evidence.
+            Some((score.clamp(0.35, 0.90), true))
+        }
+        None => context_length.filter(|context| *context > 0).map(|_| {
+            // Context alone is a weak seed, not proof: it separates a 32k
+            // endpoint from a 1M one but stays `unproven`, so a `strict` mode
+            // still excludes it and `allow` admits it with a penalty.
+            (
+                (DEFAULT_UNKNOWN_QUALITY + 0.02 + context_bonus).clamp(0.35, 0.75),
+                false,
+            )
+        }),
+    }
+}
+
+fn context_bonus(context_length: Option<u64>) -> f64 {
+    let Some(context) = context_length.filter(|context| *context > 8_192) else {
+        return 0.0;
+    };
+    let ratio = (context as f64 / 8_192.0).log10();
+    (ratio / (1_000_000.0_f64 / 8_192.0).log10()).clamp(0.0, 1.0) * 0.05
+}
+
+/// Find a `\d+(\.\d+)?b` parameter count in an id. `8x7b` counts as 56B;
+/// `26b-a4b` takes the larger total rather than the active-parameter suffix.
+fn parameter_billions(model_id: &str) -> Option<f64> {
+    let lower = model_id.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut values: Vec<(usize, f64)> = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
+            index += 1;
+        }
+        let Some(value) = lower[start..index].parse::<f64>().ok() else {
+            continue;
+        };
+        if bytes.get(index) != Some(&b'b') {
+            continue;
+        }
+        // `b` must end the token; `b` in `bert` is not a parameter count.
+        if bytes
+            .get(index + 1)
+            .is_some_and(|next| next.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        values.push((start, value));
+    }
+    let mut best: Option<f64> = None;
+    for (position, value) in values {
+        // `8x7b`: the number before `x` is a group count, so the total is
+        // 56B rather than 7B.
+        let mixed = position >= 2 && bytes.get(position - 1) == Some(&b'x');
+        let total = if mixed {
+            let prefix = &lower[..position - 1];
+            let group = prefix
+                .rsplit(|character: char| !character.is_ascii_digit() && character != '.')
+                .next()
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(1.0);
+            group * value
+        } else {
+            value
+        };
+        best = Some(best.map_or(total, |current| current.max(total)));
+    }
+    best.filter(|value| *value > 0.0)
 }
 
 /// The role a model id advertises. Derived, never learned: this is a static
@@ -404,6 +557,49 @@ mod tests {
         assert!(newer > older, "{newer} > {older}");
         assert_eq!(table.evaluate("gpt-4o").recency, 1.0);
         assert!(table.evaluate("gpt-4o-2024-05-13").recency < 1.0);
+    }
+
+    #[test]
+    fn parameter_size_separates_two_models_of_the_same_unknown_family() {
+        let table = QualityTable::default();
+        let big = table.evaluate("acme/aurora-550b");
+        let small = table.evaluate("acme/aurora-1.7b");
+        assert_eq!(big.family, None);
+        assert_eq!(small.family, None);
+        assert!(big.known && small.known);
+        assert_eq!(big.evidence, QualityEvidence::Derived);
+        assert!(
+            big.score > small.score + 0.20,
+            "550B {} vs 1.7B {}",
+            big.score,
+            small.score
+        );
+        assert!(small.score < DEFAULT_UNKNOWN_QUALITY);
+    }
+
+    #[test]
+    fn a_curated_family_or_model_entry_wins_over_a_derived_value() {
+        let table = QualityTable::default();
+        // Both report a size, but the curated family score is authoritative.
+        assert_eq!(table.score("acme/llama-550b").0, 0.78);
+        assert_eq!(table.score("acme/llama-1.7b").0, 0.78);
+        let mut models = HashMap::new();
+        models.insert("acme/aurora-550b".to_owned(), 0.41);
+        let table = QualityTable::from_config_with_models(&HashMap::new(), &models);
+        assert_eq!(table.score("acme/aurora-550b").0, 0.41);
+    }
+
+    #[test]
+    fn no_metadata_stays_unknown_and_context_alone_is_only_a_seed() {
+        let table = QualityTable::default();
+        let unknown = table.evaluate("acme/mystery-model");
+        assert!(!unknown.known);
+        assert_eq!(unknown.evidence, QualityEvidence::Default);
+
+        let seeded = table.evaluate_with_context("acme/mystery-model", Some(1_000_000));
+        assert!(!seeded.known, "context alone is not proof of quality");
+        assert_eq!(seeded.evidence, QualityEvidence::Derived);
+        assert!(seeded.score > DEFAULT_UNKNOWN_QUALITY);
     }
 
     #[test]

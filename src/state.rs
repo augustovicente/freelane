@@ -1630,6 +1630,7 @@ free = { kind = "all" }
             max_request_cost: Some(0.02),
             monthly_budget: 0.5,
             min_quality: 0.0,
+            unknown_quality: crate::mode::UnknownQuality::Allow,
             objective: Objective::Cost,
             on_budget_end: OnBudgetEnd::Fail,
             compression: crate::compression::Compression::None,

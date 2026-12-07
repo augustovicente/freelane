@@ -50,6 +50,7 @@ use crate::store::{self, EndpointRecord, RequestRecord};
 use crate::sync::Scheduler;
 
 const DECISION_HEADER: &str = "x-lanemux-decision";
+const WARNING_HEADER: &str = "x-lanemux-warning";
 const COMPRESSION_HEADER: &str = "x-lanemux-compression";
 const MODE_HEADER: &str = "x-lanemux-mode";
 const SESSION_HEADER: &str = "x-session-id";
@@ -870,6 +871,7 @@ fn respond_arm(
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
     insert_decision(headers, &decision.header_value());
+    insert_warning(headers, decision.warning.as_deref());
     insert_compression(headers, decision.compression.as_ref());
     response
 }
@@ -1183,7 +1185,11 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
                         Some(format!("admission failed: {detail}"))
                     }
                 };
-            let (quality, family) = state.router.quality().score(&endpoint.model.id);
+            let evaluated = state
+                .router
+                .quality()
+                .evaluate_with_context(&endpoint.model.id, endpoint.model.context_length);
+            let (quality, family) = (evaluated.score, evaluated.family);
             let admission_reason = match &endpoint.admission {
                 crate::catalog::AdmissionStatus::Unproven(reason)
                 | crate::catalog::AdmissionStatus::Failed(reason) => Some(reason.clone()),
@@ -1255,7 +1261,11 @@ async fn catalog(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
         .iter()
         .map(|endpoint| {
             let price = endpoint.price;
-            let (quality, family) = state.router.quality().score(&endpoint.model.id);
+            let evaluated = state
+                .router
+                .quality()
+                .evaluate_with_context(&endpoint.model.id, endpoint.model.context_length);
+            let (quality, family) = (evaluated.score, evaluated.family);
             json!({
                 "provider": &endpoint.provider_id,
                 "id": &endpoint.model.id,
@@ -1368,6 +1378,14 @@ fn respond(mut response: Response, decision: &str) -> Response {
 fn insert_decision(headers: &mut HeaderMap, decision: &str) {
     if let Ok(value) = HeaderValue::from_str(decision) {
         headers.insert(HeaderName::from_static(DECISION_HEADER), value);
+    }
+}
+
+fn insert_warning(headers: &mut HeaderMap, warning: Option<&str>) {
+    if let Some(warning) = warning {
+        if let Ok(value) = HeaderValue::from_str(warning) {
+            headers.insert(HeaderName::from_static(WARNING_HEADER), value);
+        }
     }
 }
 

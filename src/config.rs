@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 
 use crate::compression::{Compression, CompressionConfig};
-use crate::mode::{Mode, Objective, OnBudgetEnd, PriceCeiling};
+use crate::mode::{Mode, Objective, OnBudgetEnd, PriceCeiling, UnknownQuality};
 use crate::model::Pricing;
 use crate::presets::{self, PresetAuth, PresetFree};
 use crate::pricing::PricePreference;
@@ -142,7 +142,7 @@ impl Config {
                 )));
             }
         };
-        let scarcity_weight = router.scarcity_weight.unwrap_or(0.10);
+        let scarcity_weight = router.scarcity_weight.unwrap_or(0.90);
         if !scarcity_weight.is_finite() || !(0.0..=1.0).contains(&scarcity_weight) {
             return Err(ConfigError::Invalid(format!(
                 "router.scarcity_weight must be between 0.0 and 1.0 (got {scarcity_weight})"
@@ -588,6 +588,7 @@ struct RawMode {
     max_request_cost: Option<RawMaxRequestCost>,
     monthly_budget: Option<f64>,
     min_quality: Option<f64>,
+    unknown_quality: Option<String>,
     objective: Option<String>,
     on_budget_end: Option<String>,
     compression: Option<String>,
@@ -637,6 +638,15 @@ impl RawMode {
             )));
         }
 
+        let unknown_quality = match self.unknown_quality.as_deref() {
+            None => base.unknown_quality,
+            Some(value) => UnknownQuality::parse(value).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "mode `{id}`: unknown unknown_quality `{value}`; use allow or strict"
+                ))
+            })?,
+        };
+
         let objective = match self.objective {
             Some(value) => Objective::parse(&value).ok_or_else(|| {
                 ConfigError::Invalid(format!(
@@ -682,6 +692,7 @@ impl RawMode {
             max_request_cost,
             monthly_budget,
             min_quality,
+            unknown_quality,
             objective,
             on_budget_end,
             compression,
@@ -1389,6 +1400,7 @@ mod tests {
         assert_eq!(low.max_price.output, 1.50);
         assert_eq!(low.max_request_cost, Some(0.02));
         assert_eq!(low.min_quality, 0.55);
+        assert_eq!(low.unknown_quality, UnknownQuality::Allow);
         assert_eq!(low.objective, Objective::Cost);
         assert_eq!(low.on_budget_end, OnBudgetEnd::Degrade);
     }
@@ -1534,6 +1546,34 @@ mod tests {
         assert_eq!(config.router.scarcity_weight, 0.4);
         assert!(!config.router.numeric_heuristic);
         assert_eq!(config.response_wrappers, vec!["final_answer", "answer"]);
+
+        let config = Config::parse(
+            r#"
+            [modes.low]
+            unknown_quality = "strict"
+            "#,
+        )
+        .expect("strict unknown policy");
+        assert_eq!(
+            config.mode("low").expect("low").unknown_quality,
+            UnknownQuality::Strict
+        );
+        assert_eq!(
+            Config::parse("").expect("defaults").router.scarcity_weight,
+            0.90
+        );
+    }
+
+    #[test]
+    fn unknown_quality_policy_is_validated() {
+        let error = Config::parse(
+            r#"
+            [modes.low]
+            unknown_quality = "sometimes"
+            "#,
+        )
+        .expect_err("unknown_quality must be allow or strict");
+        assert!(error.to_string().contains("unknown_quality"), "{error}");
     }
 
     #[test]

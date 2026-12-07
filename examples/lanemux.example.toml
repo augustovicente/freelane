@@ -21,7 +21,7 @@ default_mode = "free"
 # Penalise a metered pool by the window that runs out first. `off` disables
 # the term; `scarcity_weight` caps how much it may reduce a score (0..1).
 scarcity = "on"
-scarcity_weight = 0.10
+scarcity_weight = 0.90
 # Prefer a reasoning-capable or top-band model for arithmetic/comparisons and
 # keep search-tuned variants away from them.
 numeric_heuristic = true
@@ -56,6 +56,9 @@ max_price = { input = 0.50, output = 1.50 }
 max_request_cost = 0.02
 monthly_budget = 10.0
 min_quality = 0.55
+# `allow` admits a model with no quality evidence under a confidence penalty;
+# `strict` restores the pre-M12 exclusion.
+unknown_quality = "allow"
 objective = "cost"
 on_budget_end = "degrade"
 

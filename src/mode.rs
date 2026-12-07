@@ -53,6 +53,35 @@ impl Objective {
     }
 }
 
+/// What a mode does with a model that has no quality evidence.
+///
+/// `Allow` keeps the model eligible and scores it with a confidence penalty;
+/// `Strict` restores the pre-M12 behaviour where such a model is ineligible,
+/// even if a low floor would otherwise admit it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnknownQuality {
+    #[default]
+    Allow,
+    Strict,
+}
+
+impl UnknownQuality {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "allow" => Some(Self::Allow),
+            "strict" | "exclude" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Strict => "strict",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnBudgetEnd {
     Degrade,
@@ -174,6 +203,8 @@ pub struct Mode {
     pub max_request_cost: Option<f64>,
     pub monthly_budget: f64,
     pub min_quality: f64,
+    /// Whether a model with no quality evidence is eligible.
+    pub unknown_quality: UnknownQuality,
     pub objective: Objective,
     pub on_budget_end: OnBudgetEnd,
     /// A lever the mode pulls, not a mode of its own.
@@ -191,6 +222,7 @@ impl Mode {
             max_request_cost: Some(0.0),
             monthly_budget: 0.0,
             min_quality: 0.0,
+            unknown_quality: UnknownQuality::Allow,
             objective: Objective::Quality,
             on_budget_end: OnBudgetEnd::Fail,
             compression: Compression::None,
@@ -227,6 +259,7 @@ impl Mode {
             max_request_cost: None,
             monthly_budget: 0.0,
             min_quality: 0.0,
+            unknown_quality: UnknownQuality::Allow,
             objective: Objective::Quality,
             on_budget_end: OnBudgetEnd::Fail,
             compression: Compression::None,
@@ -244,6 +277,7 @@ impl Mode {
             max_request_cost: Some(0.02),
             monthly_budget: 10.0,
             min_quality: 0.55,
+            unknown_quality: UnknownQuality::Allow,
             objective: Objective::Cost,
             on_budget_end: OnBudgetEnd::Degrade,
             compression: Compression::None,
