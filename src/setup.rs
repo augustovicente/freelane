@@ -3065,7 +3065,7 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
         } else {
             format!("{errors} err / {total} ok")
         };
-        let quota = quota_summary(env, &spec.id);
+        let quota = quota_summary(&db_path, &spec.limits, &spec.id);
         let admission = admission_summary(&evidence_rows, &spec.id);
         report.lines.push(format!(
             "  {:<16} {:<14} {:<16} {:<26} {}",
@@ -3206,8 +3206,8 @@ fn admission_summary(records: &[store::EvidenceRecord], provider: &str) -> Strin
     )
 }
 
-fn quota_summary(env: &SetupEnv, provider: &str) -> String {
-    let Ok(database) = store::Database::open_readonly(&env.db_path()) else {
+fn quota_summary(database_path: &Path, limits: &crate::spec::Limits, provider: &str) -> String {
+    let Ok(database) = store::Database::open_readonly(database_path) else {
         return "—".to_owned();
     };
     let Ok(rows) = database.load_quota() else {
@@ -3215,6 +3215,14 @@ fn quota_summary(env: &SetupEnv, provider: &str) -> String {
     };
     let mut parts = Vec::new();
     for row in rows.into_iter().filter(|row| row.provider == provider) {
+        // A stale row from an older config must never look current. The
+        // service reconciles it on the next load; doctor hides it until then.
+        let Some(kind) = crate::state::QuotaKind::parse(&row.kind) else {
+            continue;
+        };
+        if kind.configured_limit(limits).is_none() {
+            continue;
+        }
         if let Some(limit) = row.limit {
             parts.push(format!("{} {}/{}", row.kind, row.used, limit));
         }
@@ -3519,6 +3527,79 @@ mod tests {
         assert_eq!(mask_key("sk-or-v1-abcdef1234"), "…1234");
         assert_eq!(mask_key("abc"), "****");
         assert!(!mask_key("sk-or-v1-abcdef1234").contains("abcdef"));
+    }
+
+    #[test]
+    fn doctor_hides_quota_windows_the_config_no_longer_declares() {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        std::fs::create_dir_all(&directory).expect("test tmp");
+        let path = directory.join(format!("m13-doctor-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+
+        let old = Config::parse(
+            r#"
+[router]
+default_mode = "low"
+
+[modes.low]
+monthly_budget = 10.0
+
+[providers.acme]
+base_url = "http://127.0.0.1:9/v1"
+auth = { type = "none" }
+free = { kind = "all" }
+limits = { rpd = 3, monthly = 200 }
+"#,
+        )
+        .expect("old config");
+        let clock = Arc::new(crate::clock::ManualClock::new(1_767_225_600_000));
+        {
+            let state =
+                crate::state::RuntimeState::open(&path, &old, clock).expect("runtime state");
+            for _ in 0..3 {
+                state.take_quota("acme");
+            }
+            state.flush();
+        }
+
+        // Doctor reads the database even when the service has not reloaded
+        // yet, so it must apply the current config itself.
+        let new = Config::parse(
+            r#"
+[router]
+default_mode = "low"
+
+[modes.low]
+monthly_budget = 10.0
+
+[providers.acme]
+base_url = "http://127.0.0.1:9/v1"
+auth = { type = "none" }
+free = { kind = "all" }
+limits = { monthly = 200 }
+"#,
+        )
+        .expect("new config");
+        let limits = &new
+            .providers
+            .iter()
+            .find(|provider| provider.id == "acme")
+            .expect("provider")
+            .limits;
+        let summary = quota_summary(&path, limits, "acme");
+        assert!(!summary.contains("rpd"), "stale rpd shown: {summary}");
+        assert!(
+            summary.contains("monthly"),
+            "configured monthly hidden: {summary}"
+        );
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]
