@@ -74,6 +74,16 @@ impl SecretRef {
         })
     }
 
+    /// A reference whose value setup already resolved (for example
+    /// `gh auth token`). The reference is kept for display; the secret is
+    /// never written to config.
+    pub fn from_resolved(reference: impl Into<String>, secret: Secret) -> Self {
+        Self {
+            reference: reference.into(),
+            secret,
+        }
+    }
+
     pub fn reference(&self) -> &str {
         &self.reference
     }

@@ -105,7 +105,14 @@ fn parse_model(value: &Value) -> Option<UpstreamModel> {
 
     let context_length = ["context_length", "context_window", "max_context_length"]
         .iter()
-        .find_map(|key| object.get(*key).and_then(as_u64));
+        .find_map(|key| object.get(*key).and_then(as_u64))
+        // Copilot nests the limits under `capabilities`.
+        .or_else(|| {
+            object
+                .get("capabilities")
+                .and_then(|capabilities| capabilities.pointer("/limits/max_context_window_tokens"))
+                .and_then(as_u64)
+        });
 
     let pricing = object.get("pricing").and_then(parse_pricing);
 
@@ -116,6 +123,12 @@ fn parse_model(value: &Value) -> Option<UpstreamModel> {
     ]
     .iter()
     .find_map(|key| object.get(*key).and_then(as_u64))
+    .or_else(|| {
+        object
+            .get("capabilities")
+            .and_then(|capabilities| capabilities.pointer("/limits/max_output_tokens"))
+            .and_then(as_u64)
+    })
     .or_else(|| {
         object
             .get("top_provider")
@@ -131,7 +144,7 @@ fn parse_model(value: &Value) -> Option<UpstreamModel> {
 
     let text_output = parse_text_output(object);
 
-    let supported_parameters = object
+    let mut supported_parameters = object
         .get("supported_parameters")
         .and_then(Value::as_array)
         .map(|values| {
@@ -142,6 +155,34 @@ fn parse_model(value: &Value) -> Option<UpstreamModel> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    if supported_parameters.is_empty() {
+        // Copilot reports capabilities rather than OpenAI's
+        // `supported_parameters` list.
+        if object
+            .get("capabilities")
+            .and_then(|capabilities| capabilities.pointer("/supports/tool_calls"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            supported_parameters.push("tools".to_owned());
+        }
+        if object
+            .get("capabilities")
+            .and_then(|capabilities| capabilities.pointer("/supports/vision"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            supported_parameters.push("vision".to_owned());
+        }
+        if object
+            .get("capabilities")
+            .and_then(|capabilities| capabilities.pointer("/supports/structured_outputs"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            supported_parameters.push("response_format".to_owned());
+        }
+    }
 
     Some(UpstreamModel {
         id,

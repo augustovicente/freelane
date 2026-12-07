@@ -138,6 +138,10 @@ pub struct ProviderSpec {
     pub headers: HeaderMap,
     /// Price trust preference and any provider-local overrides.
     pub pricing: ProviderPricing,
+    /// GitHub Copilot only: allow the GitHub token to be used as the API
+    /// credential when the exchange is unavailable. Off by default because it
+    /// presents the credential as the VS Code Copilot client.
+    pub direct_token_fallback: bool,
 }
 
 impl ProviderSpec {

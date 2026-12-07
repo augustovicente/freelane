@@ -414,6 +414,7 @@ free = {{ kind = "all" }}
         limits: Limits::default(),
         headers: Default::default(),
         pricing: Default::default(),
+        direct_token_fallback: false,
     };
     let provider: Arc<dyn Provider> =
         Arc::new(HttpProvider::new(spec, build_client().expect("client")));
@@ -873,6 +874,7 @@ free = {{ kind = "all" }}
         limits: Limits::default(),
         headers: Default::default(),
         pricing: Default::default(),
+        direct_token_fallback: false,
     };
     let provider: Arc<dyn Provider> =
         Arc::new(HttpProvider::new(spec, build_client().expect("client")));

@@ -608,6 +608,8 @@ pub struct VerifiedProvider {
     pub models: usize,
     pub free_models: usize,
     pub failure: Option<VerifyFailure>,
+    /// Secret-free credential state, e.g. the Copilot token expiry.
+    pub auth_note: Option<String>,
 }
 
 impl VerifiedProvider {
@@ -641,16 +643,9 @@ async fn verify_one(detected: DetectedProvider, client: reqwest::Client) -> Veri
         models: 0,
         free_models: 0,
         failure: None,
+        auth_note: None,
         detected: detected.clone(),
     };
-    if detected.auth == DetectedAuth::GitHubCopilot {
-        verified.failure = Some(VerifyFailure::Unsupported(
-            "GitHub Copilot token exchange is not implemented yet; \
-             `gh auth token` was detected but the provider is skipped"
-                .to_owned(),
-        ));
-        return verified;
-    }
     if detected.base_url.starts_with("stdio://") {
         verified.failure = Some(VerifyFailure::Unsupported(
             "Apple Intelligence bridge is not available yet (M4b)".to_owned(),
@@ -663,6 +658,12 @@ async fn verify_one(detected: DetectedProvider, client: reqwest::Client) -> Veri
         base_url: detected.base_url.clone(),
         auth: match (&detected.auth, &detected.secret) {
             (DetectedAuth::Bearer, Some(secret)) => AuthStrategy::Resolved(secret.clone()),
+            (DetectedAuth::GitHubCopilot, Some(secret)) => AuthStrategy::GitHubCopilot {
+                token: crate::secret::SecretRef::from_resolved(
+                    "gh:cli",
+                    crate::secret::Secret::new(secret.expose()),
+                ),
+            },
             _ => AuthStrategy::None,
         },
         free: detected.free.clone(),
@@ -672,6 +673,7 @@ async fn verify_one(detected: DetectedProvider, client: reqwest::Client) -> Veri
             preference: detected.pricing,
             overrides: HashMap::new(),
         },
+        direct_token_fallback: false,
     };
     let provider = HttpProvider::new(spec, client);
     match timeout(VERIFY_TIMEOUT, provider.list_models()).await {
@@ -681,6 +683,19 @@ async fn verify_one(detected: DetectedProvider, client: reqwest::Client) -> Veri
                 .iter()
                 .filter(|model| detected.free.is_free(model))
                 .count();
+            verified.auth_note = provider.auth_note();
+            if let Some(quota) = provider.monthly_quota() {
+                verified.detected.limits.monthly =
+                    Some(u32::try_from(quota.limit).unwrap_or(u32::MAX));
+            }
+            if let Some(token) = provider.copilot() {
+                if let Some(base) = token
+                    .cached()
+                    .and_then(|token| token.api_base().map(str::to_owned))
+                {
+                    verified.base_url = base;
+                }
+            }
         }
         Ok(Err(error)) => verified.failure = Some(classify_verify(error)),
         Err(_) => {
@@ -697,7 +712,7 @@ async fn verify_one(detected: DetectedProvider, client: reqwest::Client) -> Veri
 fn classify_verify(error: UpstreamError) -> VerifyFailure {
     match error {
         UpstreamError::Auth { message } => VerifyFailure::Auth(message),
-        UpstreamError::Quota { message } => VerifyFailure::Quota(message),
+        UpstreamError::Quota { message, .. } => VerifyFailure::Quota(message),
         UpstreamError::NotFound { message } => VerifyFailure::NotFound(message),
         UpstreamError::Network { message } => VerifyFailure::Network(message),
         other => VerifyFailure::Network(other.to_string()),
@@ -736,10 +751,10 @@ pub fn render_config(providers: &[VerifiedProvider], allow_paid: bool) -> String
                 "key = \"keychain:{}{}\"\n",
                 KEYCHAIN_PREFIX, detected.id
             )),
-            DetectedAuth::GitHubCopilot => out.push_str(&format!(
-                "auth = {{ type = \"github_copilot\", token = \"keychain:{}{}\" }}\n",
-                KEYCHAIN_PREFIX, detected.id
-            )),
+            DetectedAuth::GitHubCopilot => {
+                out.push_str("auth = { type = \"github_copilot\", token = \"gh:cli\" }\n");
+                out.push_str("direct_token_fallback = false\n");
+            }
             DetectedAuth::None => out.push_str("auth = { type = \"none\" }\n"),
         }
         out.push_str(&format!("free = {}\n", render_free(&detected.free)));
@@ -1467,10 +1482,17 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
     let mut verified = verify_with_client(&detection.providers, env.client.clone()).await;
     for provider in &verified {
         match &provider.failure {
-            None => println!(
-                "  ✓ {:<16} {} models, {} free",
-                provider.detected.id, provider.models, provider.free_models
-            ),
+            None => {
+                let note = provider
+                    .auth_note
+                    .as_deref()
+                    .map(|note| format!(" ({note})"))
+                    .unwrap_or_default();
+                println!(
+                    "  ✓ {:<16} {} models, {} free{}",
+                    provider.detected.id, provider.models, provider.free_models, note
+                );
+            }
             Some(failure) => println!(
                 "  ✗ {:<16} {}: {}",
                 provider.detected.id,
@@ -1904,6 +1926,7 @@ fn build_runtime_providers(
                     limits: detected.limits.clone(),
                     headers: Default::default(),
                     pricing: Default::default(),
+                    direct_token_fallback: false,
                 };
                 return Arc::new(UnavailableProvider::new(
                     spec,
@@ -1924,6 +1947,7 @@ fn build_runtime_providers(
                     preference: detected.pricing,
                     overrides: HashMap::new(),
                 },
+                direct_token_fallback: false,
             };
             Arc::new(HttpProvider::new(spec, client.clone())) as Arc<dyn Provider>
         })
@@ -2196,14 +2220,20 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
         "provider", "auth", "quota", "admission", "health"
     ));
     for spec in &config.providers {
+        let mut auth_note = None;
+        let mut auth_error = None;
         let auth = if spec.is_local_transport() {
             "none".to_owned()
         } else {
             let provider = HttpProvider::new(spec.clone(), env.client.clone());
             match timeout(VERIFY_TIMEOUT, provider.list_models()).await {
-                Ok(Ok(models)) => format!("ok ({} models)", models.len()),
+                Ok(Ok(models)) => {
+                    auth_note = provider.auth_note();
+                    format!("ok ({} models)", models.len())
+                }
                 Ok(Err(error)) => {
                     provider_ok = false;
+                    auth_error = Some(error.to_string());
                     error_kind(&error).to_string()
                 }
                 Err(_) => {
@@ -2224,6 +2254,12 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
             "  {:<16} {:<14} {:<16} {:<26} {}",
             spec.id, auth, quota, admission, health
         ));
+        if let Some(note) = auth_note {
+            report.lines.push(format!("  {}: {}", spec.id, note));
+        }
+        if let Some(error) = auth_error {
+            report.lines.push(format!("  {}: {}", spec.id, error));
+        }
     }
     if config.providers.is_empty() {
         provider_ok = false;
@@ -2254,6 +2290,11 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
 
 fn error_kind(error: &UpstreamError) -> &'static str {
     match error {
+        UpstreamError::Auth { message }
+            if message.contains("Copilot token exchange is not available") =>
+        {
+            "unavailable"
+        }
         UpstreamError::Auth { .. } => "401 rejected",
         UpstreamError::Quota { .. } => "402 exhausted",
         UpstreamError::NotFound { .. } => "404 wrong base URL",
