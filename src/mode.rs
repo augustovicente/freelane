@@ -1,0 +1,232 @@
+//! Modes: named cost/policy envelopes selected by the model id.
+//!
+//! M1 parses and exposes modes, resolves model ids to a mode + class, and
+//! applies the cost ceilings as hard eligibility filters. Objectives, quality
+//! floors, budgets and degradation belong to M2/M3; the fields are parsed and
+//! kept so configuration does not have to change again.
+
+use crate::model::Pricing;
+
+/// USD per million tokens. Provider catalogs report per-token prices, so the
+/// conversion happens at the eligibility boundary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PriceCeiling {
+    pub input: f64,
+    pub output: f64,
+}
+
+impl PriceCeiling {
+    pub const ZERO: Self = Self {
+        input: 0.0,
+        output: 0.0,
+    };
+
+    pub fn allows(&self, price: Pricing) -> bool {
+        price.input_per_mtok() <= self.input + f64::EPSILON
+            && price.output_per_mtok() <= self.output + f64::EPSILON
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Objective {
+    Quality,
+    Cost,
+    Value,
+}
+
+impl Objective {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "quality" => Some(Self::Quality),
+            "cost" => Some(Self::Cost),
+            "value" => Some(Self::Value),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quality => "quality",
+            Self::Cost => "cost",
+            Self::Value => "value",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnBudgetEnd {
+    Degrade,
+    Fail,
+}
+
+impl OnBudgetEnd {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "degrade" => Some(Self::Degrade),
+            "fail" => Some(Self::Fail),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Degrade => "degrade",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Auto,
+    Fast,
+    Smart,
+    Long,
+    Vision,
+}
+
+impl Class {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Fast,
+        Self::Smart,
+        Self::Long,
+        Self::Vision,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fast => "fast",
+            Self::Smart => "smart",
+            Self::Long => "long",
+            Self::Vision => "vision",
+        }
+    }
+
+    pub fn from_suffix(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "fast" => Some(Self::Fast),
+            "smart" => Some(Self::Smart),
+            "long" => Some(Self::Long),
+            "vision" => Some(Self::Vision),
+            _ => None,
+        }
+    }
+
+    pub fn model_id(self, mode: &str) -> String {
+        match self {
+            Self::Auto => mode.to_owned(),
+            _ => format!("{mode}-{}", self.as_str()),
+        }
+    }
+
+    pub fn requirements(self) -> Requirements {
+        match self {
+            Self::Auto => Requirements {
+                tools: true,
+                vision: false,
+                min_context: Some(65_536),
+            },
+            Self::Fast => Requirements {
+                tools: false,
+                vision: false,
+                min_context: None,
+            },
+            Self::Smart => Requirements {
+                tools: true,
+                vision: false,
+                min_context: None,
+            },
+            Self::Long => Requirements {
+                tools: false,
+                vision: false,
+                min_context: Some(400_000),
+            },
+            Self::Vision => Requirements {
+                tools: false,
+                vision: true,
+                min_context: None,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Requirements {
+    pub tools: bool,
+    pub vision: bool,
+    pub min_context: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Mode {
+    pub id: String,
+    pub label: String,
+    pub max_price: PriceCeiling,
+    pub max_request_cost: Option<f64>,
+    pub monthly_budget: f64,
+    pub min_quality: f64,
+    pub objective: Objective,
+    pub on_budget_end: OnBudgetEnd,
+}
+
+impl Mode {
+    /// A safe default for a custom `[modes.X]` block: free-like until the
+    /// user opts into spending explicitly.
+    pub fn default_for(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            max_price: PriceCeiling::ZERO,
+            max_request_cost: Some(0.0),
+            monthly_budget: 0.0,
+            min_quality: 0.0,
+            objective: Objective::Quality,
+            on_budget_end: OnBudgetEnd::Fail,
+        }
+    }
+
+    pub fn free() -> Self {
+        Self {
+            label: "Free".to_owned(),
+            ..Self::default_for("free")
+        }
+    }
+
+    pub fn low() -> Self {
+        Self {
+            id: "low".to_owned(),
+            label: "Low cost".to_owned(),
+            max_price: PriceCeiling {
+                input: 0.50,
+                output: 1.50,
+            },
+            max_request_cost: Some(0.02),
+            monthly_budget: 10.0,
+            min_quality: 0.55,
+            objective: Objective::Cost,
+            on_budget_end: OnBudgetEnd::Degrade,
+        }
+    }
+
+    pub fn is_free(&self) -> bool {
+        self.max_price == PriceCeiling::ZERO
+            && self.max_request_cost == Some(0.0)
+            && self.monthly_budget == 0.0
+    }
+
+    pub fn model_ids(&self) -> Vec<(String, Class)> {
+        Class::ALL
+            .into_iter()
+            .map(|class| (class.model_id(&self.id), class))
+            .collect()
+    }
+}
+
+impl Default for Mode {
+    fn default() -> Self {
+        Self::default_for("free")
+    }
+}

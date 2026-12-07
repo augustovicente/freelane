@@ -139,11 +139,13 @@ Run these against real APIs before writing the preset file. Every answer goes in
 trait Provider: Send + Sync {
     fn id(&self) -> &str;
     async fn list_models(&self) -> Result<Vec<UpstreamModel>>;
-    async fn chat(&self, req: ChatRequest, cancel: CancellationToken) -> Result<ChatStream>;
-    fn map_error(&self, err: &reqwest::Error, status: StatusCode, body: &str) -> UpstreamError;
+    async fn chat(&self, req: ChatRequest) -> Result<ChatStream>;
+    fn map_error(&self, status: StatusCode, body: &str) -> UpstreamError;
 }
 
 enum UpstreamError { RateLimit { retry_after: Option<Duration> }, Auth, Quota, NotFound, Server, Network }
 ```
+
+Cancellation is drop-based: the response stream owns the `reqwest` response, so dropping it closes the upstream request. No separate cancellation token is needed (`reqwest` cancels on drop).
 
 Six failure kinds, fifteen providers. That asymmetry is the whole point of the boundary.

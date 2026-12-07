@@ -3,11 +3,14 @@ dist/
 build/
 *.tsbuildinfo
 
+# rust
+target/
+
 # local state
 *.db
 *.db-wal
 *.db-shm
-freelane.toml
+lanemux.toml
 .env
 .env.*
 

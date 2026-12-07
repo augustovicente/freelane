@@ -1,0 +1,1038 @@
+//! `lanemux.toml` loading, preset merging and credential resolution.
+//!
+//! Configuration is read once at startup. Every credential reference is
+//! resolved here, not on the request path.
+
+use std::collections::{BTreeMap, HashMap};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use serde::Deserialize;
+
+use crate::mode::{Mode, Objective, OnBudgetEnd, PriceCeiling};
+use crate::presets::{self, PresetAuth, PresetFree};
+use crate::secret::{SecretError, SecretRef};
+use crate::spec::{AuthStrategy, FreeRule, HeaderLimits, Limits, ProviderSpec};
+
+pub const DEFAULT_PORT: u16 = 8787;
+pub const DEFAULT_BIND: &str = "127.0.0.1";
+pub const DEFAULT_HEDGE_AFTER_MS: u64 = 900;
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+pub const DEFAULT_STICKY_TTL_MINUTES: u64 = 30;
+pub const DEFAULT_MODE: &str = "low";
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub server: ServerConfig,
+    pub router: RouterConfig,
+    pub modes: Vec<Mode>,
+    pub providers: Vec<ProviderSpec>,
+    pub quality: HashMap<String, f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub port: u16,
+    pub bind: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RouterConfig {
+    pub hedge_after_ms: u64,
+    pub max_attempts: u32,
+    pub sticky_ttl_minutes: u64,
+    pub default_mode: String,
+}
+
+impl Config {
+    /// Load a file and apply `LANEMUX_*` overrides.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut config = Self::parse(&text)?;
+        config.apply_env()?;
+        Ok(config)
+    }
+
+    /// Parse configuration text. Used by tests and by `load`.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let document: toml::Value = toml::from_str(text)?;
+
+        let server = match document.get("server") {
+            Some(value) => value
+                .clone()
+                .try_into::<RawServer>()
+                .map_err(|err| ConfigError::Invalid(format!("invalid `[server]` table: {err}")))?,
+            None => RawServer::default(),
+        };
+
+        let router = match document.get("router") {
+            Some(value) => value
+                .clone()
+                .try_into::<RawRouter>()
+                .map_err(|err| ConfigError::Invalid(format!("invalid `[router]` table: {err}")))?,
+            None => RawRouter::default(),
+        };
+
+        let modes = parse_modes(document.get("modes"))?;
+        if !modes.iter().any(|mode| mode.id == router.default_mode) {
+            return Err(ConfigError::UnknownDefaultMode {
+                name: router.default_mode,
+                available: modes
+                    .iter()
+                    .map(|mode| mode.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
+
+        let quality = match document.get("quality") {
+            Some(value) => value
+                .clone()
+                .try_into::<HashMap<String, f64>>()
+                .map_err(|err| ConfigError::Invalid(format!("invalid `[quality]` table: {err}")))?,
+            None => HashMap::new(),
+        };
+
+        let providers = parse_providers(document.get("providers"))?;
+
+        Ok(Self {
+            server: ServerConfig {
+                port: server.port,
+                bind: server.bind,
+            },
+            router: RouterConfig {
+                hedge_after_ms: router.hedge_after_ms,
+                max_attempts: router.max_attempts,
+                sticky_ttl_minutes: router.sticky_ttl_minutes,
+                default_mode: router.default_mode,
+            },
+            modes,
+            providers,
+            quality,
+        })
+    }
+
+    pub fn apply_env(&mut self) -> Result<(), ConfigError> {
+        if let Some(value) = env_optional("LANEMUX_PORT")? {
+            self.server.port = value.parse::<u16>().map_err(|err| {
+                ConfigError::Invalid(format!("LANEMUX_PORT must be a port number: {err}"))
+            })?;
+        }
+        if let Some(value) = env_optional("LANEMUX_BIND")? {
+            self.server.bind = value;
+        }
+        if let Some(value) = env_optional("LANEMUX_DEFAULT_MODE")? {
+            if !self.modes.iter().any(|mode| mode.id == value) {
+                return Err(ConfigError::UnknownDefaultMode {
+                    name: value,
+                    available: self
+                        .modes
+                        .iter()
+                        .map(|mode| mode.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
+            }
+            self.router.default_mode = value;
+        }
+        Ok(())
+    }
+
+    pub fn mode(&self, id: &str) -> Option<&Mode> {
+        self.modes.iter().find(|mode| mode.id == id)
+    }
+}
+
+fn env_optional(name: &str) -> Result<Option<String>, ConfigError> {
+    match env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+        Ok(_) => Ok(None),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid(format!(
+            "environment variable `{name}` is not valid Unicode"
+        ))),
+    }
+}
+
+/// Resolve the config path: explicit flag, `LANEMUX_CONFIG`, project file,
+/// then the user config directory.
+pub fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, ConfigError> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    if let Ok(value) = env::var("LANEMUX_CONFIG") {
+        if !value.trim().is_empty() {
+            return Ok(PathBuf::from(value));
+        }
+    }
+
+    let mut searched = Vec::new();
+    if let Ok(cwd) = env::current_dir() {
+        let project = cwd.join("lanemux.toml");
+        if project.is_file() {
+            return Ok(project);
+        }
+        searched.push(project.display().to_string());
+    }
+
+    if let Some(config_home) = user_config_dir() {
+        let user = config_home.join("lanemux").join("lanemux.toml");
+        if user.is_file() {
+            return Ok(user);
+        }
+        searched.push(user.display().to_string());
+    }
+
+    Err(ConfigError::NotFound {
+        searched: searched.join(", "),
+    })
+}
+
+fn user_config_dir() -> Option<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(xdg));
+    }
+    env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+}
+
+fn parse_providers(value: Option<&toml::Value>) -> Result<Vec<ProviderSpec>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+
+    match value {
+        toml::Value::Table(table) => {
+            let mut providers = Vec::with_capacity(table.len());
+            for (id, block) in table {
+                let raw = raw_provider(id, block)?;
+                if let Some(spec) = build_provider(raw, Some(id))? {
+                    providers.push(spec);
+                }
+            }
+            Ok(providers)
+        }
+        toml::Value::Array(items) => {
+            let mut providers = Vec::with_capacity(items.len());
+            for (index, block) in items.iter().enumerate() {
+                let raw = block.clone().try_into::<RawProvider>().map_err(|err| {
+                    ConfigError::Invalid(format!("invalid provider at index {index}: {err}"))
+                })?;
+                if let Some(spec) = build_provider(raw, None)? {
+                    providers.push(spec);
+                }
+            }
+            Ok(providers)
+        }
+        _ => Err(ConfigError::Invalid(
+            "`providers` must be a table (`[providers.<id>]`) or an array (`[[providers]]`)"
+                .to_owned(),
+        )),
+    }
+}
+
+fn raw_provider(id: &str, value: &toml::Value) -> Result<RawProvider, ConfigError> {
+    value
+        .clone()
+        .try_into::<RawProvider>()
+        .map_err(|err| ConfigError::Invalid(format!("invalid provider `{id}`: {err}")))
+}
+
+fn build_provider(
+    raw: RawProvider,
+    table_id: Option<&str>,
+) -> Result<Option<ProviderSpec>, ConfigError> {
+    if raw.enabled == Some(false) {
+        return Ok(None);
+    }
+
+    let preset = match raw.preset.as_deref() {
+        Some(name) => Some(
+            presets::get(name).ok_or_else(|| ConfigError::UnknownPreset {
+                name: name.to_owned(),
+                available: presets::names().collect::<Vec<_>>().join(", "),
+            })?,
+        ),
+        None => None,
+    };
+
+    if let (Some(table), Some(explicit)) = (table_id, raw.id.as_deref()) {
+        if table != explicit {
+            return Err(ConfigError::Invalid(format!(
+                "provider table `{table}` declares a different id `{explicit}`"
+            )));
+        }
+    }
+
+    let id = raw
+        .id
+        .clone()
+        .or_else(|| table_id.map(str::to_owned))
+        .or_else(|| preset.map(|preset| preset.name.to_owned()))
+        .ok_or_else(|| {
+            ConfigError::Invalid(
+                "provider needs an id (use `[providers.<id>]` or `id = \"...\"`)".to_owned(),
+            )
+        })?;
+
+    let base_url = raw
+        .base_url
+        .clone()
+        .or_else(|| preset.map(|preset| preset.base_url.to_owned()))
+        .ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "provider `{id}` needs `base_url` or a known `preset`"
+            ))
+        })?;
+    validate_base_url(&id, &base_url)?;
+    let base_url = base_url.trim_end_matches('/').to_owned();
+
+    let auth = match (raw.auth, raw.key) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError::Invalid(format!(
+                "provider `{id}` sets both `key` and `auth`; choose one"
+            )));
+        }
+        (Some(auth_config), None) => auth_config.into_strategy(&id)?,
+        (None, Some(key)) => {
+            AuthStrategy::Bearer(
+                SecretRef::parse(&key).map_err(|source| ConfigError::Secret {
+                    provider: id.clone(),
+                    field: "key".to_owned(),
+                    source,
+                })?,
+            )
+        }
+        (None, None) => match preset.map(|preset| preset.auth) {
+            Some(PresetAuth::None) | None => AuthStrategy::None,
+            Some(PresetAuth::Env(variable)) => {
+                let reference = SecretRef::parse(&format!("env:{variable}")).map_err(|source| {
+                    ConfigError::Secret {
+                        provider: id.clone(),
+                        field: "preset auth".to_owned(),
+                        source,
+                    }
+                })?;
+                AuthStrategy::Bearer(reference)
+            }
+            Some(PresetAuth::GitHubCopilot) => {
+                let token = SecretRef::parse("gh:cli").map_err(|source| ConfigError::Secret {
+                    provider: id.clone(),
+                    field: "preset auth".to_owned(),
+                    source,
+                })?;
+                AuthStrategy::GitHubCopilot { token }
+            }
+        },
+    };
+
+    let free = match raw.free {
+        Some(free) => free.into_rule(),
+        None => preset
+            .map(|preset| match preset.free {
+                PresetFree::PricingZero => FreeRule::PricingZero,
+                PresetFree::All => FreeRule::All,
+                PresetFree::Allow(models) => {
+                    FreeRule::Allow(models.iter().map(|model| (*model).to_owned()).collect())
+                }
+                PresetFree::None => FreeRule::None,
+            })
+            .unwrap_or(FreeRule::None),
+    };
+
+    let mut limits = preset
+        .map(|preset| Limits {
+            rpm: preset.limits.rpm,
+            rpd: preset.limits.rpd,
+            monthly: preset.limits.monthly,
+            reset: None,
+            headers: HeaderLimits::default(),
+        })
+        .unwrap_or_default();
+
+    if let Some(raw_limits) = raw.limits {
+        if raw_limits.rpm.is_some() {
+            limits.rpm = raw_limits.rpm;
+        }
+        if raw_limits.rpd.is_some() {
+            limits.rpd = raw_limits.rpd;
+        }
+        if raw_limits.monthly.is_some() {
+            limits.monthly = raw_limits.monthly;
+        }
+        if raw_limits.reset.is_some() {
+            limits.reset = raw_limits.reset;
+        }
+        if let Some(headers) = raw_limits.headers {
+            if headers.remaining.is_some() {
+                limits.headers.remaining = headers.remaining;
+            }
+            if headers.reset.is_some() {
+                limits.headers.reset = headers.reset;
+            }
+        }
+    }
+
+    let mut headers = HeaderMap::new();
+    if let Some(raw_headers) = raw.headers {
+        for (name, value) in raw_headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                ConfigError::Invalid(format!(
+                    "provider `{id}` has an invalid header name `{name}`: {err}"
+                ))
+            })?;
+            let header_value = HeaderValue::from_str(&value).map_err(|err| {
+                ConfigError::Invalid(format!(
+                    "provider `{id}` has an invalid value for header `{name}`: {err}"
+                ))
+            })?;
+            headers.insert(header_name, header_value);
+        }
+    }
+
+    Ok(Some(ProviderSpec {
+        id,
+        base_url,
+        auth,
+        free,
+        limits,
+        headers,
+    }))
+}
+
+fn validate_base_url(id: &str, value: &str) -> Result<(), ConfigError> {
+    let url = url::Url::parse(value).map_err(|err| {
+        ConfigError::Invalid(format!("provider `{id}` has an invalid base_url: {err}"))
+    })?;
+    match url.scheme() {
+        "http" | "https" | "stdio" => Ok(()),
+        scheme => Err(ConfigError::Invalid(format!(
+            "provider `{id}` uses unsupported scheme `{scheme}`; expected http, https or stdio"
+        ))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawServer {
+    port: u16,
+    bind: String,
+}
+
+impl Default for RawServer {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_PORT,
+            bind: DEFAULT_BIND.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawRouter {
+    hedge_after_ms: u64,
+    max_attempts: u32,
+    sticky_ttl_minutes: u64,
+    default_mode: String,
+}
+
+impl Default for RawRouter {
+    fn default() -> Self {
+        Self {
+            hedge_after_ms: DEFAULT_HEDGE_AFTER_MS,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            sticky_ttl_minutes: DEFAULT_STICKY_TTL_MINUTES,
+            default_mode: DEFAULT_MODE.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawMode {
+    label: Option<String>,
+    max_price: Option<RawPriceCeiling>,
+    max_request_cost: Option<RawMaxRequestCost>,
+    monthly_budget: Option<f64>,
+    min_quality: Option<f64>,
+    objective: Option<String>,
+    on_budget_end: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawPriceCeiling {
+    input: Option<f64>,
+    output: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawMaxRequestCost {
+    Number(f64),
+    Text(String),
+}
+
+impl RawMode {
+    fn into_mode(self, id: &str, base: Mode) -> Result<Mode, ConfigError> {
+        validate_mode_id(id)?;
+
+        let max_price = match self.max_price {
+            Some(price) => {
+                let input = price.input.unwrap_or(base.max_price.input);
+                let output = price.output.unwrap_or(base.max_price.output);
+                validate_price(id, "max_price.input", input)?;
+                validate_price(id, "max_price.output", output)?;
+                PriceCeiling { input, output }
+            }
+            None => base.max_price,
+        };
+
+        let max_request_cost = match self.max_request_cost {
+            Some(cost) => parse_max_request_cost(id, cost)?,
+            None => base.max_request_cost,
+        };
+
+        let monthly_budget = self.monthly_budget.unwrap_or(base.monthly_budget);
+        validate_price(id, "monthly_budget", monthly_budget)?;
+
+        let min_quality = self.min_quality.unwrap_or(base.min_quality);
+        if !min_quality.is_finite() || !(0.0..=1.0).contains(&min_quality) {
+            return Err(ConfigError::Invalid(format!(
+                "mode `{id}`: min_quality must be between 0.0 and 1.0 (got {min_quality})"
+            )));
+        }
+
+        let objective = match self.objective {
+            Some(value) => Objective::parse(&value).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "mode `{id}`: unknown objective `{value}`; use quality, cost or value"
+                ))
+            })?,
+            None => base.objective,
+        };
+
+        let on_budget_end = match self.on_budget_end {
+            Some(value) => OnBudgetEnd::parse(&value).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "mode `{id}`: unknown on_budget_end `{value}`; use degrade or fail"
+                ))
+            })?,
+            None => base.on_budget_end,
+        };
+
+        let label = match self.label {
+            Some(label) if !label.trim().is_empty() => label,
+            Some(_) => {
+                return Err(ConfigError::Invalid(format!(
+                    "mode `{id}`: label must not be empty"
+                )));
+            }
+            None => base.label,
+        };
+
+        Ok(Mode {
+            id: id.to_owned(),
+            label,
+            max_price,
+            max_request_cost,
+            monthly_budget,
+            min_quality,
+            objective,
+            on_budget_end,
+        })
+    }
+}
+
+fn parse_modes(value: Option<&toml::Value>) -> Result<Vec<Mode>, ConfigError> {
+    let mut modes = vec![Mode::free(), Mode::low()];
+    let Some(value) = value else {
+        return Ok(modes);
+    };
+
+    let table = value.as_table().ok_or_else(|| {
+        ConfigError::Invalid("`modes` must be a table of `[modes.<id>]` blocks".to_owned())
+    })?;
+
+    for (id, block) in table {
+        let raw = block
+            .clone()
+            .try_into::<RawMode>()
+            .map_err(|err| ConfigError::Invalid(format!("invalid mode `{id}`: {err}")))?;
+
+        if let Some(index) = modes.iter().position(|mode| mode.id == *id) {
+            let base = modes[index].clone();
+            modes[index] = raw.into_mode(id, base)?;
+        } else {
+            modes.push(raw.into_mode(id, Mode::default_for(id))?);
+        }
+    }
+
+    Ok(modes)
+}
+
+fn validate_mode_id(id: &str) -> Result<(), ConfigError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Invalid("mode id must not be empty".to_owned()));
+    }
+    if trimmed == "auto" {
+        return Err(ConfigError::Invalid(
+            "`auto` is reserved for the default mode; choose another mode id".to_owned(),
+        ));
+    }
+    if trimmed.contains('/') || trimmed.chars().any(char::is_whitespace) {
+        return Err(ConfigError::Invalid(format!(
+            "mode id `{id}` must not contain `/` or whitespace"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_price(id: &str, field: &str, value: f64) -> Result<(), ConfigError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(ConfigError::Invalid(format!(
+            "mode `{id}`: {field} must be finite and non-negative (got {value})"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_max_request_cost(id: &str, value: RawMaxRequestCost) -> Result<Option<f64>, ConfigError> {
+    let parsed = match value {
+        RawMaxRequestCost::Number(number) => Some(number),
+        RawMaxRequestCost::Text(text) => match text.trim() {
+            "unlimited" | "none" | "infinite" => None,
+            other => Some(other.parse::<f64>().map_err(|err| {
+                ConfigError::Invalid(format!(
+                    "mode `{id}`: max_request_cost must be a number or `unlimited`: {err}"
+                ))
+            })?),
+        },
+    };
+
+    if let Some(value) = parsed {
+        validate_price(id, "max_request_cost", value)?;
+    }
+    Ok(parsed)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawProvider {
+    id: Option<String>,
+    preset: Option<String>,
+    base_url: Option<String>,
+    key: Option<String>,
+    auth: Option<RawAuth>,
+    free: Option<RawFree>,
+    limits: Option<RawLimits>,
+    headers: Option<BTreeMap<String, String>>,
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RawAuth {
+    None,
+    Bearer { key: String },
+    Header { headers: BTreeMap<String, String> },
+    GithubCopilot { token: String },
+}
+
+impl RawAuth {
+    fn into_strategy(self, provider: &str) -> Result<AuthStrategy, ConfigError> {
+        match self {
+            Self::None => Ok(AuthStrategy::None),
+            Self::Bearer { key } => {
+                let reference = SecretRef::parse(&key).map_err(|source| ConfigError::Secret {
+                    provider: provider.to_owned(),
+                    field: "auth.key".to_owned(),
+                    source,
+                })?;
+                Ok(AuthStrategy::Bearer(reference))
+            }
+            Self::Header { headers } => {
+                if headers.is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "provider `{provider}` uses auth.type=header but sets no headers"
+                    )));
+                }
+                let mut map = HeaderMap::new();
+                for (name, value) in headers {
+                    let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                        ConfigError::Invalid(format!(
+                            "provider `{provider}` has an invalid header name `{name}`: {err}"
+                        ))
+                    })?;
+                    let reference =
+                        SecretRef::parse(&value).map_err(|source| ConfigError::Secret {
+                            provider: provider.to_owned(),
+                            field: format!("auth.headers.{name}"),
+                            source,
+                        })?;
+                    let header_value =
+                        HeaderValue::from_str(reference.expose()).map_err(|err| {
+                            ConfigError::Invalid(format!(
+                                "provider `{provider}` has an invalid value for header `{name}`: {err}"
+                            ))
+                        })?;
+                    map.insert(header_name, header_value);
+                }
+                Ok(AuthStrategy::Header(map))
+            }
+            Self::GithubCopilot { token } => {
+                let reference = SecretRef::parse(&token).map_err(|source| ConfigError::Secret {
+                    provider: provider.to_owned(),
+                    field: "auth.token".to_owned(),
+                    source,
+                })?;
+                Ok(AuthStrategy::GitHubCopilot { token: reference })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RawFree {
+    PricingZero,
+    IdSuffix { value: String },
+    Allow { models: Vec<String> },
+    All,
+    None,
+}
+
+impl RawFree {
+    fn into_rule(self) -> FreeRule {
+        match self {
+            Self::PricingZero => FreeRule::PricingZero,
+            Self::IdSuffix { value } => FreeRule::IdSuffix(value),
+            Self::Allow { models } => FreeRule::Allow(models),
+            Self::All => FreeRule::All,
+            Self::None => FreeRule::None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawLimits {
+    rpm: Option<u32>,
+    rpd: Option<u32>,
+    monthly: Option<u32>,
+    reset: Option<String>,
+    headers: Option<RawHeaderLimits>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawHeaderLimits {
+    remaining: Option<String>,
+    reset: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("failed to read config `{path}`: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("invalid TOML: {0}")]
+    Toml(#[from] toml::de::Error),
+
+    #[error("invalid config: {0}")]
+    Invalid(String),
+
+    #[error("unknown preset `{name}`; available presets: {available}")]
+    UnknownPreset { name: String, available: String },
+
+    #[error("unknown default_mode `{name}`; available modes: {available}")]
+    UnknownDefaultMode { name: String, available: String },
+
+    #[error("provider `{provider}` (`{field}`): {source}")]
+    Secret {
+        provider: String,
+        field: String,
+        #[source]
+        source: SecretError,
+    },
+
+    #[error(
+        "no lanemux config found (looked at {searched}); create one from examples/lanemux.example.toml"
+    )]
+    NotFound { searched: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_and_array_provider_forms_parse() {
+        let table = Config::parse(
+            r#"
+            [providers.local]
+            base_url = "http://127.0.0.1:9999/v1"
+            auth = { type = "none" }
+            free = { kind = "all" }
+            "#,
+        )
+        .expect("table form");
+        assert_eq!(table.providers.len(), 1);
+        assert_eq!(table.providers[0].id, "local");
+        assert_eq!(table.providers[0].free, FreeRule::All);
+
+        let array = Config::parse(
+            r#"
+            [[providers]]
+            id = "one"
+            base_url = "http://127.0.0.1:9999/v1"
+            auth = { type = "none" }
+            free = { kind = "id_suffix", value = ":free" }
+            "#,
+        )
+        .expect("array form");
+        assert_eq!(array.providers.len(), 1);
+        assert_eq!(
+            array.providers[0].free,
+            FreeRule::IdSuffix(":free".to_owned())
+        );
+    }
+
+    #[test]
+    fn preset_fills_base_url_auth_free_and_limits() {
+        let config = Config::parse(
+            r#"
+            [providers.local]
+            preset = "ollama"
+            "#,
+        )
+        .expect("preset");
+        let provider = &config.providers[0];
+        assert_eq!(provider.base_url, "http://127.0.0.1:11434/v1");
+        assert!(matches!(provider.auth, AuthStrategy::None));
+        assert_eq!(provider.free, FreeRule::All);
+        assert!(provider.limits.rpm.is_none());
+    }
+
+    #[test]
+    fn user_fields_override_a_preset() {
+        let config = Config::parse(
+            r#"
+            [providers.mine]
+            preset = "groq"
+            base_url = "http://127.0.0.1:9999/v1"
+            auth = { type = "none" }
+            free = { kind = "allow", models = ["a"] }
+            limits = { rpm = 1, rpd = 2 }
+            "#,
+        )
+        .expect("merged preset");
+        let provider = &config.providers[0];
+        assert_eq!(provider.id, "mine");
+        assert_eq!(provider.base_url, "http://127.0.0.1:9999/v1");
+        assert!(matches!(provider.auth, AuthStrategy::None));
+        assert_eq!(provider.free, FreeRule::Allow(vec!["a".to_owned()]));
+        assert_eq!(provider.limits.rpm, Some(1));
+        assert_eq!(provider.limits.rpd, Some(2));
+    }
+
+    #[test]
+    fn preset_credential_is_resolved_at_load() {
+        let error = Config::parse(
+            r#"
+            [providers.groq]
+            preset = "groq"
+            "#,
+        )
+        .expect_err("test environments do not have GROQ_API_KEY");
+        match error {
+            ConfigError::Secret { source, .. } => {
+                assert!(matches!(source, SecretError::MissingEnv { .. }));
+            }
+            other => panic!("expected a missing env error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn literal_key_is_rejected_with_the_documented_fix() {
+        let error = Config::parse(
+            r#"
+            [providers.openrouter]
+            base_url = "https://openrouter.ai/api/v1"
+            auth = { type = "bearer", key = "sk-or-v1-literal-secret" }
+            free = { kind = "pricing_zero" }
+            "#,
+        )
+        .expect_err("literal keys must be rejected");
+
+        let message = error.to_string();
+        assert!(message.contains("literal secret"), "{message}");
+        assert!(message.contains("lanemux providers add"), "{message}");
+        assert!(!message.contains("sk-or-v1-literal-secret"), "{message}");
+    }
+
+    #[test]
+    fn defaults_match_the_documented_values() {
+        let config = Config::parse("").expect("empty config");
+        assert_eq!(config.server.port, 8787);
+        assert_eq!(config.server.bind, "127.0.0.1");
+        assert_eq!(config.router.hedge_after_ms, 900);
+        assert_eq!(config.router.max_attempts, 3);
+        assert_eq!(config.router.sticky_ttl_minutes, 30);
+        assert_eq!(config.router.default_mode, "low");
+        assert!(config.providers.is_empty());
+
+        let free = config.mode("free").expect("built-in free mode");
+        assert_eq!(free.label, "Free");
+        assert_eq!(free.max_request_cost, Some(0.0));
+        assert_eq!(free.monthly_budget, 0.0);
+        assert_eq!(free.objective, Objective::Quality);
+        assert_eq!(free.on_budget_end, OnBudgetEnd::Fail);
+
+        let low = config.mode("low").expect("built-in low mode");
+        assert_eq!(low.max_price.input, 0.50);
+        assert_eq!(low.max_price.output, 1.50);
+        assert_eq!(low.max_request_cost, Some(0.02));
+        assert_eq!(low.min_quality, 0.55);
+        assert_eq!(low.objective, Objective::Cost);
+        assert_eq!(low.on_budget_end, OnBudgetEnd::Degrade);
+    }
+
+    #[test]
+    fn custom_modes_merge_with_builtins_and_extend_the_list() {
+        let config = Config::parse(
+            r#"
+            [router]
+            default_mode = "balanced"
+
+            [modes.balanced]
+            label = "Balanced"
+            max_price = { input = 2.0, output = 6.0 }
+            max_request_cost = 0.10
+            monthly_budget = 25.0
+            min_quality = 0.7
+            objective = "value"
+            on_budget_end = "degrade"
+
+            [modes.free]
+            max_request_cost = "unlimited"
+            "#,
+        )
+        .expect("modes");
+
+        assert_eq!(config.router.default_mode, "balanced");
+        assert!(config.mode("free").is_some());
+        assert!(config.mode("low").is_some());
+        let balanced = config.mode("balanced").expect("balanced");
+        assert_eq!(balanced.label, "Balanced");
+        assert_eq!(balanced.max_price.input, 2.0);
+        assert_eq!(balanced.max_request_cost, Some(0.10));
+        assert_eq!(balanced.monthly_budget, 25.0);
+        assert_eq!(balanced.min_quality, 0.7);
+        assert_eq!(balanced.objective, Objective::Value);
+        // The built-in free block is merged, not replaced.
+        assert_eq!(config.mode("free").expect("free").max_request_cost, None);
+    }
+
+    #[test]
+    fn unknown_default_mode_is_rejected() {
+        let error = Config::parse(
+            r#"
+            [router]
+            default_mode = "missing"
+            "#,
+        )
+        .expect_err("unknown default mode");
+        let message = error.to_string();
+        assert!(message.contains("missing"), "{message}");
+        assert!(message.contains("free"), "{message}");
+        assert!(message.contains("low"), "{message}");
+    }
+
+    #[test]
+    fn auto_is_reserved_as_a_mode_id() {
+        let error = Config::parse(
+            r#"
+            [modes.auto]
+            label = "nope"
+            "#,
+        )
+        .expect_err("auto is reserved");
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
+
+    #[test]
+    fn old_max_cost_is_rejected() {
+        let error = Config::parse(
+            r#"
+            [router]
+            max_cost = 0.0
+            "#,
+        )
+        .expect_err("max_cost was replaced by modes");
+        assert!(error.to_string().contains("max_cost"), "{error}");
+    }
+
+    #[test]
+    fn integer_mode_numbers_are_accepted() {
+        let config = Config::parse(
+            r#"
+            [modes.free]
+            max_price = { input = 0, output = 0 }
+            max_request_cost = 0
+            monthly_budget = 0
+            min_quality = 0
+            "#,
+        )
+        .expect("TOML integers are valid numbers");
+        assert_eq!(
+            config.mode("free").expect("free").max_request_cost,
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let example = include_str!("../examples/lanemux.example.toml");
+        let config = Config::parse(example).expect("example config");
+        assert!(config.mode("free").is_some());
+        assert!(config.mode("low").is_some());
+        assert!(config.mode("best").is_some());
+    }
+
+    #[test]
+    fn quality_table_is_loaded_but_unused() {
+        let config = Config::parse(
+            r#"
+            [quality]
+            "glm" = 0.88
+            "qwen" = 0.80
+            "#,
+        )
+        .expect("quality");
+        assert_eq!(config.quality.get("glm"), Some(&0.88));
+        assert_eq!(config.quality.len(), 2);
+    }
+
+    #[test]
+    fn unknown_preset_lists_the_alternatives() {
+        let error = Config::parse(
+            r#"
+            [providers.x]
+            preset = "does-not-exist"
+            "#,
+        )
+        .expect_err("unknown preset");
+        let message = error.to_string();
+        assert!(message.contains("openrouter"), "{message}");
+    }
+}
