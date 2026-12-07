@@ -1,91 +1,129 @@
 # Providers
 
-Five sources, five different kinds of trouble. Everything below is a *starting hypothesis to be verified in milestone M0* — quotas, promo models and endpoints change constantly, which is exactly why none of it is hardcoded in the router.
+A provider is configuration. Presets are that configuration, pre-filled. Nothing above this layer knows a vendor's name, which is what makes "works with your setup" true instead of a slogan.
 
-## Summary
+## The three declarative axes
 
-| Provider | Auth | Free signal | Main failure mode | Role |
+### Transport
+
+OpenAI-compatible HTTP only: `POST {base_url}/chat/completions` and `GET {base_url}/models`. That single protocol is spoken by every hosted and local option worth having, so the router stays vendor-neutral by construction.
+
+### Auth
+
+```toml
+auth = { type = "none" }
+auth = { type = "bearer", key = "keychain:freelane/openrouter" }
+auth = { type = "bearer", key = "env:GROQ_API_KEY" }
+auth = { type = "header", headers = { "X-Api-Key" = "keychain:freelane/acme" } }
+auth = { type = "github_copilot", token = "gh:cli" }
+```
+
+`key` must be a reference — `keychain:`, `env:`, or `gh:` (read `gh auth token` at startup). A literal secret in the config is rejected with an error that tells the user to run `freelane providers add`, because a config file ends up in dotfiles repos.
+
+`github_copilot` is the only strategy with real logic: exchange the GitHub token for a short-lived Copilot token, refresh it in the background, attach the required identity headers.
+
+### Free rule
+
+Every provider defines "free" differently, so it is data:
+
+| `kind` | Meaning |
+| --- | --- |
+| `pricing_zero` | `/models` reports `pricing.prompt == 0 && pricing.completion == 0` (OpenRouter, and anything that adopts its shape) |
+| `id_suffix` | free models carry a suffix, e.g. `value = ":free"` |
+| `allow` | explicit list of model IDs |
+| `all` | everything is free (local runtimes) |
+| `none` | never free — the provider is excluded unless `--allow-paid` |
+
+`pricing_zero` is the most robust because it survives renaming, and it is why the catalog is re-synced rather than cached forever: a model that moves from `$0` to `$0.20/M` is evicted on the next sync with no human involved.
+
+## Presets
+
+| Preset | Base URL | Auth | Free rule | Notes |
 | --- | --- | --- | --- | --- |
-| OpenRouter | API key | `:free` suffix + zero pricing | daily request cap, 20 rpm | primary pool, widest choice |
-| OpenCode Zen | OpenCode API key | promo free models | promos rotate out without notice | primary pool |
-| OpenCode Go | OpenCode account | plan-included models | window limits, subscription churn | primary pool |
-| GitHub Copilot | GitHub OAuth → short-lived token | free-tier models | monthly chat allowance, token expiry | quality + speed |
-| Apple Intelligence | none (on-device) | always | 4k context, no vision, serialized | last resort |
+| `openrouter` | `https://openrouter.ai/api/v1` | bearer | `pricing_zero` | widest free pool; `/models` is public so sync costs nothing |
+| `opencode` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | promotions rotate out without notice |
+| `opencode-go` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | plan windows; verify base URL in M0 |
+| `copilot` | `https://api.githubcopilot.com` | `github_copilot` | `allow` | monthly allowance; token lifetime ~30 min |
+| `apple` | `stdio://freelane-apple` | none | `all` | on-device, ~4k context, last resort |
+| `groq` | `https://api.groq.com/openai/v1` | bearer | `pricing_zero` | very fast; free tier is per-model |
+| `cerebras` | `https://api.cerebras.ai/v1` | bearer | `pricing_zero` | fast |
+| `together` | `https://api.together.xyz/v1` | bearer | `allow` | free list is explicit |
+| `mistral` | `https://api.mistral.ai/v1` | bearer | `allow` | |
+| `deepseek` | `https://api.deepseek.com/v1` | bearer | `allow` | |
+| `gemini` | generativelanguage OpenAI-compatible path | bearer | `pricing_zero` | |
+| `ollama` | `http://127.0.0.1:11434/v1` | none | `all` | auto-detected |
+| `lmstudio` | `http://127.0.0.1:1234/v1` | none | `all` | auto-detected |
+| `vllm` | `http://127.0.0.1:8000/v1` | none | `all` | auto-detected |
+| `llamacpp` | `http://127.0.0.1:8080/v1` | none | `all` | auto-detected |
 
-Each adapter implements the same three things: `listModels()`, `chat()`, `mapError()`. Nothing else in the codebase knows a provider exists.
+Exact URLs, header sets and subtle quirks are verified in milestone M0 and recorded in the preset file next to the value. Anything not listed is still supported:
 
-## OpenRouter
+```toml
+[providers.myllm]
+base_url = "http://localhost:8081/v1"
+auth = { type = "none" }
+free = { kind = "all" }
+```
 
-- OpenAI-compatible at `https://openrouter.ai/api/v1`; `/models` is public and needs no auth, so catalog sync costs no quota.
-- Free detection: `id` ends with `:free` **and** `pricing.prompt == "0"` **and** `pricing.completion == "0"`. Trust the pricing fields, not the name.
-- `supported_parameters` gives an honest-enough caps hint (`tools`, `response_format`, `structured_outputs`); admission tests still verify.
-- Rate limits are the real constraint: a per-minute window plus a daily cap that depends on lifetime credit. Both arrive as `429` with `Retry-After`; some limits are exposed via `X-RateLimit-*`.
-- Optional attribution headers (`HTTP-Referer`, `X-Title`) are polite and cost nothing.
-- Catalog churn is highest here — this is the provider that most justifies the 15-minute sync.
+## Per-provider notes
 
-## OpenCode Zen
+### OpenRouter
 
-- OpenAI-compatible, bearer auth with an OpenCode API key; model list from the same host.
-- Free models are **promotional**, not a tier. They appear and disappear; a model that is free today can start returning `402` tomorrow.
-- Treat `402` as an eviction signal, not a retry signal: mark the model paid, drop it from the pool, force a catalog refresh.
-- No published quota. Model with a conservative default and let `429` teach the ledger.
+Free detection should trust `pricing`, not the `:free` name — they normally agree, and when they do not, price wins. `supported_parameters` is a useful hint (`tools`, `structured_outputs`) but admission still verifies. Two limits apply at once (per-minute and per-day), so the ledger needs both windows. Highest churn of any provider: this is the one that most justifies frequent sync.
 
-## OpenCode Go
+### OpenCode / OpenCode Go
 
-- Subscription path via the OpenCode account; same console, separate allowance.
-- Quotas are window-based and plan-dependent. Verify whether the endpoint shares a host/path with Zen or is separate — that decision affects nothing above the adapter, which is the point of the boundary.
-- Least stable of the four remote sources. Weight its reliability lower initially so the EWMA converges before it gets real traffic.
+Free models are promotional, not a tier. A `402` means "this model is no longer free", which is an eviction signal — mark it paid, refresh the catalog, never retry. No published quota, so conservative seeds and `429` learning.
 
-## GitHub Copilot
+### GitHub Copilot
 
-The awkward one, and the most valuable when it works, because the free tier includes genuinely strong models.
+The awkward one, and the most valuable, because free-tier Copilot includes strong models.
 
-- Base `https://api.githubcopilot.com`, OpenAI-compatible chat + `/models`.
-- GitHub's OAuth token is not the API credential. It is exchanged for a short-lived Copilot token (~30 min) which must be refreshed in the background; a stale token shows up as a `401` mid-stream, i.e. the worst possible moment.
-- Requests need Copilot-specific identity headers (integration id, editor version). Without them the endpoint rejects or behaves oddly.
-- Free tier is a monthly chat allowance, not a rate limit: it runs out and stays out until reset. That is a `monthly` ledger window with a known-ish reset date, and a long breaker cooldown on exhaustion.
-- **Licensing:** Copilot Free is for individual interactive use in a supported client. Serving other apps from it is a judgement call the user makes; the project keeps one account, exposes the quota, and never retries into a `403`.
+- The GitHub OAuth token is not the API credential: it is exchanged for a short-lived Copilot token, which must be refreshed proactively. A stale token surfaces as a `401` mid-stream — the worst moment.
+- Requests need Copilot identity headers (integration id, editor version). Without them responses are rejected or subtly wrong.
+- Free tier is a monthly *allowance*, not a rate limit: it runs out and stays out until reset. Model it as a `monthly` window with a long breaker cooldown.
+- **Licensing:** Copilot Free is for individual interactive use in a supported client. Serving other apps from it is the user's judgement call; the project keeps one account, surfaces the allowance, and never retries into a `403`.
 
-## Apple Intelligence (on-device)
+### Apple Intelligence
 
-Not an HTTP provider, so it needs a bridge: a small Swift executable using `FoundationModels` that exposes `/v1/chat/completions` on a local port or over stdio. `freelane` starts and supervises it.
-
-Constraints that must be modelled in the router, not discovered at runtime:
+Not HTTP, so it needs a bridge: a small Swift executable over `FoundationModels`, speaking `/v1/chat/completions` on stdio, supervised by the gateway.
 
 | Constraint | Value | Consequence |
 | --- | --- | --- |
-| context window | ~4,096 tokens | excluded from anything real; only short tasks |
+| context | ~4,096 tokens | only short tasks |
 | vision | none | never `auto-vision` |
-| tools | verify — assume unsupported until probed | never `auto`, never mid-loop |
-| concurrency | effectively serialized | semaphore of 1, queue with a short timeout |
-| streaming | token stream, but coarse | treat TTFT as high in scoring |
+| tools | assume unsupported until probed | never `auto`, never mid-loop |
+| concurrency | serialized | semaphore of 1, short queue timeout |
+| availability | can be off or still downloading | must report *down*, never error-loop |
 
-Availability is checked with `SystemLanguageModel.availability` (Apple Intelligence can be off, downloading, or unsupported for the device/locale) and surfaced in `/health`. A bridge that is installed but unavailable must look *down*, not *erroring*.
+`SystemLanguageModel.availability` drives `/health`. This is the floor of the degradation ladder, and it is a real floor: a short daily-task prompt still works on the 28th of the month when every account is exhausted.
 
-This is the floor of the degradation ladder, and it is a real floor: a short daily-task prompt still succeeds when every account is exhausted on the 28th of the month.
+### Local runtimes
+
+Free by definition, zero latency overhead, no quota. Their value is that they make the product usable offline and make the "agnostic" claim honest. They are auto-detected on the standard ports during `init`; if none is running, nothing is lost.
 
 ## M0 verification checklist
 
-Run each of these against the real APIs before writing the adapter. Each answer goes into a comment in the adapter and into `docs/PROVIDERS.md`.
+Run these against real APIs before writing the preset file. Every answer goes into a comment next to the preset value.
 
-- [ ] **OpenRouter** — confirm `/models` unauthenticated; confirm free-detection rule on 3 known-free models; capture a real `429` and its headers; confirm `tools` + `response_format` on a free model.
-- [ ] **OpenRouter** — measure TTFT for the top 3 free models over 10 requests; this calibrates `hedge_after_ms`.
-- [ ] **Zen** — list models, identify current free set; confirm the error code when a promo model becomes paid (`402`?).
-- [ ] **Go** — confirm base URL and whether it needs different headers than Zen; identify the window reset semantics.
-- [ ] **Copilot** — complete the token exchange, capture required headers, and confirm `/models`; time the token lifetime; capture the exhaustion error and its reset header.
-- [ ] **Copilot** — confirm whether free-tier models are in `/models` or filtered by entitlement.
-- [ ] **Apple** — build a 30-line Swift harness: availability, one completion, one stream, token limit behaviour at 3.5k/4k/4.5k input, and whether the tool-calling API exists in this SDK.
-- [ ] **All** — record the exact error body shape for 429/402/401/5xx so `mapError()` has one table instead of five.
+- [ ] **OpenRouter** — `/models` unauthenticated; free rule holds on 3 known-free models; capture a real `429` and its headers; confirm `tools` + `response_format` on a free model; measure TTFT over 10 requests to calibrate `hedge_after_ms`.
+- [ ] **OpenCode / Go** — list models, identify the current free set, confirm the error code when a promo model becomes paid, confirm whether Go shares Zen's base URL and headers, identify window reset semantics.
+- [ ] **Copilot** — complete the token exchange manually, capture required headers, confirm `/models` and whether entitlement filters it, time the token lifetime, capture the exhaustion error and reset header.
+- [ ] **Apple** — a 30-line Swift harness: availability, one completion, one stream, behaviour at 3.5k/4k/4.5k input tokens, and whether a tool-calling API exists in this SDK.
+- [ ] **Groq / Cerebras / Together** — confirm the free rule and capture their `429` shape.
+- [ ] **All** — record the exact error body for 401/402/404/429/5xx so `map_error()` has one table instead of fifteen.
 
-## Adapter contract
+## Provider trait
 
-```ts
-interface Adapter {
-  id: string
-  listModels(): Promise<UpstreamModel[]>          // may be cached by the catalog
-  chat(req: ChatRequest, signal: AbortSignal): Promise<ChatResponse | ReadableStream>
-  mapError(err: unknown): { kind: 'rate_limit' | 'auth' | 'quota' | 'not_found' | 'server' | 'network', retryAfter?: number }
+```rust
+trait Provider: Send + Sync {
+    fn id(&self) -> &str;
+    async fn list_models(&self) -> Result<Vec<UpstreamModel>>;
+    async fn chat(&self, req: ChatRequest, cancel: CancellationToken) -> Result<ChatStream>;
+    fn map_error(&self, err: &reqwest::Error, status: StatusCode, body: &str) -> UpstreamError;
 }
+
+enum UpstreamError { RateLimit { retry_after: Option<Duration> }, Auth, Quota, NotFound, Server, Network }
 ```
 
-`mapError` is the whole point of the boundary: the router reasons about six kinds of failure, never about five vendors' JSON.
+Six failure kinds, fifteen providers. That asymmetry is the whole point of the boundary.
