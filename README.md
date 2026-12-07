@@ -21,7 +21,7 @@ Modes are the product. A mode is a policy — a cost ceiling, a budget, a qualit
 | `balanced` | any price, cost-weighted | best value | larger work with a budget |
 | `best` | any price | highest quality | the hard ones |
 
-`free` and `low` ship enabled. Modes are configuration, not code, so `balanced`, `best`, or a `client-x` mode with its own $30 ceiling are a `[modes.*]` block.
+`free`, `low` and `best` ship enabled. `best` has no ceiling and exists so a model with an unknown price is still usable. Modes are configuration, not code, so `balanced` or a `client-x` mode with its own $30 ceiling is a `[modes.*]` block.
 
 Each mode also carries a **monthly budget** and a **quality floor**. Neither is optional, and both exist for the same reason: a "cheap" mode that routes to a model which cannot follow a tool schema is not cheap, it is expensive in retries.
 
