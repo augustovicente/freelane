@@ -114,6 +114,15 @@ enum ServiceAction {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
+    if std::env::args().any(|arg| arg == "--version" || arg == "-V") {
+        match option_env!("LANEMUX_GIT_SHA") {
+            Some(sha) if !sha.is_empty() => {
+                println!("lanemux {} ({sha})", env!("CARGO_PKG_VERSION"));
+            }
+            _ => println!("lanemux {}", env!("CARGO_PKG_VERSION")),
+        }
+        return Ok(());
+    }
     let cli = Cli::parse();
 
     match cli.command {
