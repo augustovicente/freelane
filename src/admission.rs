@@ -928,6 +928,22 @@ mod tests {
     }
 
     #[test]
+    fn rate_limits_are_inconclusive_and_honor_retry_after() {
+        let result = classify_probe_error(crate::provider::UpstreamError::RateLimit {
+            retry_after: Some(std::time::Duration::from_secs(42)),
+        });
+        assert_eq!(result.status, ProbeStatus::Inconclusive);
+        let probe = probe(result, 1_000);
+        assert_eq!(probe.retry_at, Some(43_000));
+        let probes = ProbeSet {
+            smoke: Some(probe),
+            ..ProbeSet::default()
+        };
+        assert!(probes.retry_blocked(42_000));
+        assert!(!probes.retry_blocked(43_001));
+    }
+
+    #[test]
     fn context_probe_is_not_required_below_32k() {
         let mut small = model();
         small.context_length = Some(8_192);
