@@ -99,6 +99,10 @@ enum Command {
     },
 
     ///
+    /// Print the local client key (`Authorization: Bearer …`).
+    Key,
+
+    ///
     /// Probe model capabilities and store admission evidence.
     Admit {
         /// Only this provider id.
@@ -220,6 +224,20 @@ async fn main() -> anyhow::Result<()> {
             }
             if !report.healthy {
                 std::process::exit(1);
+            }
+        }
+        Command::Key => {
+            let env = lanemux::setup::SetupEnv::production();
+            match lanemux::setup::load_client_key(&env) {
+                Some(key) => println!("{}", key.expose()),
+                None => {
+                    eprintln!(
+                        "no client key found; run `lanemux init --yes` to provision one \
+                         (it is stored in {} or the Keychain)",
+                        lanemux::setup::client_key_path(&env).display()
+                    );
+                    std::process::exit(1);
+                }
             }
         }
         Command::Admit {

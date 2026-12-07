@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Install truth: generated services carry a `PATH` that starts with the
+  Homebrew prefix, and credential helpers (`gh`, `security`, `secret-tool`)
+  are found without relying on launchd's minimal `PATH`. `init` now provisions
+  the local client key once (Keychain plus a `0600` env file, and the service
+  definition), `lanemux key` prints it, `doctor` proves the gateway with an
+  authenticated `/_system/health` request instead of trusting launchd, and
+  smoke tries three eligible endpoints before declaring setup unfinished.
 - Apple Intelligence: an HTTP `FoundationModels` bridge (`lanemux-apple`) on
   loopback, dispatched as the on-device degradation floor, with its own
   LaunchAgent and macOS-only packaging.

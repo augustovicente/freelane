@@ -1929,8 +1929,9 @@ pub fn client_key_from_env() -> anyhow::Result<Secret> {
         Ok(value) if !value.trim().is_empty() => Ok(Secret::new(value.trim())),
         _ => anyhow::bail!(
             "LANEMUX_KEY is not set, so lanemux refuses to start.\n\n\
-             Set a local client key first, for example:\n\
-             \x20 export LANEMUX_KEY=\"$(openssl rand -hex 32)\"\n\n\
+             Run `lanemux init --yes` to provision a key (it is written to \
+             ~/.config/lanemux/lanemux.env and the service definition), or \
+             print an existing one with `lanemux key`.\n\n\
              Clients must send: Authorization: Bearer $LANEMUX_KEY"
         ),
     }

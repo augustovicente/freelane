@@ -5,6 +5,7 @@
 //! configuration files end up in dotfiles repositories and backups.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// A resolved secret. It never renders itself in logs.
@@ -107,6 +108,93 @@ fn masked(reference: &str) -> String {
     }
 }
 
+/// Directories a credential helper may live in even when the process PATH is
+/// the minimal one launchd hands a LaunchAgent. The Homebrew prefix comes
+/// first because that is where `gh` is installed on Apple Silicon.
+pub const KNOWN_BIN_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+}
+
+fn known_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = KNOWN_BIN_DIRS.iter().map(PathBuf::from).collect::<Vec<_>>();
+    if let Some(home) = home_dir() {
+        dirs.push(home.join(".local/bin"));
+    }
+    dirs
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Find a helper without trusting a bare PATH lookup.
+///
+/// A LaunchAgent inherits `/usr/bin:/bin:/usr/sbin:/sbin`, so `gh` in the
+/// Homebrew prefix is invisible unless it is searched explicitly. PATH is
+/// still honoured first (a user override wins), then the known locations.
+fn locate_tool_in(
+    tool: &str,
+    path_var: Option<&str>,
+    known_dirs: &[PathBuf],
+) -> Result<PathBuf, SecretError> {
+    let mut searched = Vec::new();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path_var) = path_var {
+        for dir in path_var.split(':').filter(|dir| !dir.is_empty()) {
+            candidates.push(PathBuf::from(dir).join(tool));
+            searched.push(dir.to_owned());
+        }
+    }
+    for dir in known_dirs {
+        let candidate = dir.join(tool);
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+            searched.push(dir.display().to_string());
+        }
+    }
+    for candidate in &candidates {
+        if is_executable(candidate) {
+            return Ok(candidate.clone());
+        }
+    }
+    let path_note = match path_var {
+        Some(value) if !value.is_empty() => format!("PATH={value}"),
+        _ => "PATH (empty or unset)".to_owned(),
+    };
+    let known = known_dirs
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(SecretError::ToolNotFound {
+        tool: tool.to_owned(),
+        searched: format!("{path_note}; then {known}"),
+    })
+}
+
+fn locate_tool(tool: &str) -> Result<PathBuf, SecretError> {
+    let path_var = std::env::var("PATH").ok();
+    locate_tool_in(tool, path_var.as_deref(), &known_bin_dirs())
+}
+
 fn resolve_env(name: &str) -> Result<String, SecretError> {
     if name.is_empty() {
         return Err(SecretError::MissingEnv {
@@ -129,7 +217,8 @@ fn resolve_keychain(service: &str) -> Result<String, SecretError> {
     if service.is_empty() {
         return Err(SecretError::Empty);
     }
-    let output = Command::new("security")
+    let security = locate_tool("security")?;
+    let output = Command::new(security)
         .args(["find-generic-password", "-s", service, "-w"])
         .output()
         .map_err(|source| SecretError::Keychain {
@@ -164,7 +253,8 @@ fn resolve_keychain(service: &str) -> Result<String, SecretError> {
     }
     // Linux: Secret Service via libsecret's `secret-tool`, matching the
     // `keychain:` reference written by setup.
-    let output = Command::new("secret-tool")
+    let secret_tool = locate_tool("secret-tool")?;
+    let output = Command::new(secret_tool)
         .args(["lookup", "service", service])
         .output()
         .map_err(|source| SecretError::Keychain {
@@ -191,7 +281,8 @@ fn resolve_keychain(service: &str) -> Result<String, SecretError> {
 }
 
 fn resolve_gh_cli() -> Result<String, SecretError> {
-    let output = Command::new("gh")
+    let gh = locate_tool("gh")?;
+    let output = Command::new(gh)
         .args(["auth", "token"])
         .output()
         .map_err(|source| SecretError::GhCli {
@@ -263,6 +354,9 @@ pub enum SecretError {
 
     #[error("could not read a GitHub token with `gh auth token`: {detail}")]
     GhCli { detail: String },
+
+    #[error("could not find `{tool}`; looked in {searched}")]
+    ToolNotFound { tool: String, searched: String },
 }
 
 #[cfg(test)]
@@ -298,5 +392,44 @@ mod tests {
         let reference = SecretRef::parse("env:LANEMUX_TEST_SECRET").expect("env ref");
         assert_eq!(reference.expose(), "hunter2");
         assert!(!format!("{reference:?}").contains("hunter2"));
+    }
+
+    #[cfg(unix)]
+    fn fake_tool(dir: &Path, name: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).expect("tool dir");
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("tool");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("tool mode");
+    }
+
+    /// Empty PATH, tool only in a known location: the resolver must find it.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_in_a_known_location_is_found_with_an_empty_path() {
+        let dir =
+            std::env::temp_dir().join(format!("lanemux-secret-locate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        fake_tool(&dir, "gh");
+        let found = locate_tool_in("gh", Some(""), std::slice::from_ref(&dir)).expect("located");
+        assert_eq!(found, dir.join("gh"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A miss must name every place it looked, so the launchd ENOENT is
+    /// explainable from the error alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_tool_names_where_it_looked() {
+        let dir =
+            std::env::temp_dir().join(format!("lanemux-secret-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let error = locate_tool_in("gh", Some(""), std::slice::from_ref(&dir)).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("could not find `gh`"), "{message}");
+        assert!(message.contains("PATH (empty or unset)"), "{message}");
+        assert!(message.contains(&dir.display().to_string()), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

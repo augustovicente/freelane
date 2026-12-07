@@ -25,9 +25,10 @@ use lanemux::provider::{HttpProvider, Provider, build_client};
 use lanemux::quality::QualityTable;
 use lanemux::router::Router;
 use lanemux::setup::{
-    AdmitOptions, CommandOutput, CommandRunner, DetectedAuth, DetectedProvider, InitOptions,
-    SetupEnv, install_service, mask_key, patch_opencode_client_text, run_admit, run_doctor,
-    run_init, verify,
+    AdmitOptions, CLIENT_KEY_ENV, CommandOutput, CommandRunner, DetectedAuth, DetectedProvider,
+    InitOptions, SetupEnv, client_key_path, ensure_client_key, install_service, load_client_key,
+    mask_key, patch_opencode_client_text, render_plist, run_admit, run_doctor, run_init, smoke,
+    verify,
 };
 use lanemux::spec::{AuthStrategy, FreeRule, Limits, ProviderSpec};
 
@@ -37,6 +38,9 @@ const NOW: i64 = 1_767_225_600_000;
 struct FakeRunner {
     calls: Mutex<Vec<(String, Vec<String>)>>,
     gh_token: Mutex<Option<String>>,
+    launchctl: Mutex<Option<CommandOutput>>,
+    systemctl: Mutex<Option<CommandOutput>>,
+    journalctl: Mutex<Option<CommandOutput>>,
 }
 
 impl CommandRunner for FakeRunner {
@@ -63,6 +67,15 @@ impl CommandRunner for FakeRunner {
                 stdout: String::new(),
                 stderr: "not signed in".to_owned(),
             });
+        }
+        let canned = match program {
+            "launchctl" => self.launchctl.lock().expect("launchctl").clone(),
+            "systemctl" => self.systemctl.lock().expect("systemctl").clone(),
+            "journalctl" => self.journalctl.lock().expect("journalctl").clone(),
+            _ => None,
+        };
+        if let Some(output) = canned {
+            return Ok(output);
         }
         Ok(CommandOutput {
             status: 0,
@@ -1200,4 +1213,311 @@ fn providers_add_apple_writes_a_credential_free_provider() {
         .find(|provider| provider.id == "apple")
         .expect("apple provider");
     assert!(matches!(apple.auth, AuthStrategy::None));
+}
+
+// ---- M10: install truth --------------------------------------------------
+
+fn mode_of(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        0o600
+    }
+}
+
+/// 1. A generated plist fixture sets PATH with the Homebrew prefix first.
+#[test]
+fn a_generated_plist_puts_homebrew_first_on_path() {
+    let home = unique_home("plist-path");
+    let (mut env, _runner) = setup_env(&home);
+    env.env.insert(
+        "PATH".to_owned(),
+        "/usr/bin:/bin:/custom/dev/bin:/opt/homebrew/bin:/Users/x/.nix-profile/bin:/Users/x/go/bin:/opt/local/bin:/usr/local/sbin".to_owned(),
+    );
+    let text = render_plist(&env, Some("test-client-key"));
+    let path_line = text
+        .lines()
+        .find(|line| line.contains("<key>PATH</key>"))
+        .expect("PATH entry");
+    assert!(
+        path_line.contains(&format!("<string>{}:", lanemux::setup::SERVICE_PATH_BASE)),
+        "{path_line}"
+    );
+    assert!(
+        path_line.starts_with("    <key>PATH</key><string>/opt/homebrew/bin:"),
+        "Homebrew must be first: {path_line}"
+    );
+    // A longer inherited PATH keeps its extra directories after the base,
+    // without duplicates.
+    assert!(path_line.contains("/custom/dev/bin"), "{path_line}");
+    assert!(path_line.contains("/Users/x/go/bin"), "{path_line}");
+    assert_eq!(
+        path_line.matches("/opt/homebrew/bin").count(),
+        1,
+        "{path_line}"
+    );
+}
+
+/// 3. `init` provisions a key, writes it once, and a second run reuses it.
+#[tokio::test]
+async fn init_generates_and_reuses_the_client_key() {
+    let home = unique_home("client-key");
+    let (upstream, _upstream) = fake_upstream(false).await;
+    write_auth_store(&home, &[("openrouter", "sk-or-v1-test-secret-9876")]);
+    let (mut env, _runner) = setup_env(&home);
+    env.base_urls
+        .insert("openrouter".to_owned(), format!("{upstream}/v1"));
+    write_opencode(&home, r#"{"providers": {}}"#);
+
+    let options = InitOptions {
+        yes: true,
+        no_service: true,
+        no_probe: true,
+        ..InitOptions::default()
+    };
+    let first = run_init(&env, &options).await.expect("first init");
+    assert!(first.healthy, "{:?}", first.notes);
+    let key_path = client_key_path(&env);
+    let first_text = std::fs::read_to_string(&key_path).expect("key file");
+    assert_eq!(
+        first_text.matches("LANEMUX_KEY=").count(),
+        1,
+        "one key, written once: {first_text}"
+    );
+    let first_key = load_client_key(&env).expect("key").expose().to_owned();
+    assert_eq!(first_key.len(), 64, "{first_key}");
+    assert_eq!(mode_of(&key_path), 0o600);
+
+    run_init(&env, &options).await.expect("second init");
+    let second_text = std::fs::read_to_string(&key_path).expect("key file");
+    let second_key = load_client_key(&env).expect("key").expose().to_owned();
+    assert_eq!(first_key, second_key, "init must not rotate the key");
+    assert_eq!(first_text, second_text);
+}
+
+/// 2/4. The service definition carries the key and is 0600.
+#[test]
+fn a_generated_service_definition_carries_the_client_key() {
+    let home = unique_home("service-key");
+    let (env, _runner) = setup_env(&home);
+    let key = ensure_client_key(&env).expect("client key");
+    let outcome = install_service(&env, false, false);
+    let path = outcome.path.expect("service path");
+    assert_eq!(mode_of(&path), 0o600, "{}", path.display());
+    let text = std::fs::read_to_string(&path).expect("service definition");
+    #[cfg(target_os = "macos")]
+    {
+        assert!(
+            text.contains(&format!(
+                "<key>{CLIENT_KEY_ENV}</key><string>{}</string>",
+                key.secret.expose()
+            )),
+            "{text}"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(text.contains("EnvironmentFile="), "{text}");
+        assert!(
+            text.contains(&format!(
+                "Environment={CLIENT_KEY_ENV}={}",
+                key.secret.expose()
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(client_key_path(&env)).expect("env file"),
+            format!(
+                "# lanemux client key. Read with `lanemux key`; systemd loads it as LANEMUX_KEY.\nLANEMUX_KEY={}\n",
+                key.secret.expose()
+            )
+        );
+        assert_eq!(mode_of(&client_key_path(&env)), 0o600);
+    }
+}
+
+/// 5. Doctor asks the gateway, not launchd/systemd. A dead service must show
+/// the last exit code and the tail of the stderr log.
+#[tokio::test]
+async fn doctor_reports_not_serving_with_exit_code_and_log_tail() {
+    let home = unique_home("doctor-dead");
+    let (mut env, runner) = setup_env(&home);
+    env.commands_enabled = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("unused port");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+
+    let config = format!(
+        r#"
+[server]
+port = {port}
+bind = "127.0.0.1"
+
+[providers.acme]
+base_url = "http://127.0.0.1:9/v1"
+auth = {{ type = "none" }}
+free = {{ kind = "all" }}
+"#
+    );
+    std::fs::create_dir_all(env.config_path.parent().expect("parent")).expect("dir");
+    std::fs::write(&env.config_path, config).expect("config");
+    lanemux::store::Database::open(&env.db_path()).expect("db");
+    let key_path = client_key_path(&env);
+    std::fs::create_dir_all(key_path.parent().expect("parent")).expect("key dir");
+    std::fs::write(&key_path, "LANEMUX_KEY=doctor-key\n").expect("key");
+
+    #[cfg(target_os = "macos")]
+    {
+        *runner.launchctl.lock().expect("launchctl") = Some(CommandOutput {
+            status: 0,
+            stdout: "state = not running\n\tlast exit code = 1\n".to_owned(),
+            stderr: String::new(),
+        });
+        let log = home.join("Library/Logs/lanemux/serve.err.log");
+        std::fs::create_dir_all(log.parent().expect("parent")).expect("log dir");
+        std::fs::write(
+            &log,
+            "Error: loading config\n  0: provider `copilot` (`auth.token`): could not read a GitHub token\nError: LANEMUX_KEY is not set, so lanemux refuses to start.\n",
+        )
+        .expect("log");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        *runner.systemctl.lock().expect("systemctl") = Some(CommandOutput {
+            status: 0,
+            stdout: "ActiveState=failed\nMainPID=0\nExecMainStatus=1\n".to_owned(),
+            stderr: String::new(),
+        });
+        *runner.journalctl.lock().expect("journalctl") = Some(CommandOutput {
+            status: 0,
+            stdout: "Error: LANEMUX_KEY is not set, so lanemux refuses to start.\n".to_owned(),
+            stderr: String::new(),
+        });
+    }
+
+    let report = run_doctor(&env).await.expect("doctor");
+    let service = report
+        .lines
+        .iter()
+        .find(|line| line.starts_with("service"))
+        .expect("service line");
+    assert!(service.contains("not serving"), "{:?}", report.lines);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("last exit code 1")),
+        "{:?}",
+        report.lines
+    );
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("LANEMUX_KEY is not set")),
+        "doctor must show the stderr tail: {:?}",
+        report.lines
+    );
+}
+
+/// 5b. The same check prints `running` only when the gateway really answers.
+#[tokio::test]
+async fn doctor_reports_running_only_when_health_answers() {
+    let home = unique_home("doctor-live");
+    let (env, _runner) = setup_env(&home);
+    let (base, _handle) = common::spawn(AxumRouter::new().route(
+        "/_system/health",
+        get(|| async { Json(json!({"status": "ok"})) }),
+    ))
+    .await;
+    let port = base
+        .trim_start_matches("http://")
+        .rsplit(':')
+        .next()
+        .expect("port")
+        .parse::<u16>()
+        .expect("port number");
+    let config = format!(
+        r#"
+[server]
+port = {port}
+bind = "127.0.0.1"
+"#
+    );
+    std::fs::create_dir_all(env.config_path.parent().expect("parent")).expect("dir");
+    std::fs::write(&env.config_path, config).expect("config");
+    lanemux::store::Database::open(&env.db_path()).expect("db");
+    let key_path = client_key_path(&env);
+    std::fs::create_dir_all(key_path.parent().expect("parent")).expect("key dir");
+    std::fs::write(&key_path, "LANEMUX_KEY=doctor-key\n").expect("key");
+
+    let report = run_doctor(&env).await.expect("doctor");
+    let service = report
+        .lines
+        .iter()
+        .find(|line| line.starts_with("service"))
+        .expect("service line");
+    assert!(service.contains("running"), "{:?}", report.lines);
+    assert!(!service.contains("not serving"), "{:?}", report.lines);
+}
+
+/// 6. Smoke tries up to three candidates; all-429 says there is no headroom
+/// right now and writes nothing the breaker or the ledger could see.
+#[tokio::test]
+async fn smoke_tries_three_candidates_and_survives_an_all_rate_limited_pool() {
+    let state = Arc::new(RateLimitState {
+        calls: AtomicUsize::new(0),
+    });
+    let upstream = AxumRouter::new()
+        .route("/v1/models", get(limited_models))
+        .route("/v1/chat/completions", post(limited_chat))
+        .with_state(state.clone());
+    let (base, _handle) = common::spawn(upstream).await;
+
+    let home = unique_home("smoke-headroom");
+    let (env, _runner) = setup_env(&home);
+    let config = Config::parse(&format!(
+        r#"
+[providers.acme]
+base_url = "{base}/v1"
+auth = {{ type = "none" }}
+free = {{ kind = "all" }}
+"#
+    ))
+    .expect("config");
+    let client = build_client().expect("client");
+    let providers = config
+        .providers
+        .iter()
+        .map(|spec| Arc::new(HttpProvider::new(spec.clone(), client.clone())) as Arc<dyn Provider>)
+        .collect::<Vec<_>>();
+
+    let error = smoke(&env, &providers, &Evidence::default())
+        .await
+        .expect_err("every endpoint is rate limited");
+    let message = error.to_string();
+    assert!(
+        message.contains("no provider with headroom right now"),
+        "{message}"
+    );
+    assert!(message.contains("earliest reset"), "{message}");
+    assert_eq!(
+        state.calls.load(Ordering::SeqCst),
+        3,
+        "smoke must try three candidates, not the whole pool or just one"
+    );
+    assert!(
+        !env.db_path().exists(),
+        "smoke must not write the ledger or admission evidence"
+    );
 }
