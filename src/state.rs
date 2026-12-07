@@ -297,6 +297,17 @@ impl QuotaKind {
             Self::Monthly => (month_start_ms(now), next_month_start_ms(now)),
         }
     }
+
+    /// A minute window refills almost immediately; a monthly allowance takes a
+    /// month. At equal remaining fractions, the slower window is the scarcer
+    /// one, so it gets the lower weight.
+    fn scarcity_weight(self) -> f64 {
+        match self {
+            Self::Rpm => 0.95,
+            Self::Rpd => 0.80,
+            Self::Monthly => 0.60,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -947,6 +958,42 @@ impl RuntimeState {
         headroom.max(0.0)
     }
 
+    /// The scarcity term: the remaining fraction of the tightest metered
+    /// window, weighted by how slowly that window refills. An unbounded pool is
+    /// 1.0; a 200/month pool is 0.6 at full and a 100/day pool is 0.8, so the
+    /// monthly allowance loses an otherwise equal contest. Below 20% remaining
+    /// the term is reduced fourfold rather than nudged linearly, but it is
+    /// never zero: a genuinely better model can still spend the good quota.
+    pub fn scarcity(&self, provider: &str) -> f64 {
+        let now = self.now_ms();
+        let mut quotas = self.quotas.write().expect("quotas lock");
+        let Some(quota) = quotas.get_mut(provider) else {
+            return 1.0;
+        };
+        let mut scarcity = 1.0_f64;
+        for (kind, window) in quota.windows.iter_mut() {
+            window.roll(*kind, now);
+            if window.exhausted_until.is_some_and(|until| until > now) {
+                return 0.0;
+            }
+            let Some(limit) = window.limit else {
+                continue;
+            };
+            if limit == 0 {
+                continue;
+            }
+            let fraction = window.remaining().unwrap_or(0) as f64 / limit as f64;
+            let weighted = fraction * kind.scarcity_weight();
+            let scored = if fraction < 0.20 {
+                weighted * 0.25
+            } else {
+                weighted
+            };
+            scarcity = scarcity.min(scored);
+        }
+        scarcity.clamp(0.0, 1.0)
+    }
+
     /// Seconds until the soonest exhausted window resets, for the 503's
     /// `Retry-After`. `None` when nothing is actually exhausted.
     pub fn soonest_reset_secs(&self) -> Option<u64> {
@@ -1340,6 +1387,10 @@ impl crate::router::AdmissionState for RuntimeState {
         RuntimeState::headroom(self, provider)
     }
 
+    fn scarcity(&self, provider: &str) -> f64 {
+        RuntimeState::scarcity(self, provider)
+    }
+
     fn calibration(&self, provider: &str) -> f64 {
         RuntimeState::calibration(self, provider)
     }
@@ -1492,6 +1543,50 @@ limits = {{ rpm = 20, rpd = 50, monthly = 2000 }}
             .find(|(_, kind, _)| *kind == QuotaKind::Rpm)
             .expect("rpm");
         assert_eq!(rpm.2.used, 1);
+    }
+
+    #[test]
+    fn a_metered_monthly_pool_is_scarcer_than_a_daily_or_unbounded_pool() {
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let config = Config::parse(
+            r#"
+[providers.monthly]
+base_url = "http://127.0.0.1:9/v1"
+auth = { type = "none" }
+free = { kind = "all" }
+limits = { monthly = 200 }
+
+[providers.daily]
+base_url = "http://127.0.0.1:9/v1"
+auth = { type = "none" }
+free = { kind = "all" }
+limits = { rpd = 100 }
+
+[providers.free]
+base_url = "http://127.0.0.1:9/v1"
+auth = { type = "none" }
+free = { kind = "all" }
+"#,
+        )
+        .expect("config");
+        let state = state("scarcity", &config, clock.clone());
+        let monthly = state.scarcity("monthly");
+        let daily = state.scarcity("daily");
+        let free = state.scarcity("free");
+        assert!(free > daily, "{free} > {daily}");
+        assert!(daily > monthly, "{daily} > {monthly}");
+
+        // 20% remaining is the knee: below it the term falls faster.
+        for _ in 0..160 {
+            state.take_quota("monthly");
+        }
+        let at_twenty = state.scarcity("monthly");
+        state.take_quota("monthly");
+        let below_twenty = state.scarcity("monthly");
+        assert!(
+            at_twenty > below_twenty * 2.0,
+            "{at_twenty} vs {below_twenty}"
+        );
     }
 
     #[test]

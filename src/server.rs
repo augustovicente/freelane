@@ -193,9 +193,17 @@ pub async fn bootstrap_with(
         config.router.default_mode.clone(),
         config.router.hedge_after_ms,
         config.router.sticky_ttl_minutes,
-        crate::quality::QualityTable::from_config(&config.quality),
+        crate::quality::QualityTable::from_config_with_models(
+            &config.quality,
+            &config.quality_models,
+        ),
         clock.clone(),
-    );
+    )
+    .with_policy(crate::router::RoutingPolicy {
+        scarcity: config.router.scarcity,
+        scarcity_weight: config.router.scarcity_weight,
+        numeric_heuristic: config.router.numeric_heuristic,
+    });
 
     let store_path = options
         .store_path
@@ -823,6 +831,9 @@ fn respond_arm(
             charge_usage(
                 state, decision, estimate, usage, latency_ms, false, reserved,
             );
+            let bytes = crate::response::normalize_body(&bytes, &state.config.response_wrappers)
+                .map(Bytes::from)
+                .unwrap_or(bytes);
             Body::from(bytes)
         }
         ChatBody::Stream(rest) => {
@@ -832,7 +843,11 @@ fn respond_arm(
                 }
                 None => rest,
             };
-            let tap = UsageTap::new(stream, {
+            let normalised: ByteStream = Box::pin(crate::response::WrapperStream::new(
+                stream,
+                state.config.response_wrappers.clone(),
+            ));
+            let tap = UsageTap::new(normalised, {
                 let state = state.clone();
                 let decision = decision.clone();
                 move |usage| {
@@ -1314,6 +1329,7 @@ async fn decisions(
                 "score": record.score,
                 "why": record.why,
                 "degraded": record.degraded,
+                "breakdown": record.breakdown,
                 "hedge": record.hedge,
                 "compression": record.compression,
             })

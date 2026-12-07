@@ -33,6 +33,10 @@ pub struct Config {
     pub modes: Vec<Mode>,
     pub providers: Vec<ProviderSpec>,
     pub quality: HashMap<String, f64>,
+    /// `[quality.models]`: explicit per-model overrides, keyed by model id.
+    pub quality_models: HashMap<String, f64>,
+    /// `[responses] wrapper_tags`: model-family wrapper tags to strip.
+    pub response_wrappers: Vec<String>,
     /// `[compression]`: the master kill switch and the rewrite guardrails.
     pub compression: CompressionConfig,
     /// `[notify]`: whether a provider credential rejection raises a desktop
@@ -55,6 +59,12 @@ pub struct RouterConfig {
     pub max_attempts: u32,
     pub sticky_ttl_minutes: u64,
     pub default_mode: String,
+    /// Penalise metered pools by how soon their tightest window runs out.
+    pub scarcity: bool,
+    /// How much the scarcity term may reduce a score (0..1).
+    pub scarcity_weight: f64,
+    /// Prefer reasoning-capable models for arithmetic/comparison requests.
+    pub numeric_heuristic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -114,30 +124,30 @@ impl Config {
             });
         }
 
-        let quality = match document.get("quality") {
-            Some(value) => value
-                .clone()
-                .try_into::<HashMap<String, f64>>()
-                .map_err(|err| ConfigError::Invalid(format!("invalid `[quality]` table: {err}")))?,
-            None => HashMap::new(),
-        };
-        for (family, score) in &quality {
-            if family.trim().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "`[quality]` family names must not be empty".to_owned(),
-                ));
-            }
-            if !score.is_finite() || !(0.0..=1.0).contains(score) {
-                return Err(ConfigError::Invalid(format!(
-                    "quality `{family}` must be between 0.0 and 1.0 (got {score})"
-                )));
-            }
-        }
+        let (quality, quality_models) = parse_quality(document.get("quality"))?;
+        let response_wrappers = parse_responses(document.get("responses"))?;
 
         let providers = parse_providers(document.get("providers"))?;
         let pricing_overrides = parse_pricing_overrides(document.get("pricing"))?;
         let compression = parse_compression(document.get("compression"))?;
         let notify = parse_notify(document.get("notify"))?;
+
+        let scarcity = match router.scarcity.as_deref() {
+            None => true,
+            Some("on") => true,
+            Some("off") => false,
+            Some(other) => {
+                return Err(ConfigError::Invalid(format!(
+                    "router.scarcity must be \"on\" or \"off\" (got `{other}`)"
+                )));
+            }
+        };
+        let scarcity_weight = router.scarcity_weight.unwrap_or(0.10);
+        if !scarcity_weight.is_finite() || !(0.0..=1.0).contains(&scarcity_weight) {
+            return Err(ConfigError::Invalid(format!(
+                "router.scarcity_weight must be between 0.0 and 1.0 (got {scarcity_weight})"
+            )));
+        }
 
         Ok(Self {
             server: ServerConfig {
@@ -149,10 +159,15 @@ impl Config {
                 max_attempts: router.max_attempts,
                 sticky_ttl_minutes: router.sticky_ttl_minutes,
                 default_mode: router.default_mode,
+                scarcity,
+                scarcity_weight,
+                numeric_heuristic: router.numeric_heuristic.unwrap_or(true),
             },
             modes,
             providers,
             quality,
+            quality_models,
+            response_wrappers,
             compression,
             notify,
             pricing_overrides,
@@ -546,6 +561,9 @@ struct RawRouter {
     max_attempts: u32,
     sticky_ttl_minutes: u64,
     default_mode: String,
+    scarcity: Option<String>,
+    scarcity_weight: Option<f64>,
+    numeric_heuristic: Option<bool>,
 }
 
 impl Default for RawRouter {
@@ -555,6 +573,9 @@ impl Default for RawRouter {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             sticky_ttl_minutes: DEFAULT_STICKY_TTL_MINUTES,
             default_mode: DEFAULT_MODE.to_owned(),
+            scarcity: None,
+            scarcity_weight: None,
+            numeric_heuristic: None,
         }
     }
 }
@@ -702,6 +723,106 @@ struct RawCompression {
     min_saving: Option<f64>,
     compress_system: Option<bool>,
     terse_directive: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawResponses {
+    #[serde(alias = "wrappers")]
+    wrapper_tags: Option<Vec<String>>,
+}
+
+fn parse_responses(value: Option<&toml::Value>) -> Result<Vec<String>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(crate::response::default_tags());
+    };
+    let raw: RawResponses = value
+        .clone()
+        .try_into()
+        .map_err(|err| ConfigError::Invalid(format!("invalid `[responses]` table: {err}")))?;
+    let Some(tags) = raw.wrapper_tags else {
+        return Ok(crate::response::default_tags());
+    };
+    let mut cleaned = Vec::new();
+    for tag in tags {
+        let tag = tag.trim().trim_start_matches('<').trim_end_matches('>');
+        let tag = tag.trim_start_matches('/').trim();
+        if tag.is_empty() {
+            return Err(ConfigError::Invalid(
+                "responses.wrapper_tags entries must not be empty".to_owned(),
+            ));
+        }
+        if !tag.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        }) {
+            return Err(ConfigError::Invalid(format!(
+                "responses.wrapper_tags `{tag}` may only contain letters, digits, `_`, `-` and `.`"
+            )));
+        }
+        let tag = tag.to_ascii_lowercase();
+        if !cleaned.contains(&tag) {
+            cleaned.push(tag);
+        }
+    }
+    Ok(cleaned)
+}
+
+type QualityMaps = (HashMap<String, f64>, HashMap<String, f64>);
+
+fn parse_quality(value: Option<&toml::Value>) -> Result<QualityMaps, ConfigError> {
+    let mut families = HashMap::new();
+    let mut models = HashMap::new();
+    let Some(value) = value else {
+        return Ok((families, models));
+    };
+    let table = value
+        .as_table()
+        .ok_or_else(|| ConfigError::Invalid("`[quality]` must be a table".to_owned()))?;
+    for (key, entry) in table {
+        if key == "models" {
+            let model_table = entry.as_table().ok_or_else(|| {
+                ConfigError::Invalid("`[quality.models]` must be a table".to_owned())
+            })?;
+            for (model, score) in model_table {
+                let score = quality_number(score).ok_or_else(|| {
+                    ConfigError::Invalid(format!("quality.models.{model} must be a number"))
+                })?;
+                validate_quality_score(&format!("quality.models.{model}"), score)?;
+                if model.trim().is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "`[quality.models]` keys must not be empty".to_owned(),
+                    ));
+                }
+                models.insert(model.trim().to_ascii_lowercase(), score);
+            }
+            continue;
+        }
+        let score = quality_number(entry)
+            .ok_or_else(|| ConfigError::Invalid(format!("quality.{key} must be a number")))?;
+        validate_quality_score(&format!("quality.{key}"), score)?;
+        if key.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "`[quality]` family names must not be empty".to_owned(),
+            ));
+        }
+        families.insert(key.trim().to_ascii_lowercase(), score);
+    }
+    Ok((families, models))
+}
+
+fn quality_number(value: &toml::Value) -> Option<f64> {
+    value
+        .as_float()
+        .or_else(|| value.as_integer().map(|number| number as f64))
+}
+
+fn validate_quality_score(field: &str, score: f64) -> Result<(), ConfigError> {
+    if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+        return Err(ConfigError::Invalid(format!(
+            "quality `{field}` must be between 0.0 and 1.0 (got {score})"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_compression(value: Option<&toml::Value>) -> Result<CompressionConfig, ConfigError> {
@@ -1386,6 +1507,54 @@ mod tests {
         .expect("quality");
         assert_eq!(config.quality.get("glm"), Some(&0.88));
         assert_eq!(config.quality.len(), 2);
+    }
+
+    #[test]
+    fn per_model_quality_and_router_policy_parse() {
+        let config = Config::parse(
+            r#"
+            [quality]
+            "glm" = 0.88
+
+            [quality.models]
+            "gpt-4o-2024-05-13" = 0.40
+
+            [router]
+            scarcity = "off"
+            scarcity_weight = 0.4
+            numeric_heuristic = false
+
+            [responses]
+            wrapper_tags = ["<final_answer>", "answer"]
+            "#,
+        )
+        .expect("quality models and policy");
+        assert_eq!(config.quality_models.get("gpt-4o-2024-05-13"), Some(&0.40));
+        assert!(!config.router.scarcity);
+        assert_eq!(config.router.scarcity_weight, 0.4);
+        assert!(!config.router.numeric_heuristic);
+        assert_eq!(config.response_wrappers, vec!["final_answer", "answer"]);
+    }
+
+    #[test]
+    fn quality_and_policy_bounds_are_validated() {
+        let error = Config::parse(
+            r#"
+            [router]
+            scarcity = "sometimes"
+            "#,
+        )
+        .expect_err("scarcity must be on or off");
+        assert!(error.to_string().contains("scarcity"), "{error}");
+
+        let error = Config::parse(
+            r#"
+            [quality.models]
+            "gpt-4o" = 1.5
+            "#,
+        )
+        .expect_err("quality must be bounded");
+        assert!(error.to_string().contains("between 0.0 and 1.0"), "{error}");
     }
 
     #[test]

@@ -108,6 +108,8 @@ Nothing is patched without a yes, and the exact block is shown first.
 
 The generated plist sets `PATH` starting with `/opt/homebrew/bin`, because a LaunchAgent otherwise inherits a minimal `PATH` and cannot find `gh auth token` or `security`. `lanemux service uninstall` reverses it.
 
+A LaunchAgent captures its environment at `bootstrap`. When `init` writes or changes the plist it `bootout`s the label and `bootstrap`s it again, rather than `kickstart`ing it; a kickstart would keep the old environment (including a stale `LANEMUX_KEY`) and leave a service that starts and rejects every client.
+
 ### 8. Smoke
 
 Up to three eligible, free endpoints are tried in a deterministic order, showing which model answered and how long it took. A single `429` moves to the next candidate; if all three are rate-limited, setup exits non-zero with `no provider with headroom right now (earliest reset …)` instead of a false failure. Smoke never writes admission evidence, the ledger or a breaker.

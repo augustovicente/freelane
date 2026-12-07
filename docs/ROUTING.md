@@ -130,14 +130,20 @@ health    = 0.40·reliability + 0.30·latency + 0.30·headroom          (0..1)
 cost_score = 1 − min(1, expected_cost / mode.max_request_cost)      (0..1)
 
 quality : score = 0.55·quality    + 0.35·health + 0.10·affinity
-cost    : score = 0.55·cost_score + 0.35·health + 0.10·affinity
+cost    : score = 0.55·(cost_score·(0.85 + 0.15·quality)) + 0.35·health + 0.10·affinity
 value   : score = 0.55·√(quality·cost_score) + 0.35·health + 0.10·affinity
+
+score *= confidence · reasoning_penalty · scarcity_factor · numeric_factor · role_factor
 ```
+
+`cost_score` alone is ~1 for every free or cheap model, which made five different
+`gpt*` models score identically. The small `(0.85 + 0.15·quality)` tiebreak keeps
+price the primary signal while letting a same-priced stronger variant win.
 
 Class suffixes shift those weights (see § Class bias) without changing the objective names.
 
-- `free` mode has `max_request_cost = 0`, so every candidate scores `cost_score = 1` and the objective collapses to `quality` — "best free model", expressed as a special case rather than a separate code path.
-- `cost` never trades below the floor: candidates under `min_quality` were already removed by eligibility. Among what remains, cheapest wins unless it is visibly unreliable.
+- `free` mode has `max_request_cost = 0`, so every candidate scores `cost_score = 1` and the objective is a monotone function of `quality` — "best free model", expressed with the same cost path rather than a separate one.
+- `cost` never trades below the floor: candidates under `min_quality` were already removed by eligibility. Among what remains, cheapest wins unless it is visibly unreliable or a same-priced variant is stronger.
 - `value` is the interesting one: it prefers a $0.30 model at quality 0.85 over a $0.05 model at 0.56, which is usually what people mean by "low cost".
 
 The three health terms are measured, never curated:
@@ -146,7 +152,16 @@ The three health terms are measured, never curated:
 reliability = 1 − error rate over the breaker's last 20 outcomes
 latency     = 1 / (1 + EWMA first-token ms / 1000)      // 1 s TTFT scores 0.5
 headroom    = min remaining/limit across the provider's quota windows, or 1 when nothing is metered
+scarcity    = remaining/limit of the tightest window × window weight
 ```
+
+`scarcity` is separate from `headroom` because a 200/month pool and a 100/day
+pool are not equally cheap to spend at the same remaining fraction. Window
+weights are monthly `0.6`, daily `0.8`, minute `0.95`, unbounded `1.0`. Below
+20% remaining the term is quartered, so an almost-empty pool is strongly
+unattractive without becoming impossible: `scarcity_factor = 1 − weight·(1 −
+scarcity)`, with `scarcity_weight` default `0.10`. Set `[router] scarcity =
+"off"` to ignore it entirely.
 
 Ties break on: cheaper, then more headroom, then fewer recent switches (last 5 minutes), then id. Scores within 1e-12 count as tied, so deterministic output is a debugging feature rather than a float accident.
 
@@ -164,6 +179,41 @@ Quality is a property of the model **family**, shipped with the code and overrid
 | grok | 0.86 | | gemma | 0.72 |
 
 An unknown family scores `quality.default` (0.55) and logs one warning per family. Quality never moves with traffic; reliability, latency and headroom do. `mistral` also covers `mixtral`/`codestral`, and `gpt` covers the `o1`/`o3`/`o4` families.
+
+Family alone cannot distinguish five `gpt*` variants, so three deterministic refinements apply on top:
+
+- **Per-model overrides.** `[quality.models] "gpt-4o" = 0.92` ranks a variant explicitly. Exact ids win; a dated snapshot may inherit a prefix override.
+- **Snapshot recency.** A `YYYY-MM-DD` or `YYYYMMDD` date in the id loses up to 15% of its base score with age (`0.04` per year against a fixed reference, so identical inputs never change overnight). An undated alias is newer than every dated snapshot.
+- **Role tags.** `*-search*` is tagged `search`; reasoner ids are tagged `reasoning`. Search variants are discounted in general ranking and excluded for numeric requests when anything better is eligible.
+
+## 3a. Numeric requests
+
+`[router] numeric_heuristic = true` (default) fires conservatively, only when at
+least two of these appear in user content: percentages, comparison words
+(`cheaper`, `per`, `versus`, `ratio`, `rank`, …), numbers with units, table-ish
+lines, arithmetic expressions. It then prefers a model tagged `reasoning` or in
+the top quality band (≥ 0.90), penalises the rest, and removes `*-search*`
+variants when a non-search model remains. It is a preference, not a gate: a
+search-only pool still answers with `why=numeric-heuristic,fallback`.
+
+Every scored decision records the full breakdown in `/_system/decisions`:
+`quality`, `quality_base`, `quality_recency`, `role`, `cost_score`,
+`reliability`, `latency`, `headroom`, `scarcity`, `affinity`, the final score and
+the weights applied.
+
+## 3b. Response normalisation
+
+Some model families wrap the settled answer in pseudo-XML (`<final_answer>`,
+`<answer>`, `<response>`). The caller never sees those tags. The normaliser:
+
+- strips the tags from assistant content for both non-streamed JSON and SSE;
+- keeps exactly one block — the last — when the model deliberated twice;
+- preserves the inner text verbatim, including whitespace and code;
+- never touches fenced code, inline code, or prose that merely mentions a tag;
+- does not parse a non-streamed reply at all unless a configured tag is present;
+- handles a tag split across SSE chunk boundaries.
+
+The list lives in `[responses] wrapper_tags` and defaults to those three names.
 
 ## 4. Session stickiness
 

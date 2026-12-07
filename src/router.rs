@@ -19,7 +19,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::compression::CompressionReport;
 use crate::mode::{Class, Mode, Objective, Requirements};
 use crate::pricing::ResolvedPrice;
-use crate::quality::QualityTable;
+use crate::quality::{QualityTable, Role};
 use crate::sha256;
 
 /// Used when the request does not declare `max_tokens`. A provider's default
@@ -77,6 +77,8 @@ pub struct Normalized {
     /// A `tool_calls`/`tool` message exists, so tools may not be dropped.
     pub tool_history: bool,
     pub stream: bool,
+    /// The user content looks like arithmetic or a careful comparison.
+    pub numeric: bool,
     pub session_key: Option<String>,
 }
 
@@ -92,9 +94,11 @@ impl Normalized {
 
         let mut vision = false;
         let mut tool_history = false;
+        let mut user_text = String::new();
         if let Some(messages) = body.get("messages").and_then(Value::as_array) {
             for message in messages {
-                if message.get("role").and_then(Value::as_str) == Some("tool") {
+                let role = message.get("role").and_then(Value::as_str);
+                if role == Some("tool") {
                     tool_history = true;
                 }
                 if message
@@ -103,6 +107,12 @@ impl Normalized {
                     .is_some_and(|calls| !calls.is_empty())
                 {
                     tool_history = true;
+                }
+                if role == Some("user") {
+                    if let Some(text) = message.get("content").and_then(message_text) {
+                        user_text.push_str(&text);
+                        user_text.push('\n');
+                    }
                 }
                 if let Some(content) = message.get("content").and_then(Value::as_array) {
                     for part in content {
@@ -127,9 +137,94 @@ impl Normalized {
             json_schema,
             tool_history,
             stream,
+            numeric: numeric_request(&user_text),
             session_key,
         }
     }
+}
+
+/// Conservative arithmetic/comparison detector. One signal is noise ("the
+/// 2024 release"); two independent signals are a request that a search-tuned
+/// variant should not answer alone.
+fn numeric_request(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mut signals = 0;
+    if lower.contains('%') || lower.contains("percent") {
+        signals += 1;
+    }
+    if [
+        "cheaper",
+        "expensive",
+        "per ",
+        "versus",
+        " vs ",
+        "ratio",
+        "rank",
+        "compare",
+        "comparison",
+        "cost per",
+        "price per",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+    {
+        signals += 1;
+    }
+    if has_number_with_unit(&lower) {
+        signals += 1;
+    }
+    if has_table_line(text) {
+        signals += 1;
+    }
+    if has_arithmetic_expression(&lower) {
+        signals += 1;
+    }
+    signals >= 2
+}
+
+fn has_number_with_unit(text: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "usd", "brl", "eur", "gbp", "r$", "$", "€", "£", "kg", "km", "ms", "kb", "mb", "gb", "tb",
+        "tok", "token", "tokens", "hour", "hr", "min", "sec", "second", "day", "month", "year",
+        "unit", "units", "contact", "contacts", "%",
+    ];
+    let bytes = text.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if !byte.is_ascii_digit() {
+            continue;
+        }
+        let tail = &text[(index + 1).min(text.len())..];
+        let head = &text[..index];
+        let rest = tail.trim_start_matches([' ', '.', ',', '/']);
+        if UNITS
+            .iter()
+            .any(|unit| rest.starts_with(unit) || head.trim_end().ends_with(unit))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_table_line(text: &str) -> bool {
+    text.lines().any(|line| {
+        let pipes = line.matches('|').count();
+        let tabs = line.matches('\t').count();
+        let numbers = line
+            .split(|character: char| !character.is_ascii_digit() && character != '.')
+            .filter(|part| part.parse::<f64>().is_ok())
+            .count();
+        pipes >= 2 || tabs >= 2 || numbers >= 3
+    })
+}
+
+fn has_arithmetic_expression(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.windows(3).any(|window| {
+        window[0].is_ascii_digit()
+            && matches!(window[1], b'+' | b'-' | b'*' | b'/' | b'=' | b'x')
+            && (window[2].is_ascii_digit() || window[2] == b' ')
+    }) || text.contains(" = ")
 }
 
 /// `sha256(system prompt ‖ first user message)`, or `None` when the request has
@@ -212,6 +307,63 @@ impl RouteRequest {
     }
 }
 
+/// The per-term breakdown recorded for every scored decision. This is the
+/// answer to "why did this model win?" that survives into `/_system/decisions`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ScoreBreakdown {
+    pub quality: f64,
+    /// Family/override score before the recency adjustment.
+    pub quality_base: f64,
+    pub quality_recency: f64,
+    /// `search` or `reasoning` when the model id advertises a role.
+    pub role: Option<String>,
+    pub cost_score: f64,
+    pub reliability: f64,
+    pub latency: f64,
+    pub headroom: f64,
+    pub scarcity: f64,
+    pub affinity: f64,
+    pub confidence: f64,
+    pub reasoning_penalty: f64,
+    pub scarcity_factor: f64,
+    pub role_factor: f64,
+    pub numeric_factor: f64,
+    pub score: f64,
+    pub weights: ScoreWeights,
+}
+
+/// The weights actually applied to the terms above.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ScoreWeights {
+    pub primary: f64,
+    pub health: f64,
+    pub affinity: f64,
+    /// Health sub-weights.
+    pub reliability: f64,
+    pub latency: f64,
+    pub headroom: f64,
+    /// Multiplicative scarcity reduction, at most `scarcity_weight`.
+    pub scarcity: f64,
+}
+
+/// Tunables the router normally receives from `[router]`.
+#[derive(Debug, Clone, Copy)]
+pub struct RoutingPolicy {
+    pub scarcity: bool,
+    pub scarcity_weight: f64,
+    pub numeric_heuristic: bool,
+}
+
+impl Default for RoutingPolicy {
+    fn default() -> Self {
+        Self {
+            scarcity: true,
+            scarcity_weight: 0.10,
+            numeric_heuristic: true,
+        }
+    }
+}
+
 /// The second arm a hedge would start.
 #[derive(Debug, Clone)]
 pub struct HedgeArm {
@@ -224,6 +376,7 @@ pub struct HedgeArm {
     pub max_tokens: u64,
     pub quality: f64,
     pub family: Option<String>,
+    pub breakdown: ScoreBreakdown,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +402,7 @@ pub struct Decision {
     pub max_tokens: u64,
     pub quality: f64,
     pub family: Option<String>,
+    pub breakdown: ScoreBreakdown,
     pub hedge: Option<HedgeArm>,
     pub session: Option<String>,
     /// Set when a compression lever ran, including `off` when the master
@@ -294,6 +448,7 @@ pub struct DecisionRecord {
     pub score: f64,
     pub why: Vec<String>,
     pub degraded: Vec<String>,
+    pub breakdown: ScoreBreakdown,
     pub hedge: Option<String>,
     pub compression: Option<String>,
 }
@@ -344,6 +499,12 @@ pub trait AdmissionState {
     }
 
     fn headroom(&self, _provider: &str) -> f64 {
+        1.0
+    }
+
+    /// How costly it is to spend from this provider's tightest metered window,
+    /// in `0..=1`. 1.0 means effectively unbounded (or unmetered).
+    fn scarcity(&self, _provider: &str) -> f64 {
         1.0
     }
 
@@ -441,10 +602,13 @@ struct Candidate {
     max_tokens: u64,
     quality: f64,
     family: Option<String>,
+    role: Option<Role>,
+    numeric_ready: bool,
     headroom: f64,
     affinity: f64,
     cost_score: f64,
     score: f64,
+    breakdown: ScoreBreakdown,
     proven: bool,
     switches: u32,
 }
@@ -461,6 +625,7 @@ pub struct Router {
     sticky_ttl_ms: i64,
     clock: Arc<dyn Clock>,
     quality: QualityTable,
+    policy: RoutingPolicy,
     sticky: Mutex<StickyCache>,
     switches: Mutex<HashMap<(String, String), VecDeque<i64>>>,
     warned: Mutex<HashSet<String>>,
@@ -495,12 +660,20 @@ impl Router {
             sticky_ttl_ms: (sticky_ttl_minutes as i64) * 60_000,
             clock,
             quality,
+            policy: RoutingPolicy::default(),
             sticky: Mutex::new(StickyCache::default()),
             switches: Mutex::new(HashMap::new()),
             warned: Mutex::new(HashSet::new()),
             decisions: Mutex::new(VecDeque::new()),
             next_decision_id: AtomicU64::new(1),
         }
+    }
+
+    /// Apply the `[router]` policy after construction. Kept separate so the
+    /// existing `configured` call sites and tests keep a stable signature.
+    pub fn with_policy(mut self, policy: RoutingPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     pub fn modes(&self) -> &[Mode] {
@@ -679,7 +852,15 @@ impl Router {
             Some(endpoint) => {
                 let max_tokens = clamp_max_tokens(request.estimate.max_tokens, endpoint);
                 let (worst, expected) = costs(endpoint, request, max_tokens, live, provider);
-                let (quality, family) = self.quality.score(&endpoint.model.id);
+                let evaluated = self.quality.evaluate(&endpoint.model.id);
+                let breakdown = ScoreBreakdown {
+                    quality: evaluated.score,
+                    quality_base: evaluated.base,
+                    quality_recency: evaluated.recency,
+                    role: evaluated.role.map(|role| role.as_str().to_owned()),
+                    score: 1.0,
+                    ..ScoreBreakdown::default()
+                };
                 Decision {
                     id,
                     provider_id: provider.to_owned(),
@@ -693,8 +874,9 @@ impl Router {
                     worst_case: worst,
                     expected_cost: expected,
                     max_tokens,
-                    quality,
-                    family,
+                    quality: evaluated.score,
+                    family: evaluated.family,
+                    breakdown,
                     hedge: None,
                     session: request.normalized.session_key.clone(),
                     compression: None,
@@ -715,6 +897,7 @@ impl Router {
                 max_tokens: request.estimate.max_tokens,
                 quality: 0.0,
                 family: None,
+                breakdown: ScoreBreakdown::default(),
                 hedge: None,
                 session: request.normalized.session_key.clone(),
                 compression: None,
@@ -921,6 +1104,31 @@ impl Router {
             }
         }
 
+        // A search-tuned variant is a retrieval model. When the user content
+        // asks for arithmetic or a careful comparison, remove it from the set
+        // if anything general-purpose is available; if it is the only model,
+        // it still answers (with `why=numeric-heuristic,fallback`).
+        if self.policy.numeric_heuristic && request.normalized.numeric {
+            let has_alternative = candidates
+                .iter()
+                .any(|candidate| candidate.role != Some(Role::Search));
+            if has_alternative {
+                let mut kept = Vec::with_capacity(candidates.len());
+                for candidate in candidates.drain(..) {
+                    if candidate.role == Some(Role::Search) {
+                        excluded.push(Excluded {
+                            provider: candidate.provider_id,
+                            model: Some(candidate.model_id),
+                            reason: "numeric heuristic excludes search-tuned model".to_owned(),
+                        });
+                    } else {
+                        kept.push(candidate);
+                    }
+                }
+                candidates = kept;
+            }
+        }
+
         candidates.sort_by(compare_candidates);
         Attempt {
             candidates,
@@ -1019,7 +1227,10 @@ impl Router {
             }
         };
 
-        let (quality, family) = self.quality.score(&model.id);
+        let evaluated = self.quality.evaluate(&model.id);
+        let quality = evaluated.score;
+        let family = evaluated.family.clone();
+        let role = evaluated.role;
         if family.is_none() {
             self.warn_unknown_family(&endpoint.provider_id, &model.id, None);
         }
@@ -1039,6 +1250,7 @@ impl Router {
         let reliability = live.reliability(&endpoint.provider_id, &model.id);
         let latency = live.latency_score(&endpoint.provider_id, &model.id);
         let headroom = live.headroom(&endpoint.provider_id);
+        let scarcity = live.scarcity(&endpoint.provider_id);
         let affinity = match pin {
             Some((provider, pinned_model))
                 if provider == &endpoint.provider_id && pinned_model == &model.id =>
@@ -1056,9 +1268,62 @@ impl Router {
         // Unproven models carry a confidence penalty in scoring and lose every
         // ordering tie to a proven model.
         let confidence = if proven { 1.0 } else { 0.85 };
+        let reasoning_penalty = reasoning_penalty(class, &model.id);
         let raw_score =
             objective_score(mode.objective, class, quality, cost_score, health, affinity);
-        let score = raw_score * confidence * reasoning_penalty(class, &model.id);
+        let (reliability_weight, latency_weight, headroom_weight) = health_weights(class);
+        let (primary_weight, health_weight, affinity_weight) = objective_weights(class);
+        let scarcity_factor = if self.policy.scarcity {
+            1.0 - self.policy.scarcity_weight.clamp(0.0, 1.0) * (1.0 - scarcity.clamp(0.0, 1.0))
+        } else {
+            1.0
+        };
+        let numeric = self.policy.numeric_heuristic && request.normalized.numeric;
+        let numeric_ready = role != Some(Role::Search)
+            && (role == Some(Role::Reasoning) || quality + f64::EPSILON >= 0.90);
+        let numeric_factor = if numeric && !numeric_ready { 0.85 } else { 1.0 };
+        let role_factor = match role {
+            Some(Role::Search) if numeric => 0.50,
+            Some(Role::Search) => 0.92,
+            _ => 1.0,
+        };
+        let score = raw_score
+            * confidence
+            * reasoning_penalty
+            * scarcity_factor
+            * numeric_factor
+            * role_factor;
+        let breakdown = ScoreBreakdown {
+            quality,
+            quality_base: evaluated.base,
+            quality_recency: evaluated.recency,
+            role: role.map(|role| role.as_str().to_owned()),
+            cost_score,
+            reliability,
+            latency,
+            headroom,
+            scarcity,
+            affinity,
+            confidence,
+            reasoning_penalty,
+            scarcity_factor,
+            role_factor,
+            numeric_factor,
+            score,
+            weights: ScoreWeights {
+                primary: primary_weight,
+                health: health_weight,
+                affinity: affinity_weight,
+                reliability: reliability_weight,
+                latency: latency_weight,
+                headroom: headroom_weight,
+                scarcity: if self.policy.scarcity {
+                    self.policy.scarcity_weight
+                } else {
+                    0.0
+                },
+            },
+        };
 
         Ok(Candidate {
             provider_id: endpoint.provider_id.clone(),
@@ -1069,10 +1334,13 @@ impl Router {
             max_tokens,
             quality,
             family,
+            role,
+            numeric_ready,
             headroom,
             affinity,
             cost_score,
             score,
+            breakdown,
             proven,
             switches: self.switch_count(&endpoint.provider_id, &model.id),
         })
@@ -1113,7 +1381,15 @@ impl Router {
         }
 
         let class = request.class().unwrap_or(Class::Auto);
-        let mut why = why_terms(mode, class, &chosen, runner_up.as_ref(), pinned_now);
+        let numeric_heuristic = self.policy.numeric_heuristic && request.normalized.numeric;
+        let mut why = why_terms(
+            mode,
+            class,
+            &chosen,
+            runner_up.as_ref(),
+            pinned_now,
+            numeric_heuristic,
+        );
         if why.is_empty() {
             why.push(objective_term(mode.objective).to_owned());
         }
@@ -1141,7 +1417,8 @@ impl Router {
             expected_cost: chosen.expected_cost,
             max_tokens: chosen.max_tokens,
             quality: chosen.quality,
-            family: chosen.family,
+            family: chosen.family.clone(),
+            breakdown: chosen.breakdown,
             hedge,
             session: request.normalized.session_key.clone(),
             compression: None,
@@ -1188,6 +1465,7 @@ impl Router {
             max_tokens: runner.max_tokens,
             quality: runner.quality,
             family: runner.family.clone(),
+            breakdown: runner.breakdown.clone(),
         })
     }
 
@@ -1228,6 +1506,7 @@ impl Router {
         let id = self.next_decision_id.fetch_add(1, Ordering::SeqCst);
         let mut steps = degraded.to_vec();
         steps.push("on-device".to_owned());
+        let evaluated = self.quality.evaluate(&endpoint.model.id);
         Some(Decision {
             id,
             provider_id: endpoint.provider_id.clone(),
@@ -1241,8 +1520,15 @@ impl Router {
             worst_case: 0.0,
             expected_cost: 0.0,
             max_tokens,
-            quality: self.quality.score(&endpoint.model.id).0,
-            family: self.quality.score(&endpoint.model.id).1,
+            quality: evaluated.score,
+            family: evaluated.family,
+            breakdown: ScoreBreakdown {
+                quality: evaluated.score,
+                quality_base: evaluated.base,
+                quality_recency: evaluated.recency,
+                role: evaluated.role.map(|role| role.as_str().to_owned()),
+                ..ScoreBreakdown::default()
+            },
             hedge: None,
             session: request.normalized.session_key.clone(),
             compression: None,
@@ -1349,6 +1635,7 @@ impl Router {
             score: decision.score,
             why: decision.why.clone(),
             degraded: decision.degraded.clone(),
+            breakdown: decision.breakdown.clone(),
             hedge: decision
                 .hedge
                 .as_ref()
@@ -1377,6 +1664,7 @@ impl Router {
             record.model_id = decision.model_id.clone();
             record.score = decision.score;
             record.why = decision.why.clone();
+            record.breakdown = decision.breakdown.clone();
         }
     }
 
@@ -1482,6 +1770,12 @@ fn objective_weights(class: Class) -> (f64, f64, f64) {
     }
 }
 
+/// Within `cost`, a near-identical price is not a reason to prefer the weaker
+/// model: cost_score is multiplied by a small quality factor (0.85..1.0). This
+/// is what makes two same-priced variants earn different scores instead of
+/// collapsing to a constant.
+const COST_QUALITY_TIEBREAK: f64 = 0.85;
+
 fn objective_score(
     objective: Objective,
     class: Class,
@@ -1493,7 +1787,9 @@ fn objective_score(
     let (primary_weight, health_weight, affinity_weight) = objective_weights(class);
     let primary = match objective {
         Objective::Quality => quality,
-        Objective::Cost => cost_score,
+        Objective::Cost => {
+            cost_score * (COST_QUALITY_TIEBREAK + (1.0 - COST_QUALITY_TIEBREAK) * quality)
+        }
         Objective::Value => (quality * cost_score).max(0.0).sqrt(),
     };
     primary_weight * primary + health_weight * health + affinity_weight * affinity
@@ -1510,20 +1806,7 @@ fn reasoning_penalty(class: Class, model_id: &str) -> f64 {
 }
 
 fn is_reasoning_model(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    [
-        "reasoning",
-        "reasoner",
-        "thinking",
-        "qwq",
-        "o1",
-        "o3",
-        "o4",
-        "/r1",
-        "-r1",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
+    crate::quality::is_reasoning_id(model_id)
 }
 
 fn calibrated_input(base: u64, live: &dyn AdmissionState, provider: &str) -> u64 {
@@ -1587,11 +1870,18 @@ fn why_terms(
     chosen: &Candidate,
     runner_up: Option<&Candidate>,
     pinned: bool,
+    numeric_heuristic: bool,
 ) -> Vec<String> {
     let mut terms = Vec::new();
     terms.push(objective_term(mode.objective).to_owned());
     if class != Class::Auto {
         terms.push(format!("class-{}", class.as_str()));
+    }
+    if numeric_heuristic {
+        terms.push("numeric-heuristic".to_owned());
+        if !chosen.numeric_ready {
+            terms.push("fallback".to_owned());
+        }
     }
 
     if pinned || chosen.affinity > 0.0 {
@@ -1603,10 +1893,13 @@ fn why_terms(
     if chosen.headroom < 1.0 - SCORE_EPSILON {
         terms.push("headroom".to_owned());
     }
+    if chosen.breakdown.scarcity < 1.0 - SCORE_EPSILON
+        || runner_up.is_some_and(|runner| runner.breakdown.scarcity < 1.0 - SCORE_EPSILON)
+    {
+        terms.push("scarcity".to_owned());
+    }
     if let Some(runner) = runner_up {
-        if matches!(mode.objective, Objective::Quality | Objective::Value)
-            && (chosen.quality - runner.quality).abs() > SCORE_EPSILON
-        {
+        if (chosen.quality - runner.quality).abs() > SCORE_EPSILON {
             terms.push("quality".to_owned());
         }
         if matches!(mode.objective, Objective::Cost | Objective::Value)

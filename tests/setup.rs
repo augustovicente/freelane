@@ -1344,6 +1344,51 @@ fn a_generated_service_definition_carries_the_client_key() {
     }
 }
 
+/// 2b. A rotated key must reload the LaunchAgent: `bootstrap` alone leaves the
+/// old environment in place, so the served key would be stale.
+#[cfg(target_os = "macos")]
+#[test]
+fn rewriting_the_plist_boots_the_agent_out_before_bootstrapping_it() {
+    let home = unique_home("service-reload");
+    let (mut env, runner) = setup_env(&home);
+    env.commands_enabled = true;
+    let key_path = client_key_path(&env);
+    std::fs::create_dir_all(key_path.parent().expect("parent")).expect("key dir");
+
+    std::fs::write(&key_path, "LANEMUX_KEY=key-a\n").expect("key a");
+    let outcome = install_service(&env, false, false);
+    let path = outcome.path.expect("service path");
+    assert!(outcome.started, "{:?}", outcome.note);
+    assert!(
+        std::fs::read_to_string(&path)
+            .expect("plist")
+            .contains("key-a")
+    );
+
+    runner.calls.lock().expect("calls").clear();
+    std::fs::write(&key_path, "LANEMUX_KEY=key-b\n").expect("key b");
+    let outcome = install_service(&env, false, false);
+    assert!(outcome.started, "{:?}", outcome.note);
+    assert!(
+        std::fs::read_to_string(&path)
+            .expect("plist")
+            .contains("key-b")
+    );
+
+    let calls = runner.calls.lock().expect("calls").clone();
+    let launchctl = calls
+        .iter()
+        .filter(|(program, _)| program == "launchctl")
+        .map(|(_, args)| args.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(launchctl.len(), 2, "{calls:?}");
+    assert_eq!(launchctl[0][0], "bootout");
+    assert_eq!(launchctl[0][2], path.display().to_string());
+    assert_eq!(launchctl[1][0], "bootstrap");
+    assert_eq!(launchctl[1][2], path.display().to_string());
+    assert!(!launchctl.iter().flatten().any(|arg| arg == "kickstart"));
+}
+
 /// 5. Doctor asks the gateway, not launchd/systemd. A dead service must show
 /// the last exit code and the tail of the stderr log.
 #[tokio::test]

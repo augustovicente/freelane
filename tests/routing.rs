@@ -237,6 +237,7 @@ struct TestLive {
     exclusions: HashMap<(String, String), String>,
     budgets: HashMap<String, f64>,
     headroom: HashMap<String, f64>,
+    scarcity: HashMap<String, f64>,
     reliability: HashMap<(String, String), f64>,
     latency: HashMap<(String, String), f64>,
 }
@@ -284,6 +285,10 @@ impl AdmissionState for TestLive {
 
     fn headroom(&self, provider: &str) -> f64 {
         self.headroom.get(provider).copied().unwrap_or(1.0)
+    }
+
+    fn scarcity(&self, provider: &str) -> f64 {
+        self.scarcity.get(provider).copied().unwrap_or(1.0)
     }
 
     fn budget_remaining_for(&self, mode: &Mode) -> Option<f64> {
@@ -1714,4 +1719,224 @@ fn caveman_and_its_class_suffix_route() {
         .expect("caveman-fast routes");
     assert_eq!(decision.mode.as_deref(), Some("caveman"));
     assert!(decision.why.contains(&"class-fast".to_owned()));
+}
+
+// ---- M11: scoring discrimination, scarcity and numeric routing ----------
+
+fn scored(model: &str, quality: QualityTable) -> Decision {
+    let catalog = Catalog {
+        endpoints: vec![endpoint(
+            "acme",
+            model,
+            128_000,
+            Some(price(0.0, 0.0)),
+            caps(true, false, true),
+            true,
+        )],
+        providers: vec![provider("acme", true, 1)],
+    };
+    let router = make_router(vec![Mode::free()], quality, Arc::new(ManualClock::new(NOW)));
+    choose(
+        &router,
+        &TestLive::default(),
+        &catalog,
+        "free",
+        None,
+        &tiny_body(),
+    )
+    .expect("score")
+}
+
+#[test]
+fn five_same_family_models_earn_five_distinct_scores() {
+    let models = [
+        "gpt-4.1",
+        "gpt-4o",
+        "gpt-4o-2025-04-14",
+        "gpt-4o-2024-05-13",
+        "gpt-search-a",
+    ];
+    let mut scores = Vec::new();
+    for model in models {
+        let decision = scored(model, QualityTable::default());
+        scores.push((model, decision.score, decision.breakdown.clone()));
+    }
+    for left in 0..scores.len() {
+        for right in left + 1..scores.len() {
+            assert!(
+                (scores[left].1 - scores[right].1).abs() > 1e-6,
+                "{} and {} collapsed to {}",
+                scores[left].0,
+                scores[right].0,
+                scores[left].1
+            );
+        }
+    }
+    let ordered = scores
+        .iter()
+        .map(|(model, _, _)| *model)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ordered,
+        vec![
+            "gpt-4.1",
+            "gpt-4o",
+            "gpt-4o-2025-04-14",
+            "gpt-4o-2024-05-13",
+            "gpt-search-a",
+        ]
+    );
+    assert!(scores[0].2.quality > scores[1].2.quality);
+    assert!(scores[1].2.quality > scores[2].2.quality);
+    assert!(scores[2].2.quality > scores[3].2.quality);
+    assert_eq!(scores[4].2.role.as_deref(), Some("search"));
+}
+
+#[test]
+fn a_dated_snapshot_ranks_below_an_undated_alias_and_newer_snapshot() {
+    let undated = scored("gpt-4o", QualityTable::default());
+    let newer = scored("gpt-4o-2025-04-14", QualityTable::default());
+    let older = scored("gpt-4o-2024-05-13", QualityTable::default());
+    assert!(undated.score > newer.score, "{undated:?}");
+    assert!(newer.score > older.score, "{newer:?}");
+    assert_eq!(undated.breakdown.quality_recency, 1.0);
+    assert!(older.breakdown.quality_recency < newer.breakdown.quality_recency);
+}
+
+#[test]
+fn scarcity_makes_a_monthly_pool_lose_at_equal_quality_but_not_at_higher_quality() {
+    let catalog = Catalog {
+        endpoints: vec![
+            endpoint(
+                "metered",
+                "gpt-4o",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "free",
+                "gpt-4o",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("metered", true, 1), provider("free", true, 1)],
+    };
+    let router = make_router(
+        vec![Mode::free()],
+        QualityTable::default(),
+        Arc::new(ManualClock::new(NOW)),
+    );
+    let mut live = TestLive::default();
+    live.scarcity.insert("metered".to_owned(), 0.03);
+    let decision = choose(&router, &live, &catalog, "free", None, &tiny_body()).expect("equal");
+    assert_eq!(decision.provider_id, "free", "{decision:?}");
+    assert!(decision.why.contains(&"scarcity".to_owned()) || decision.breakdown.scarcity < 1.0);
+
+    // A nearly-empty pool is unattractive, not forbidden: the better model can
+    // still spend the good quota when it is genuinely better.
+    let hard = Catalog {
+        endpoints: vec![
+            endpoint(
+                "metered",
+                "gpt-4.1",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "free",
+                "gemma-7b",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("metered", true, 1), provider("free", true, 1)],
+    };
+    let decision = choose(&router, &live, &hard, "free", None, &tiny_body()).expect("hard");
+    assert_eq!(decision.provider_id, "metered", "{decision:?}");
+}
+
+fn numeric_body() -> Value {
+    json!({"messages": [{"role": "user", "content": "Compare the cost per contact: 12 USD per 100 contacts versus 15 USD per 90 contacts. Which is cheaper? 12*100 = 1200 and 15*90 = 1350."}]})
+}
+
+#[test]
+fn the_numeric_heuristic_prefers_a_reasoning_model_and_excludes_search() {
+    let mut models = HashMap::new();
+    models.insert("gpt-search-a".to_owned(), 0.99);
+    models.insert("deepseek-reasoner".to_owned(), 0.70);
+    let quality = QualityTable::from_config_with_models(&HashMap::new(), &models);
+    let catalog = Catalog {
+        endpoints: vec![
+            endpoint(
+                "acme",
+                "gpt-search-a",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "acme",
+                "deepseek-reasoner",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("acme", true, 2)],
+    };
+    let router = make_router(vec![Mode::free()], quality, Arc::new(ManualClock::new(NOW)));
+    let decision = choose(
+        &router,
+        &TestLive::default(),
+        &catalog,
+        "free",
+        None,
+        &numeric_body(),
+    )
+    .expect("numeric");
+    assert_eq!(decision.model_id, "deepseek-reasoner", "{decision:?}");
+    assert!(decision.why.contains(&"numeric-heuristic".to_owned()));
+    assert!(!decision.why.contains(&"fallback".to_owned()));
+}
+
+#[test]
+fn the_numeric_heuristic_falls_back_when_no_better_model_is_eligible() {
+    let mut models = HashMap::new();
+    models.insert("gpt-search-a".to_owned(), 0.99);
+    let quality = QualityTable::from_config_with_models(&HashMap::new(), &models);
+    let catalog = Catalog {
+        endpoints: vec![endpoint(
+            "acme",
+            "gpt-search-a",
+            128_000,
+            Some(price(0.0, 0.0)),
+            caps(true, false, true),
+            true,
+        )],
+        providers: vec![provider("acme", true, 1)],
+    };
+    let router = make_router(vec![Mode::free()], quality, Arc::new(ManualClock::new(NOW)));
+    let decision = choose(
+        &router,
+        &TestLive::default(),
+        &catalog,
+        "free",
+        None,
+        &numeric_body(),
+    )
+    .expect("fallback");
+    assert_eq!(decision.model_id, "gpt-search-a");
+    assert!(decision.why.contains(&"numeric-heuristic".to_owned()));
+    assert!(decision.why.contains(&"fallback".to_owned()));
 }

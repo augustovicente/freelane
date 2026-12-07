@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Scoring truth: quality now has `[quality.models]` overrides, snapshot
+  recency and `search`/`reasoning` role tags, so five variants of one family no
+  longer collapse to one score. The cost objective carries a small quality
+  tiebreak, `[router] scarcity` weights a monthly pool below a daily one and
+  penalises anything under 20% remaining, and every decision records its full
+  term breakdown. A conservative numeric heuristic keeps search-tuned models
+  away from arithmetic when a reasoning-capable or top-band model is eligible.
+- Response normalisation: `<final_answer>`, `<answer>` and `<response>` wrapper
+  artefacts are stripped from non-streamed and SSE replies, keeping only the
+  last block verbatim and never touching code fences.
+- `init` boots the LaunchAgent out and back in after writing the plist, so a
+  rotated `LANEMUX_KEY` is the key the service actually serves.
 - Install truth: generated services carry a `PATH` that starts with the
   Homebrew prefix, and credential helpers (`gh`, `security`, `secret-tool`)
   are found without relying on launchd's minimal `PATH`. `init` now provisions

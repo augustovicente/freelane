@@ -18,6 +18,13 @@ hedge_after_ms = 900
 max_attempts = 3
 sticky_ttl_minutes = 30
 default_mode = "free"
+# Penalise a metered pool by the window that runs out first. `off` disables
+# the term; `scarcity_weight` caps how much it may reduce a score (0..1).
+scarcity = "on"
+scarcity_weight = 0.10
+# Prefer a reasoning-capable or top-band model for arithmetic/comparisons and
+# keep search-tuned variants away from them.
+numeric_heuristic = true
 
 # One switch that disables every mode's compression policy. `lanemux serve
 # --no-compression` is the same switch for a single run.
@@ -116,3 +123,14 @@ preset = "ollama"
 # "glm" = 0.88
 # "qwen" = 0.80
 # default = 0.55
+
+# Optional per-model overrides. Exact matches win; a dated snapshot inherits a
+# matching prefix and then loses a little to recency.
+# [quality.models]
+# "gpt-4o" = 0.92
+# "gpt-4o-2024-05-13" = 0.78
+
+# Model-family wrapper artefacts that must never reach the caller. Multiple
+# blocks collapse to the last; code fences are untouched.
+[responses]
+wrapper_tags = ["final_answer", "answer", "response"]
