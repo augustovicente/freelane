@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use lanemux::admission::Evidence;
 use lanemux::catalog::{AdmissionStatus, Catalog, Endpoint, ProviderStatus};
 use lanemux::clock::{Clock, ManualClock};
-use lanemux::mode::{Mode, Objective, OnBudgetEnd, PriceCeiling};
+use lanemux::mode::{Class, Mode, Objective, OnBudgetEnd, PriceCeiling};
 use lanemux::model::{Capabilities, Pricing, UpstreamModel};
 use lanemux::pricing::{PriceSource, ResolvedPrice};
 use lanemux::quality::QualityTable;
@@ -1420,6 +1420,7 @@ fn objectives_match_the_documented_formulas() {
         min_quality: 0.0,
         objective: Objective::Value,
         on_budget_end: OnBudgetEnd::Fail,
+        compression: lanemux::compression::Compression::None,
     };
     let value_router = make_router(
         vec![value_mode],
@@ -1587,4 +1588,130 @@ fn routing_p99_stays_under_five_milliseconds_in_debug() {
     let p99 = timings[(iterations * 99 / 100).min(iterations - 1)];
     println!("routing p99: {:.3} ms", p99 as f64 / 1_000_000.0);
     assert!(p99 < 5_000_000, "routing p99 {} ns exceeds 5 ms", p99);
+}
+
+#[test]
+fn class_suffixes_bias_the_ordering_without_emptying_the_pool() {
+    use std::collections::HashMap as Map;
+
+    let quality = QualityTable::from_config(&Map::from([
+        ("alpha".to_owned(), 0.98),
+        ("beta".to_owned(), 1.0),
+        ("gamma".to_owned(), 0.70),
+    ]));
+    let catalog = Catalog {
+        endpoints: vec![
+            endpoint(
+                "acme",
+                "alpha-model",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "acme",
+                "beta-reasoning-model",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "acme",
+                "gamma-fast-model",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("acme", true, 3)],
+    };
+    let mut live = TestLive::default();
+    live.reliability
+        .insert(("acme".to_owned(), "beta-reasoning-model".to_owned()), 0.9);
+    live.latency
+        .insert(("acme".to_owned(), "alpha-model".to_owned()), 0.0);
+    live.latency
+        .insert(("acme".to_owned(), "beta-reasoning-model".to_owned()), 0.0);
+    live.latency
+        .insert(("acme".to_owned(), "gamma-fast-model".to_owned()), 1.0);
+
+    let router = make_router(vec![Mode::free()], quality, Arc::new(ManualClock::new(NOW)));
+    let auto = choose(&router, &live, &catalog, "free", None, &tiny_body()).expect("auto");
+    let fast = choose(&router, &live, &catalog, "free-fast", None, &tiny_body()).expect("fast");
+    let smart = choose(&router, &live, &catalog, "free-smart", None, &tiny_body()).expect("smart");
+
+    assert_eq!(auto.model_id, "alpha-model");
+    assert_eq!(fast.model_id, "gamma-fast-model");
+    assert_eq!(smart.model_id, "beta-reasoning-model");
+    assert!(
+        fast.why.contains(&"class-fast".to_owned()),
+        "class must be visible: {:?}",
+        fast.why
+    );
+    assert!(
+        fast.header_value().contains("class-fast"),
+        "{}",
+        fast.header_value()
+    );
+
+    // A bias is not a filter: when only the reasoning model is available, a
+    // `-fast` request still gets an answer.
+    let reasoning_only = Catalog {
+        endpoints: vec![endpoint(
+            "acme",
+            "beta-reasoning-model",
+            128_000,
+            Some(price(0.0, 0.0)),
+            caps(true, false, true),
+            true,
+        )],
+        providers: vec![provider("acme", true, 1)],
+    };
+    let decision = choose(
+        &router,
+        &live,
+        &reasoning_only,
+        "free-fast",
+        None,
+        &tiny_body(),
+    )
+    .expect("fast still answers with only a reasoning model");
+    assert_eq!(decision.model_id, "beta-reasoning-model");
+}
+
+#[test]
+fn caveman_and_its_class_suffix_route() {
+    let mut modes = modes();
+    modes.push(Mode::caveman());
+    let router = make_router(
+        modes,
+        QualityTable::default(),
+        Arc::new(ManualClock::new(NOW)),
+    );
+    let live = TestLive::default();
+    let catalog = standard_catalog();
+
+    let request = router
+        .request("caveman", None, &tiny_body())
+        .expect("caveman resolves");
+    assert_eq!(request.mode_id(), Some("caveman"));
+    assert_eq!(request.class(), Some(Class::Auto));
+    let decision = router
+        .choose_with(&request, &catalog, &live)
+        .expect("caveman routes");
+    assert_eq!(decision.mode.as_deref(), Some("caveman"));
+
+    let request = router
+        .request("caveman-fast", None, &tiny_body())
+        .expect("caveman-fast resolves");
+    assert_eq!(request.mode_id(), Some("caveman"));
+    assert_eq!(request.class(), Some(Class::Fast));
+    let decision = router
+        .choose_with(&request, &catalog, &live)
+        .expect("caveman-fast routes");
+    assert_eq!(decision.mode.as_deref(), Some("caveman"));
+    assert!(decision.why.contains(&"class-fast".to_owned()));
 }

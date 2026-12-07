@@ -19,6 +19,14 @@ max_attempts = 3
 sticky_ttl_minutes = 30
 default_mode = "free"
 
+# One switch that disables every mode's compression policy. `lanemux serve
+# --no-compression` is the same switch for a single run.
+[compression]
+enabled = true
+min_saving = 0.15
+compress_system = false
+# terse_directive = "Answer telegraphically: ..."
+
 # free and low are built in; redefine them here only to change a field.
 [modes.free]
 label = "Free"

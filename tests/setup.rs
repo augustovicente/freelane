@@ -823,6 +823,14 @@ free = {{ kind = "none" }}
         "{:?}",
         report.lines
     );
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("compression enabled")),
+        "doctor must print the effective compression value: {:?}",
+        report.lines
+    );
 }
 
 /// 8. A malformed tool call is recorded as not tool-capable and eligibility

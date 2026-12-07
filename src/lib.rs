@@ -8,6 +8,7 @@
 pub mod admission;
 pub mod catalog;
 pub mod clock;
+pub mod compression;
 pub mod config;
 pub mod copilot;
 pub mod mode;

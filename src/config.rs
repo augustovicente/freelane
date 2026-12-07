@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 
+use crate::compression::{Compression, CompressionConfig};
 use crate::mode::{Mode, Objective, OnBudgetEnd, PriceCeiling};
 use crate::model::Pricing;
 use crate::presets::{self, PresetAuth, PresetFree};
@@ -32,6 +33,8 @@ pub struct Config {
     pub modes: Vec<Mode>,
     pub providers: Vec<ProviderSpec>,
     pub quality: HashMap<String, f64>,
+    /// `[compression]`: the master kill switch and the rewrite guardrails.
+    pub compression: CompressionConfig,
     /// Global `[pricing.override]`, keyed by model id or `provider/model`.
     /// Values are USD per token by the time they reach this map.
     pub pricing_overrides: HashMap<String, Pricing>,
@@ -117,6 +120,7 @@ impl Config {
 
         let providers = parse_providers(document.get("providers"))?;
         let pricing_overrides = parse_pricing_overrides(document.get("pricing"))?;
+        let compression = parse_compression(document.get("compression"))?;
 
         Ok(Self {
             server: ServerConfig {
@@ -132,6 +136,7 @@ impl Config {
             modes,
             providers,
             quality,
+            compression,
             pricing_overrides,
         })
     }
@@ -546,6 +551,7 @@ struct RawMode {
     min_quality: Option<f64>,
     objective: Option<String>,
     on_budget_end: Option<String>,
+    compression: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -610,6 +616,16 @@ impl RawMode {
             None => base.on_budget_end,
         };
 
+        let compression = match self.compression {
+            Some(value) => Compression::parse(&value).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "mode `{id}`: unknown compression `{value}`; use none, caveman, terse or \
+                     caveman+terse"
+                ))
+            })?,
+            None => base.compression,
+        };
+
         let label = match self.label {
             Some(label) if !label.trim().is_empty() => label,
             Some(_) => {
@@ -629,12 +645,13 @@ impl RawMode {
             min_quality,
             objective,
             on_budget_end,
+            compression,
         })
     }
 }
 
 fn parse_modes(value: Option<&toml::Value>) -> Result<Vec<Mode>, ConfigError> {
-    let mut modes = vec![Mode::free(), Mode::low(), Mode::best()];
+    let mut modes = vec![Mode::free(), Mode::low(), Mode::best(), Mode::caveman()];
     let Some(value) = value else {
         return Ok(modes);
     };
@@ -658,6 +675,54 @@ fn parse_modes(value: Option<&toml::Value>) -> Result<Vec<Mode>, ConfigError> {
     }
 
     Ok(modes)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawCompression {
+    enabled: Option<bool>,
+    min_saving: Option<f64>,
+    compress_system: Option<bool>,
+    terse_directive: Option<String>,
+}
+
+fn parse_compression(value: Option<&toml::Value>) -> Result<CompressionConfig, ConfigError> {
+    let mut config = CompressionConfig::default();
+    if let Some(value) = value {
+        let raw: RawCompression = value
+            .clone()
+            .try_into()
+            .map_err(|err| ConfigError::Invalid(format!("invalid `[compression]` table: {err}")))?;
+        if let Some(enabled) = raw.enabled {
+            config.enabled = enabled;
+        }
+        if let Some(min_saving) = raw.min_saving {
+            if !min_saving.is_finite() || !(0.0..=1.0).contains(&min_saving) {
+                return Err(ConfigError::Invalid(format!(
+                    "compression.min_saving must be between 0.0 and 1.0 (got {min_saving})"
+                )));
+            }
+            config.min_saving = min_saving;
+        }
+        if let Some(compress_system) = raw.compress_system {
+            config.compress_system = compress_system;
+        }
+        if let Some(directive) = raw.terse_directive {
+            if directive.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "compression.terse_directive must not be empty".to_owned(),
+                ));
+            }
+            config.terse_directive = directive;
+        }
+    }
+    if config.compress_system {
+        tracing::warn!(
+            "compression.compress_system = true: rewriting system prompts can remove the \
+             force of an instruction; prefer per-mode compression"
+        );
+    }
+    Ok(config)
 }
 
 fn validate_mode_id(id: &str) -> Result<(), ConfigError> {
@@ -1369,5 +1434,62 @@ pricing = { source = "carrier-pigeon" }
         .expect_err("unknown preset");
         let message = error.to_string();
         assert!(message.contains("openrouter"), "{message}");
+    }
+
+    #[test]
+    fn caveman_is_a_built_in_mode_and_default_mode_works() {
+        let config = Config::parse(
+            r#"
+            [router]
+            default_mode = "caveman"
+            "#,
+        )
+        .expect("caveman default");
+        let mode = config.mode("caveman").expect("built-in caveman");
+        assert_eq!(mode.label, "Caveman");
+        assert_eq!(mode.compression, Compression::Caveman);
+        assert_eq!(mode.max_request_cost, Some(0.0));
+        assert_eq!(mode.objective, Objective::Quality);
+        assert_eq!(config.router.default_mode, "caveman");
+    }
+
+    #[test]
+    fn compression_is_a_mode_lever_and_the_master_switch_defaults_on() {
+        let config = Config::parse(
+            r#"
+            [modes.low]
+            compression = "caveman+terse"
+            "#,
+        )
+        .expect("mode compression");
+        assert_eq!(
+            config.mode("low").expect("low").compression,
+            Compression::CavemanTerse
+        );
+        assert!(config.compression.enabled);
+        assert!(!config.compression.compress_system);
+
+        let off = Config::parse(
+            r#"
+            [compression]
+            enabled = false
+            min_saving = 0.25
+            compress_system = false
+            terse_directive = "Be brief."
+            "#,
+        )
+        .expect("compression switch");
+        assert!(!off.compression.enabled);
+        assert_eq!(off.compression.min_saving, 0.25);
+        assert_eq!(off.compression.terse_directive, "Be brief.");
+
+        let error = Config::parse(
+            r#"
+            [modes.low]
+            compression = "shrink"
+            "#,
+        )
+        .expect_err("unknown compression");
+        assert!(error.to_string().contains("shrink"), "{error}");
     }
 }

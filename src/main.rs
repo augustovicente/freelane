@@ -22,6 +22,11 @@ enum Command {
         /// Path to lanemux.toml (defaults to ./lanemux.toml, then ~/.config).
         #[arg(long, short, value_name = "PATH")]
         config: Option<PathBuf>,
+
+        /// Disable prompt compression for this run. Same switch as
+        /// `[compression] enabled = false`.
+        #[arg(long)]
+        no_compression: bool,
     },
 
     ///
@@ -145,9 +150,12 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Serve { config } => {
+        Command::Serve {
+            config,
+            no_compression,
+        } => {
             let path = lanemux::config::resolve_config_path(config)?;
-            lanemux::server::serve(path).await?;
+            lanemux::server::serve(path, no_compression).await?;
         }
         Command::Init {
             yes,

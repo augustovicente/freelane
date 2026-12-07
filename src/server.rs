@@ -33,6 +33,7 @@ use tracing::{info, warn};
 
 use crate::catalog::{self, Catalog};
 use crate::clock::{self, Clock, SystemClock};
+use crate::compression::{self, Compression, CompressionReport};
 use crate::config::Config;
 use crate::mode::Class;
 use crate::model::Capabilities;
@@ -49,6 +50,7 @@ use crate::store::{self, EndpointRecord, RequestRecord};
 use crate::sync::Scheduler;
 
 const DECISION_HEADER: &str = "x-lanemux-decision";
+const COMPRESSION_HEADER: &str = "x-lanemux-compression";
 const MODE_HEADER: &str = "x-lanemux-mode";
 const SESSION_HEADER: &str = "x-session-id";
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(8);
@@ -338,7 +340,7 @@ async fn chat_completions(
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers)?;
 
-    let payload: Value = serde_json::from_slice(&body).map_err(|error| {
+    let mut payload: Value = serde_json::from_slice(&body).map_err(|error| {
         ApiError::bad_request(format!("request body is not valid JSON: {error}"))
     })?;
     let object = payload
@@ -360,11 +362,46 @@ async fn chat_completions(
         .router
         .request_with_session(model, header_mode, session_header, &payload)
         .map_err(ApiError::from_route)?;
+    let mode_policy = route_request
+        .mode_id()
+        .and_then(|mode| state.config.mode(mode))
+        .map(|mode| mode.compression)
+        .unwrap_or(Compression::None);
+    // Requirement detection happened inside `request_with_session`; the
+    // rewrite runs here so the estimate below, and therefore admission and the
+    // ledger, see the compressed prompt.
+    let (compressed, compression) =
+        compression::apply(mode_policy, &payload, &state.config.compression);
+    let mut route_request = route_request;
+    if !mode_policy.is_none() {
+        payload = compressed;
+        route_request.estimate = crate::router::RequestEstimate::from_body(&payload);
+    }
+
     let catalog = state.catalog();
-    let decision = state
-        .router
-        .choose_with(&route_request, &catalog, state.runtime.as_ref())
-        .map_err(ApiError::from_route)?;
+    let mut decision =
+        match state
+            .router
+            .choose_with(&route_request, &catalog, state.runtime.as_ref())
+        {
+            Ok(decision) => decision,
+            Err(error) => {
+                match apple_compression_fallback(&state, &route_request, &payload, &catalog, &error)
+                {
+                    Some((body, request, decision)) => {
+                        payload = body;
+                        route_request = request;
+                        decision
+                    }
+                    None => return Err(ApiError::from_route(error)),
+                }
+            }
+        };
+    let compression = decision
+        .compression
+        .clone()
+        .or_else(|| (!mode_policy.is_none()).then_some(compression));
+    state.router.mark_compression(&mut decision, compression);
 
     let provider = state
         .providers
@@ -489,6 +526,10 @@ async fn chat_completions(
                 estimated: false,
                 latency_ms: Some(latency_ms),
                 outcome: format!("error:{}", kind.as_str()),
+                compression: decision
+                    .compression
+                    .as_ref()
+                    .map(CompressionReport::log_value),
             });
             return Err(ApiError::from_upstream(error, &decision));
         }
@@ -499,8 +540,70 @@ async fn chat_completions(
     ))
 }
 
-// ---- dispatch -----------------------------------------------------------
+/// The one case where compression is not a preference but the difference
+/// between an answer and a `503`: an Apple bridge caps at ~3.8k tokens, so an
+/// over-cap request gets one caveman attempt before the ladder gives up.
+fn apple_compression_fallback(
+    state: &AppState,
+    request: &crate::router::RouteRequest,
+    payload: &Value,
+    catalog: &Catalog,
+    error: &RouteError,
+) -> Option<(Value, crate::router::RouteRequest, Decision)> {
+    if !matches!(error, RouteError::NoEligible { .. }) {
+        return None;
+    }
+    if !state.config.compression.enabled {
+        return None;
+    }
+    if request.normalized.vision
+        || request.normalized.tools
+        || request.normalized.tool_history
+        || request.normalized.json_schema
+    {
+        return None;
+    }
+    if !catalog
+        .endpoints
+        .iter()
+        .any(|endpoint| endpoint.provider_id == "apple" && endpoint.model.text_output)
+    {
+        return None;
+    }
 
+    let cap = crate::router::ON_DEVICE_CONTEXT;
+    let max_for_device = request.estimate.max_tokens.min(cap);
+    if request.estimate.input_tokens.saturating_add(max_for_device) <= cap {
+        return None;
+    }
+
+    let (body, report) =
+        compression::apply(Compression::Caveman, payload, &state.config.compression);
+    if !report.applied {
+        return None;
+    }
+
+    let mut compressed = request.clone();
+    compressed.estimate = crate::router::RequestEstimate::from_body(&body);
+    if compressed
+        .estimate
+        .input_tokens
+        .saturating_add(compressed.estimate.max_tokens.min(cap))
+        > cap
+    {
+        return None;
+    }
+
+    let mode_id = request.mode_id()?;
+    let mut decision =
+        state
+            .router
+            .on_device_compressed(mode_id, &compressed, catalog, state.runtime.as_ref())?;
+    decision.compression = Some(report);
+    Some((body, compressed, decision))
+}
+
+// ---- dispatch -----------------------------------------------------------
 fn rewrite_body(mut body: Value, model: &str, max_tokens: u64) -> ChatRequest {
     if let Some(object) = body.as_object_mut() {
         object.insert("model".to_owned(), json!(model));
@@ -615,6 +718,7 @@ fn observe_arm_failure(
         estimated: false,
         latency_ms: Some(latency_ms),
         outcome: format!("error:{}", kind.as_str()),
+        compression: None,
     });
 }
 
@@ -646,6 +750,10 @@ fn record_hedge_loss(state: &AppState, decision: &Decision, reserved: f64) {
         estimated: false,
         latency_ms: None,
         outcome: "hedge_lost".to_owned(),
+        compression: decision
+            .compression
+            .as_ref()
+            .map(CompressionReport::log_value),
     });
 }
 
@@ -706,6 +814,7 @@ fn respond_arm(
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
     insert_decision(headers, &decision.header_value());
+    insert_compression(headers, decision.compression.as_ref());
     response
 }
 
@@ -1156,6 +1265,7 @@ async fn decisions(
                 "why": record.why,
                 "degraded": record.degraded,
                 "hedge": record.hedge,
+                "compression": record.compression,
             })
         })
         .collect::<Vec<_>>();
@@ -1192,6 +1302,14 @@ fn respond(mut response: Response, decision: &str) -> Response {
 fn insert_decision(headers: &mut HeaderMap, decision: &str) {
     if let Ok(value) = HeaderValue::from_str(decision) {
         headers.insert(HeaderName::from_static(DECISION_HEADER), value);
+    }
+}
+
+fn insert_compression(headers: &mut HeaderMap, compression: Option<&CompressionReport>) {
+    if let Some(compression) = compression {
+        if let Ok(value) = HeaderValue::from_str(&compression.response_header()) {
+            headers.insert(HeaderName::from_static(COMPRESSION_HEADER), value);
+        }
     }
 }
 
@@ -1316,6 +1434,10 @@ fn charge_usage(
         } else {
             "ok".to_owned()
         },
+        compression: decision
+            .compression
+            .as_ref()
+            .map(CompressionReport::log_value),
     });
 }
 
@@ -1764,9 +1886,12 @@ pub fn client_key_from_env() -> anyhow::Result<Secret> {
     }
 }
 
-pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
-    let config = Config::load(&config_path)
+pub async fn serve(config_path: PathBuf, no_compression: bool) -> anyhow::Result<()> {
+    let mut config = Config::load(&config_path)
         .with_context(|| format!("loading config {}", config_path.display()))?;
+    if no_compression {
+        config.compression.enabled = false;
+    }
     let key = client_key_from_env()?;
     // Tests and air-gapped hosts can turn the models.dev fetch off; it is the
     // only network call startup makes beyond the providers themselves.

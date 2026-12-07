@@ -2499,6 +2499,20 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
         "bind        {}:{}",
         config.server.bind, config.server.port
     ));
+    let compression = if config.compression.enabled {
+        format!(
+            "enabled (min_saving {}%, system prompts {})",
+            config.compression.min_saving_percent(),
+            if config.compression.compress_system {
+                "on"
+            } else {
+                "off"
+            }
+        )
+    } else {
+        "off (master switch)".to_owned()
+    };
+    report.lines.push(format!("compression {compression}"));
 
     let db_path = env.db_path();
     match std::fs::metadata(&db_path) {

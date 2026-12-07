@@ -4,6 +4,7 @@
 //! budget, quality floor and objective. M3 resolves it to an ordered candidate
 //! set; the objectives live in [`crate::router`].
 
+use crate::compression::Compression;
 use crate::model::Pricing;
 
 /// USD per million tokens. Provider catalogs report per-token prices, so the
@@ -175,6 +176,8 @@ pub struct Mode {
     pub min_quality: f64,
     pub objective: Objective,
     pub on_budget_end: OnBudgetEnd,
+    /// A lever the mode pulls, not a mode of its own.
+    pub compression: Compression,
 }
 
 impl Mode {
@@ -190,6 +193,7 @@ impl Mode {
             min_quality: 0.0,
             objective: Objective::Quality,
             on_budget_end: OnBudgetEnd::Fail,
+            compression: Compression::None,
         }
     }
 
@@ -197,6 +201,16 @@ impl Mode {
         Self {
             label: "Free".to_owned(),
             ..Self::default_for("free")
+        }
+    }
+
+    /// `free` with the caveman rewrite. The built-in mode exists so the owner
+    /// can select compression without editing any mode block.
+    pub fn caveman() -> Self {
+        Self {
+            label: "Caveman".to_owned(),
+            compression: Compression::Caveman,
+            ..Self::default_for("caveman")
         }
     }
 
@@ -215,6 +229,7 @@ impl Mode {
             min_quality: 0.0,
             objective: Objective::Quality,
             on_budget_end: OnBudgetEnd::Fail,
+            compression: Compression::None,
         }
     }
 
@@ -231,6 +246,7 @@ impl Mode {
             min_quality: 0.55,
             objective: Objective::Cost,
             on_budget_end: OnBudgetEnd::Degrade,
+            compression: Compression::None,
         }
     }
 

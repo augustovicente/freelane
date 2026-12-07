@@ -16,6 +16,7 @@ use tracing::warn;
 
 use crate::catalog::{Catalog, Endpoint};
 use crate::clock::{Clock, SystemClock};
+use crate::compression::CompressionReport;
 use crate::mode::{Class, Mode, Objective, Requirements};
 use crate::pricing::ResolvedPrice;
 use crate::quality::QualityTable;
@@ -250,6 +251,9 @@ pub struct Decision {
     pub family: Option<String>,
     pub hedge: Option<HedgeArm>,
     pub session: Option<String>,
+    /// Set when a compression lever ran, including `off` when the master
+    /// switch suppressed it.
+    pub compression: Option<CompressionReport>,
 }
 
 impl Decision {
@@ -270,6 +274,9 @@ impl Decision {
         if !self.degraded.is_empty() {
             header.push_str(&format!(" degraded={}", self.degraded.join(",")));
         }
+        if let Some(compression) = &self.compression {
+            header.push_str(&format!(" compression={}", compression.decision_term()));
+        }
         header
     }
 }
@@ -288,6 +295,7 @@ pub struct DecisionRecord {
     pub why: Vec<String>,
     pub degraded: Vec<String>,
     pub hedge: Option<String>,
+    pub compression: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -689,6 +697,7 @@ impl Router {
                     family,
                     hedge: None,
                     session: request.normalized.session_key.clone(),
+                    compression: None,
                 }
             }
             None => Decision {
@@ -708,6 +717,7 @@ impl Router {
                 family: None,
                 hedge: None,
                 session: request.normalized.session_key.clone(),
+                compression: None,
             },
         };
         self.record_decision(&decision, request);
@@ -1041,18 +1051,14 @@ impl Router {
             Some(max) if max > 0.0 => 1.0 - (expected_cost / max).min(1.0),
             _ => 1.0,
         };
-        let health = 0.40 * reliability + 0.30 * latency + 0.30 * headroom;
+        let class = request.class().unwrap_or(Class::Auto);
+        let health = health_score(class, reliability, latency, headroom);
         // Unproven models carry a confidence penalty in scoring and lose every
         // ordering tie to a proven model.
         let confidence = if proven { 1.0 } else { 0.85 };
-        let raw_score = match mode.objective {
-            Objective::Quality => 0.55 * quality + 0.35 * health + 0.10 * affinity,
-            Objective::Cost => 0.55 * cost_score + 0.35 * health + 0.10 * affinity,
-            Objective::Value => {
-                0.55 * (quality * cost_score).max(0.0).sqrt() + 0.35 * health + 0.10 * affinity
-            }
-        };
-        let score = raw_score * confidence;
+        let raw_score =
+            objective_score(mode.objective, class, quality, cost_score, health, affinity);
+        let score = raw_score * confidence * reasoning_penalty(class, &model.id);
 
         Ok(Candidate {
             provider_id: endpoint.provider_id.clone(),
@@ -1106,7 +1112,8 @@ impl Router {
             self.note_switch(&chosen.provider_id, &chosen.model_id);
         }
 
-        let mut why = why_terms(mode, &chosen, runner_up.as_ref(), pinned_now);
+        let class = request.class().unwrap_or(Class::Auto);
+        let mut why = why_terms(mode, class, &chosen, runner_up.as_ref(), pinned_now);
         if why.is_empty() {
             why.push(objective_term(mode.objective).to_owned());
         }
@@ -1137,6 +1144,7 @@ impl Router {
             family: chosen.family,
             hedge,
             session: request.normalized.session_key.clone(),
+            compression: None,
         };
         self.record_decision(&decision, request);
         decision
@@ -1237,6 +1245,7 @@ impl Router {
             family: self.quality.score(&endpoint.model.id).1,
             hedge: None,
             session: request.normalized.session_key.clone(),
+            compression: None,
         })
     }
 
@@ -1251,6 +1260,10 @@ impl Router {
         cheaper.sort_by(|left, right| {
             cost_rank(left)
                 .total_cmp(&cost_rank(right))
+                // Among equally cheap modes, degrade to the one that does not
+                // rewrite anything. `caveman` is a free-mode variant, not a
+                // further step down the ladder.
+                .then((!left.compression.is_none()).cmp(&(!right.compression.is_none())))
                 .then(left.id.cmp(&right.id))
         });
         cheaper
@@ -1340,6 +1353,10 @@ impl Router {
                 .hedge
                 .as_ref()
                 .map(|arm| format!("{}/{}", arm.provider_id, arm.model_id)),
+            compression: decision
+                .compression
+                .as_ref()
+                .map(CompressionReport::log_value),
         };
         let mut log = self.decisions.lock().expect("decisions lock");
         log.push_back(record);
@@ -1361,6 +1378,40 @@ impl Router {
             record.score = decision.score;
             record.why = decision.why.clone();
         }
+    }
+
+    /// Attach the compression outcome to a decision and its log record, so the
+    /// response header and `/_system/decisions` never disagree.
+    pub fn mark_compression(
+        &self,
+        decision: &mut Decision,
+        compression: Option<CompressionReport>,
+    ) {
+        decision.compression = compression;
+        let Some(compression) = &decision.compression else {
+            return;
+        };
+        let mut log = self.decisions.lock().expect("decisions lock");
+        if let Some(record) = log.iter_mut().find(|record| record.id == decision.id) {
+            record.compression = Some(compression.log_value());
+        }
+    }
+
+    /// The Apple ladder step: serve on-device after a compression attempt that
+    /// brought an over-cap request back inside the bridge's window. Only the
+    /// caller knows whether compression actually ran and fit.
+    pub fn on_device_compressed(
+        &self,
+        mode_id: &str,
+        request: &RouteRequest,
+        catalog: &Catalog,
+        live: &dyn AdmissionState,
+    ) -> Option<Decision> {
+        let mode = self.mode(mode_id)?;
+        let mut decision = self.on_device(mode, request, catalog, live, &[])?;
+        decision.degraded.push("compressed".to_owned());
+        self.record_decision(&decision, request);
+        Some(decision)
     }
 
     pub fn decisions(&self, limit: usize) -> Vec<DecisionRecord> {
@@ -1402,6 +1453,77 @@ fn merge_requirements(class: Requirements, normalized: &Normalized) -> Requireme
         json_schema: class.json_schema || normalized.json_schema,
         min_context: class.min_context,
     }
+}
+
+/// Health weights by class. `long` drops latency entirely: a big-context
+/// request is not latency-sensitive, and TTFT is dominated by prefill anyway.
+fn health_weights(class: Class) -> (f64, f64, f64) {
+    match class {
+        Class::Fast => (0.35, 0.50, 0.15),
+        Class::Smart => (0.45, 0.15, 0.40),
+        Class::Long => (0.55, 0.0, 0.45),
+        Class::Vision | Class::Auto => (0.40, 0.30, 0.30),
+    }
+}
+
+fn health_score(class: Class, reliability: f64, latency: f64, headroom: f64) -> f64 {
+    let (reliability_weight, latency_weight, headroom_weight) = health_weights(class);
+    reliability_weight * reliability + latency_weight * latency + headroom_weight * headroom
+}
+
+/// Objective weights by class. The class is a bias, never a filter: the same
+/// candidates remain eligible and a lone reasoning model still answers a
+/// `-fast` request.
+fn objective_weights(class: Class) -> (f64, f64, f64) {
+    match class {
+        Class::Fast => (0.38, 0.52, 0.10),
+        Class::Smart => (0.70, 0.20, 0.10),
+        Class::Long | Class::Vision | Class::Auto => (0.55, 0.35, 0.10),
+    }
+}
+
+fn objective_score(
+    objective: Objective,
+    class: Class,
+    quality: f64,
+    cost_score: f64,
+    health: f64,
+    affinity: f64,
+) -> f64 {
+    let (primary_weight, health_weight, affinity_weight) = objective_weights(class);
+    let primary = match objective {
+        Objective::Quality => quality,
+        Objective::Cost => cost_score,
+        Objective::Value => (quality * cost_score).max(0.0).sqrt(),
+    };
+    primary_weight * primary + health_weight * health + affinity_weight * affinity
+}
+
+fn reasoning_penalty(class: Class, model_id: &str) -> f64 {
+    if class == Class::Fast && is_reasoning_model(model_id) {
+        // Reasoning families spend the budget thinking, which is precisely the
+        // budget a `-fast` request is trying to protect.
+        0.82
+    } else {
+        1.0
+    }
+}
+
+fn is_reasoning_model(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    [
+        "reasoning",
+        "reasoner",
+        "thinking",
+        "qwq",
+        "o1",
+        "o3",
+        "o4",
+        "/r1",
+        "-r1",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 fn calibrated_input(base: u64, live: &dyn AdmissionState, provider: &str) -> u64 {
@@ -1461,12 +1583,16 @@ fn objective_term(objective: Objective) -> &'static str {
 
 fn why_terms(
     mode: &Mode,
+    class: Class,
     chosen: &Candidate,
     runner_up: Option<&Candidate>,
     pinned: bool,
 ) -> Vec<String> {
     let mut terms = Vec::new();
     terms.push(objective_term(mode.objective).to_owned());
+    if class != Class::Auto {
+        terms.push(format!("class-{}", class.as_str()));
+    }
 
     if pinned || chosen.affinity > 0.0 {
         terms.push("affinity".to_owned());
