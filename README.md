@@ -114,6 +114,8 @@ curl -fsSL https://raw.githubusercontent.com/augustovicente/lanemux/main/install
 lanemux init        # detect what you already have, verify, write, install service
 ```
 
+macOS release archives and the Homebrew formula also install `lanemux-apple`, the on-device `FoundationModels` bridge on `127.0.0.1:8790`. Linux archives do not contain it, so Apple Intelligence is unavailable there.
+
 `init` finds credentials you already installed — your OpenCode auth store, env vars, `gh auth token` for Copilot, local runtimes on their default ports — verifies them against the live APIs, prices the catalog, and writes the config. See [`docs/SETUP.md`](docs/SETUP.md).
 
 ## Model IDs

@@ -74,6 +74,13 @@ enum Command {
     },
 
     ///
+    /// Add a provider preset to the config. No credential is written.
+    Providers {
+        #[command(subcommand)]
+        action: ProvidersAction,
+    },
+
+    ///
     /// Explain a broken installation in one page. Exits non-zero if unhealthy.
     Doctor {
         /// Config path (defaults to ~/.config/lanemux/lanemux.toml).
@@ -109,6 +116,18 @@ enum Command {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ServiceAction {
     Uninstall,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProvidersAction {
+    /// Append a credential-free preset block to the config.
+    Add {
+        /// Preset name, for example `apple`.
+        preset: String,
+        /// Config path (defaults to ~/.config/lanemux/lanemux.toml).
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -158,6 +177,22 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
+        Command::Providers { action } => match action {
+            ProvidersAction::Add { preset, config } => {
+                let path =
+                    config.unwrap_or_else(|| lanemux::setup::SetupEnv::production().config_path);
+                let added = lanemux::setup::add_provider_preset(&path, &preset)?;
+                if added {
+                    println!("added [providers.{}] to {}", preset, path.display());
+                } else {
+                    println!(
+                        "[providers.{}] already exists in {}",
+                        preset,
+                        path.display()
+                    );
+                }
+            }
+        },
         Command::Doctor { config } => {
             let mut env = lanemux::setup::SetupEnv::production();
             if let Some(path) = config {

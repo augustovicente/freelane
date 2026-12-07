@@ -87,4 +87,13 @@ fi
 mkdir -p "$PREFIX"
 install -m 0755 "$BINARY" "${PREFIX}/lanemux"
 echo "lanemux: installed ${PREFIX}/lanemux"
+
+# The on-device bridge is macOS-only. Linux archives do not contain it.
+HELPER="$(find "${TMP}" -type f -name lanemux-apple | head -n 1)"
+if [ -n "$HELPER" ]; then
+  install -m 0755 "$HELPER" "${PREFIX}/lanemux-apple"
+  echo "lanemux: installed ${PREFIX}/lanemux-apple"
+else
+  echo "lanemux: no Apple bridge in this archive (macOS-only; Apple stays unavailable)"
+fi
 echo "next: lanemux init"

@@ -1061,6 +1061,118 @@ fn on_device_is_the_last_resort_when_an_apple_endpoint_exists() {
 }
 
 #[test]
+fn a_tools_request_never_uses_the_on_device_apple_floor() {
+    let catalog = Catalog {
+        endpoints: vec![endpoint(
+            "apple",
+            "apple-intelligence",
+            3_800,
+            Some(price(0.0, 0.0)),
+            caps(false, false, false),
+            true,
+        )],
+        providers: vec![provider("apple", true, 1)],
+    };
+    let router = standard_router();
+    let body = with_tools(tiny_body());
+    let error = choose(&router, &TestLive::default(), &catalog, "free", None, &body)
+        .expect_err("tools must not reach apple");
+    assert!(matches!(error, RouteError::NoEligible { .. }), "{error:?}");
+}
+
+#[test]
+fn an_over_context_request_never_uses_the_on_device_apple_floor() {
+    let catalog = Catalog {
+        endpoints: vec![endpoint(
+            "apple",
+            "apple-intelligence",
+            3_800,
+            Some(price(0.0, 0.0)),
+            caps(false, false, false),
+            true,
+        )],
+        providers: vec![provider("apple", true, 1)],
+    };
+    let router = standard_router();
+    let body = json!({
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 4_096
+    });
+    let error = choose(&router, &TestLive::default(), &catalog, "free", None, &body)
+        .expect_err("over-context must not reach apple");
+    assert!(matches!(error, RouteError::NoEligible { .. }), "{error:?}");
+}
+
+#[test]
+fn a_text_request_degrades_to_apple_after_the_remote_is_exhausted() {
+    let mut catalog = Catalog {
+        endpoints: vec![
+            endpoint(
+                "acme",
+                "free-glm",
+                128_000,
+                Some(price(0.0, 0.0)),
+                caps(false, false, false),
+                true,
+            ),
+            endpoint(
+                "apple",
+                "apple-intelligence",
+                3_800,
+                Some(price(0.0, 0.0)),
+                caps(false, false, false),
+                true,
+            ),
+        ],
+        providers: vec![provider("acme", true, 1), provider("apple", true, 1)],
+    };
+    catalog.endpoints[1].provider_index = 1;
+    let router = standard_router();
+    let mut live = TestLive::default();
+    live.exclusions.insert(
+        ("acme".to_owned(), "free-glm".to_owned()),
+        "quota exhausted until reset".to_owned(),
+    );
+    let body = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":64});
+    let decision = choose(&router, &live, &catalog, "free", None, &body).expect("apple floor");
+    assert_eq!(decision.provider_id, "apple");
+    assert!(decision.degraded.contains(&"on-device".to_owned()));
+}
+
+#[test]
+fn apple_unavailable_falls_through_to_no_eligible() {
+    let catalog = Catalog {
+        endpoints: vec![endpoint(
+            "acme",
+            "free-glm",
+            128_000,
+            Some(price(0.0, 0.0)),
+            caps(false, false, false),
+            true,
+        )],
+        providers: vec![provider("acme", true, 1), provider("apple", false, 0)],
+    };
+    let router = standard_router();
+    let mut live = TestLive::default();
+    live.exclusions.insert(
+        ("acme".to_owned(), "free-glm".to_owned()),
+        "quota exhausted until reset".to_owned(),
+    );
+    let body = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":64});
+    let error = choose(&router, &live, &catalog, "free", None, &body)
+        .expect_err("unavailable apple must not fake the floor");
+    match error {
+        RouteError::NoEligible { excluded, .. } => assert!(
+            excluded
+                .iter()
+                .any(|entry| entry.provider == "apple" && entry.reason.contains("unreachable")),
+            "{excluded:?}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
 fn unproven_models_are_eligible_but_rank_below_proven_ones() {
     let mut catalog = Catalog {
         endpoints: vec![

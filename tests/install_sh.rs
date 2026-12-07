@@ -60,6 +60,14 @@ fn installs_a_checksummed_fake_release_and_refuses_unknown_platforms() {
         package.join("lanemux").join("lanemux"),
     )
     .expect("copy binary");
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::write(
+            package.join("lanemux").join("lanemux-apple"),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .expect("helper binary");
+    }
 
     let archive = release.join(format!("lanemux-{}.tar.xz", target_triple()));
     let tar = Command::new("tar")
@@ -95,6 +103,8 @@ fn installs_a_checksummed_fake_release_and_refuses_unknown_platforms() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(install_dir.join("lanemux").is_file());
+    #[cfg(target_os = "macos")]
+    assert!(install_dir.join("lanemux-apple").is_file());
     let version = Command::new(install_dir.join("lanemux"))
         .arg("--version")
         .output()

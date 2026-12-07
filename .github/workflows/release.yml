@@ -115,11 +115,36 @@ jobs:
           path: plan-dist-manifest.json
 
   # Build and packages all the platform-specific things
+  # The Swift bridge needs the macOS 26 SDK, which the cargo-dist macOS 15
+  # runners do not have. Build one universal helper here and hand it to the
+  # darwin artifact jobs.
+  build-apple-bridge:
+    if: ${{ !github.event.pull_request }}
+    runs-on: "macos-26"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Build universal lanemux-apple
+        run: |
+          swift build -c release --package-path apple --arch arm64 --arch x86_64
+          bin="$(swift build -c release --package-path apple --arch arm64 --arch x86_64 --show-bin-path)"
+          test -x "$bin/lanemux-apple"
+          cp "$bin/lanemux-apple" lanemux-apple
+      - name: Upload the bridge
+        uses: actions/upload-artifact@v7
+        with:
+          name: lanemux-apple
+          path: lanemux-apple
+          if-no-files-found: error
+
   build-local-artifacts:
     name: build-local-artifacts (${{ join(matrix.targets, ', ') }})
     # Let the initial task tell us to not run (currently very blunt)
     needs:
       - plan
+      - build-apple-bridge
     if: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null && (needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload') }}
     strategy:
       fail-fast: false
@@ -166,11 +191,22 @@ jobs:
       - name: Install dependencies
         run: |
           ${{ matrix.packages_install }}
+      - name: Fetch the Apple bridge
+        if: ${{ contains(matrix.targets, 'apple-darwin') }}
+        uses: actions/download-artifact@v8
+        with:
+          name: lanemux-apple
+          path: target/apple-helper
       - name: Build artifacts
         run: |
           # Actually do builds and make zips and whatnot
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
           echo "dist ran successfully"
+      - name: Add the Apple bridge to darwin archives
+        if: ${{ contains(matrix.targets, 'apple-darwin') }}
+        env:
+          LANEMUX_APPLE_HELPER: target/apple-helper/lanemux-apple
+        run: sh apple/ci/package.sh
       - id: cargo-dist
         name: Post-build
         # We force bash here just because github makes it really hard to get values up
@@ -224,6 +260,10 @@ jobs:
         run: |
           dist build ${{ needs.plan.outputs.tag-flag }} --output-format=json "--artifacts=global" > dist-manifest.json
           echo "dist ran successfully"
+
+          # Teach the generated Homebrew formula and shell installer about
+          # the Swift bridge that the darwin archives now contain.
+          python3 apple/ci/patch_installers.py
 
           # Parse out what we just built and upload it to scratch storage
           echo "paths<<EOF" >> "$GITHUB_OUTPUT"

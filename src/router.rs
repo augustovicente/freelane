@@ -1191,7 +1191,11 @@ impl Router {
         live: &dyn AdmissionState,
         degraded: &[String],
     ) -> Option<Decision> {
-        if request.normalized.vision || request.normalized.tool_history {
+        if request.normalized.vision
+            || request.normalized.tool_history
+            || request.normalized.tools
+            || request.normalized.json_schema
+        {
             return None;
         }
         let max_tokens = request.estimate.max_tokens.min(ON_DEVICE_CONTEXT);

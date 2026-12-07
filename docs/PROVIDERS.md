@@ -44,7 +44,7 @@ Every provider defines "free" differently, so it is data:
 | `opencode` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | promotions rotate out without notice |
 | `opencode-go` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | plan windows; verify base URL in M0 |
 | `copilot` | account host from `/copilot_internal/user` (this account: `https://api.individual.githubcopilot.com`) | `github_copilot` | `all` | monthly allowance, not a rate limit; token refresh 5 min before expiry; direct fallback opt-in |
-| `apple` | `stdio://lanemux-apple` | none | `all` | on-device, ~4k context, last resort |
+| `apple` | `http://127.0.0.1:8790/v1` | none | `all` | on-device, 3800-token context, no tools/vision, last resort |
 | `groq` | `https://api.groq.com/openai/v1` | bearer | `pricing_zero` | very fast; free tier is per-model |
 | `cerebras` | `https://api.cerebras.ai/v1` | bearer | `pricing_zero` | fast |
 | `together` | `https://api.together.xyz/v1` | bearer | `allow` | free list is explicit |
@@ -184,17 +184,38 @@ call for the account.
 
 ### Apple Intelligence
 
-Not HTTP, so it needs a bridge: a small Swift executable over `FoundationModels`, speaking `/v1/chat/completions` on stdio, supervised by the gateway.
+The provider layer is HTTP-only, so on-device inference is a separate Swift
+executable (`apple/`, target `lanemux-apple`) that wraps `FoundationModels` and
+speaks OpenAI over loopback:
+
+```
+lanemux-apple  →  http://127.0.0.1:8790/v1   (no auth, loopback only)
+```
+
+`lanemux` never spawns or supervises the bridge. `init` installs it as its own
+LaunchAgent (`dev.lanemux.apple`) with `KeepAlive`; if it is not running the
+provider is simply unavailable and the ladder skips to `503`. Linux archives
+do not contain the helper, so Apple stays unavailable there. `lanemux
+providers add apple` writes the credential-free provider block; it never asks
+for or stores a key.
 
 | Constraint | Value | Consequence |
 | --- | --- | --- |
-| context | ~4,096 tokens | only short tasks |
-| vision | none | never `auto-vision` |
-| tools | assume unsupported until probed | never `auto`, never mid-loop |
-| concurrency | serialized | semaphore of 1, short queue timeout |
-| availability | can be off or still downloading | must report *down*, never error-loop |
+| context | 3,800 advertised; guard at 3,500 estimated input tokens | only short tasks |
+| vision | none | `unsupported_vision` before generation |
+| tools | none | `unsupported_tools`; never `auto`, never mid-loop |
+| structured output | none | `unsupported_response_format` |
+| concurrency | one `LanguageModelSession` at a time | queued request over ~10 s gets `503` + `Retry-After` |
+| availability | Apple Intelligence off, downloading, or unsupported device | `/v1/models` is empty, `/health` names the state |
 
-`SystemLanguageModel.availability` drives `/health`. This is the floor of the degradation ladder, and it is a real floor: a short daily-task prompt still works on the 28th of the month when every account is exhausted.
+`SystemLanguageModel.availability` drives `/health`. The bridge reports
+`available`, or `unavailable` with `deviceNotEligible`,
+`appleIntelligenceNotEnabled`, or `modelNotReady`. `/v1/chat/completions`
+returns an OpenAI-shaped `503` while unavailable; it never pretends.
+
+The bridge answers non-streaming JSON and a one-chunk SSE response. It is the
+floor of the degradation ladder, and it is a real floor: a short daily-task
+prompt still works on the 28th of the month when every account is exhausted.
 
 ### Local runtimes
 

@@ -986,3 +986,207 @@ async fn dry_run_writes_nothing() {
         r#"{"providers": {}}"#
     );
 }
+
+// M8: the Apple bridge is an HTTP provider with no credentials. These tests
+// use a fake loopback bridge, never FoundationModels.
+
+async fn fake_apple_bridge(available: bool) -> String {
+    let app = AxumRouter::new()
+        .route(
+            "/health",
+            get(move || async move {
+                if available {
+                    Json(json!({
+                        "status": "available",
+                        "model": "apple-intelligence",
+                        "context_window": 3800,
+                        "input_limit": 3500
+                    }))
+                } else {
+                    Json(json!({
+                        "status": "unavailable",
+                        "reason": "appleIntelligenceNotEnabled",
+                        "message": "Apple Intelligence is not enabled in System Settings"
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(move || async move {
+                if available {
+                    Json(json!({
+                        "data": [{
+                            "id": "apple-intelligence",
+                            "context_length": 3800,
+                            "max_output_tokens": 1024,
+                            "pricing": {"prompt": "0", "completion": "0"},
+                            "supported_parameters": []
+                        }]
+                    }))
+                } else {
+                    Json(json!({"data": []}))
+                }
+            }),
+        );
+    let (base, _handle) = common::spawn(app).await;
+    format!("{base}/v1")
+}
+
+#[tokio::test]
+async fn init_and_doctor_report_an_available_apple_bridge_without_credentials() {
+    let home = unique_home("apple-available");
+    let (mut env, _runner) = setup_env(&home);
+    let apple = fake_apple_bridge(true).await;
+    env.base_urls.insert("apple".to_owned(), apple.clone());
+    let options = InitOptions {
+        yes: true,
+        dry_run: true,
+        no_service: true,
+        no_probe: true,
+        print_config: true,
+        providers: vec!["apple".to_owned()],
+        allow_paid: false,
+        force: false,
+        config_path: None,
+    };
+    let outcome = run_init(&env, &options).await.expect("init");
+    let verified = outcome
+        .verified
+        .iter()
+        .find(|provider| provider.detected.id == "apple")
+        .expect("apple provider");
+    assert!(verified.failure.is_none(), "{:?}", verified.failure);
+    assert_eq!(verified.auth_note.as_deref(), Some("available"));
+    assert_eq!(verified.models, 1);
+
+    let config = lanemux::setup::render_config(&outcome.verified, false);
+    assert!(config.contains("[providers.apple]"), "{config}");
+    assert!(
+        config.contains(&format!("base_url = \"{apple}\"")),
+        "{config}"
+    );
+    assert!(config.contains("auth = { type = \"none\" }"), "{config}");
+
+    std::fs::create_dir_all(env.config_path.parent().expect("parent")).expect("config dir");
+    std::fs::write(&env.config_path, config).expect("config");
+    lanemux::store::Database::open(&env.db_path()).expect("db");
+    let report = run_doctor(&env).await.expect("doctor");
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("apple: available")),
+        "{:?}",
+        report.lines
+    );
+}
+
+#[tokio::test]
+async fn init_and_doctor_report_unavailable_apple_with_its_reason() {
+    let home = unique_home("apple-unavailable");
+    let (mut env, _runner) = setup_env(&home);
+    let apple = fake_apple_bridge(false).await;
+    env.base_urls.insert("apple".to_owned(), apple.clone());
+
+    let options = InitOptions {
+        yes: true,
+        dry_run: true,
+        no_service: true,
+        no_probe: true,
+        print_config: true,
+        providers: vec!["apple".to_owned()],
+        allow_paid: false,
+        force: false,
+        config_path: None,
+    };
+    let outcome = run_init(&env, &options).await.expect("init");
+    let verified = outcome
+        .verified
+        .iter()
+        .find(|provider| provider.detected.id == "apple")
+        .expect("apple provider");
+    let failure = verified.failure.as_ref().expect("unavailable");
+    assert_eq!(failure.kind(), "unavailable");
+    assert!(
+        failure.message().contains("appleIntelligenceNotEnabled"),
+        "{}",
+        failure.message()
+    );
+
+    let config = format!(
+        r#"
+[providers.apple]
+base_url = "{apple}"
+auth = {{ type = "none" }}
+free = {{ kind = "all" }}
+"#
+    );
+    std::fs::create_dir_all(env.config_path.parent().expect("parent")).expect("config dir");
+    std::fs::create_dir_all(env.config_path.parent().expect("parent")).expect("config dir");
+    std::fs::write(&env.config_path, config).expect("config");
+    lanemux::store::Database::open(&env.db_path()).expect("db");
+    let report = run_doctor(&env).await.expect("doctor");
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("apple: unavailable")),
+        "{:?}",
+        report.lines
+    );
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("appleIntelligenceNotEnabled")),
+        "{:?}",
+        report.lines
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apple_service_install_writes_a_keepalive_launchagent() {
+    let home = unique_home("apple-service");
+    let (env, runner) = setup_env(&home);
+    let helper = home.join(".local/bin/lanemux-apple");
+    std::fs::create_dir_all(helper.parent().expect("parent")).expect("helper dir");
+    std::fs::write(&helper, "#!/bin/sh\nexit 0\n").expect("helper");
+    let outcome = lanemux::setup::install_apple_service(&env, false, false);
+    let path = outcome.path.expect("plist path");
+    assert_eq!(
+        path,
+        home.join("Library/LaunchAgents/dev.lanemux.apple.plist")
+    );
+    let text = std::fs::read_to_string(&path).expect("plist");
+    assert!(
+        text.contains("<string>dev.lanemux.apple</string>"),
+        "{text}"
+    );
+    assert!(text.contains("<key>KeepAlive</key><true/>"), "{text}");
+    assert!(text.contains(&helper.display().to_string()), "{text}");
+    assert!(
+        runner.calls.lock().expect("calls").is_empty(),
+        "commands disabled"
+    );
+}
+
+#[test]
+fn providers_add_apple_writes_a_credential_free_provider() {
+    let home = unique_home("providers-add-apple");
+    let path = home.join("lanemux.toml");
+    assert!(lanemux::setup::add_provider_preset(&path, "apple").expect("add"));
+    assert!(!lanemux::setup::add_provider_preset(&path, "apple").expect("idempotent"));
+    let text = std::fs::read_to_string(&path).expect("config");
+    assert!(text.contains("[providers.apple]"), "{text}");
+    assert!(text.contains("preset = \"apple\""), "{text}");
+    assert!(!text.contains("key"), "{text}");
+    let config = Config::parse(&text).expect("config parses");
+    let apple = config
+        .providers
+        .iter()
+        .find(|provider| provider.id == "apple")
+        .expect("apple provider");
+    assert!(matches!(apple.auth, AuthStrategy::None));
+}

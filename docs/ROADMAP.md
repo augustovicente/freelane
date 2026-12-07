@@ -59,7 +59,7 @@ Mode config and resolution, normalizer, eligibility, the three objectives, stick
 
 ## M4 — Apple Intelligence bridge (`1–2 days`)
 
-Swift `FoundationModels` executable, stdio transport, availability reporting, semaphore of 1, supervised by the Rust process.
+Swift `FoundationModels` executable, OpenAI HTTP on loopback, availability reporting, serialized sessions, installed as its own LaunchAgent.
 
 **Done means:**
 - With every remote key revoked, a short daily-task prompt still succeeds via `X-Lanemux-Degraded: on-device`.

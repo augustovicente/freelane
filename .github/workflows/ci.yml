@@ -31,3 +31,15 @@ jobs:
 
       - name: cargo test
         run: cargo test --all-targets
+
+  apple:
+    name: swift build and test
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: swift build
+        run: swift build -c release --package-path apple
+
+      - name: swift test
+        run: swift test --package-path apple

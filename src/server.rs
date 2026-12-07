@@ -232,7 +232,7 @@ pub async fn bootstrap_with(
 pub fn build_provider(spec: ProviderSpec, client: reqwest::Client) -> Arc<dyn Provider> {
     if spec.is_local_transport() {
         let reason = if spec.id == "apple" {
-            "Apple Intelligence bridge is not available yet (M4); provider reports unavailable"
+            "Apple Intelligence now speaks HTTP on loopback; update the apple preset"
         } else {
             "stdio providers are not implemented yet; use an http(s) base_url"
         };

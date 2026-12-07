@@ -105,12 +105,12 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "apple",
-        base_url: "stdio://lanemux-apple",
+        base_url: "http://127.0.0.1:8790/v1",
         auth: PresetAuth::None,
         free: PresetFree::All,
         pricing: PricePreference::AllFree,
         limits: NO_LIMITS,
-        notes: "on-device, ~4k context, last resort; bridge arrives in M4",
+        notes: "on-device floor: 3800-token context, no tools, no vision; needs lanemux-apple",
     },
     Preset {
         name: "groq",
