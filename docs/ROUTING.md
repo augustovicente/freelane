@@ -33,11 +33,12 @@ max_price        = { input = 0.50, output = 1.50 }   # USD per Mtok
 max_request_cost = 0.02                              # worst case, USD
 monthly_budget   = 10.0
 min_quality      = 0.55
+unknown_quality  = "allow"                           # allow | strict
 objective        = "cost"                            # quality | cost | value
 on_budget_end    = "degrade"                          # degrade | fail
 ```
 
-`min_quality` is what separates "cheap" from "false economy". A $0.10/Mtok model that cannot emit a valid tool call costs more than a $0.30 one that can.
+`min_quality` is what separates "cheap" from "false economy". A $0.10/Mtok model that cannot emit a valid tool call costs more than a $0.30 one that can. It only applies to models with quality **evidence**. `unknown_quality = "allow"` (the default) admits a model with no evidence under a confidence penalty; `"strict"` restores the old behaviour and excludes it. A model is not unknown just because its family is unfamiliar: a reported parameter count is evidence, and a context window is a weak seed (still `unproven`, still excluded by `strict`).
 
 ### Compression
 
@@ -158,10 +159,27 @@ scarcity    = remaining/limit of the tightest window × window weight
 `scarcity` is separate from `headroom` because a 200/month pool and a 100/day
 pool are not equally cheap to spend at the same remaining fraction. Window
 weights are monthly `0.6`, daily `0.8`, minute `0.95`, unbounded `1.0`. Below
-20% remaining the term is quartered, so an almost-empty pool is strongly
-unattractive without becoming impossible: `scarcity_factor = 1 − weight·(1 −
-scarcity)`, with `scarcity_weight` default `0.10`. Set `[router] scarcity =
-"off"` to ignore it entirely.
+20% remaining the state term is quartered. The router then applies a quadratic
+curve with a knee at `scarcity = 0.60` (the monthly full-pool term):
+
+```
+shortfall         = max(0, 0.60 − scarcity) / 0.60
+scarcity_factor   = 1 − scarcity_weight · shortfall²
+```
+
+`scarcity_weight` defaults to `0.90`. The calibration that matters:
+
+| Monthly pool remaining | state `scarcity` | factor | effect |
+| --- | --- | --- | --- |
+| 95% | 0.57 | 0.998 | quality still wins a close contest |
+| 55% | 0.33 | 0.818 | loses to an unbounded pool of comparable quality |
+| 30% | 0.18 | 0.559 | loses even to a model one quality band lower |
+| exhausted | 0.00 | 0.100 | strongly discouraged, not forbidden |
+
+A genuinely hard request (the numeric heuristic fired and a reasoning-capable
+endpoint is eligible) keeps an escape hatch: its factor is floored at `0.98`,
+and the decision says `why=scarcity-escape`. Set `[router] scarcity = "off"`
+to ignore the term entirely.
 
 Ties break on: cheaper, then more headroom, then fewer recent switches (last 5 minutes), then id. Scores within 1e-12 count as tied, so deterministic output is a debugging feature rather than a float accident.
 
@@ -178,7 +196,13 @@ Quality is a property of the model **family**, shipped with the code and overrid
 | kimi | 0.87 | | mistral | 0.75 |
 | grok | 0.86 | | gemma | 0.72 |
 
-An unknown family scores `quality.default` (0.55) and logs one warning per family. Quality never moves with traffic; reliability, latency and headroom do. `mistral` also covers `mixtral`/`codestral`, and `gpt` covers the `o1`/`o3`/`o4` families.
+An unknown family used to score `quality.default` (0.55) — exactly `low`'s floor — which made every uncatalogued OpenRouter and Zen free model ineligible. M12 keeps the number as a placeholder but changes what it means:
+
+- **Unknown is not average.** `QualityScore::known` is false, the score is multiplied by `UNKNOWN_QUALITY_CONFIDENCE` (0.85), and the mode's `unknown_quality` policy decides eligibility. `allow` admits it; `strict` excludes it.
+- **Metadata seeds a score.** When the id reports parameters (`550b`, `1.7b`, `8x7b`) the derived score is `0.40 + 0.15·log10(params)`, plus at most `0.05` for a large context. A 550B model and a 1.7B model no longer collapse onto 0.55. A context window alone is only a weak seed and stays `unproven`.
+- **The curated table wins.** An explicit model or family entry is always used before a derived value.
+
+Quality never moves with traffic; reliability, latency and headroom do. `mistral` also covers `mixtral`/`codestral`, and `gpt` covers the `o1`/`o3`/`o4` families.
 
 Family alone cannot distinguish five `gpt*` variants, so three deterministic refinements apply on top:
 
@@ -188,18 +212,42 @@ Family alone cannot distinguish five `gpt*` variants, so three deterministic ref
 
 ## 3a. Numeric requests
 
-`[router] numeric_heuristic = true` (default) fires conservatively, only when at
-least two of these appear in user content: percentages, comparison words
-(`cheaper`, `per`, `versus`, `ratio`, `rank`, …), numbers with units, table-ish
-lines, arithmetic expressions. It then prefers a model tagged `reasoning` or in
-the top quality band (≥ 0.90), penalises the rest, and removes `*-search*`
-variants when a non-search model remains. It is a preference, not a gate: a
-search-only pool still answers with `why=numeric-heuristic,fallback`.
+`[router] numeric_heuristic = true` (default) fires on **arithmetic intent**,
+not on digits being present. It triggers on cues such as `cheaper`, `cheapest`,
+`ratio`, `versus`/`vs`, `divide`, `times more`, `how many times`, `cost per`,
+`per 1,000`, `return on investment`/`ROI`, `percent`, or an explicit expression
+(`12*100 = 1200`). A comparison of two quantities with units also triggers.
+Bare quantities do not: `5.4 million records`, `8.9k tier 1` and `launched in
+2019` are prose.
+
+When it fires, the router prefers a model tagged `reasoning` or in the top
+quality band (≥ 0.90), penalises the rest, and removes `*-search*` variants when
+a non-search model remains. It is a preference, not a gate: a search-only pool
+still answers. If no reasoning-capable endpoint is available inside the mode,
+the decision carries `why=…,no-reasoning-capable` and the response carries:
+
+```
+X-Lanemux-Warning: arithmetic-request-served-by-non-reasoning-model
+```
+
+That header is the honest part: the router can choose the best available
+endpoint, but it cannot make a weak model do arithmetic correctly. A high score
+on a mathematically hard prompt means "best available", not "correct".
+
+## 3c. What the score means
+
+The decision score ranks **endpoint suitability for this request under this
+mode** — price, health, quality evidence, scarcity, affinity. It is not an
+estimate of expected answer quality, and it is not a confidence that the answer
+will be right. A model can win because it is the only eligible endpoint, because
+the good quota is exhausted, or because every other candidate is below a cost
+ceiling. Read `why` and `degraded` before reading the number as a quality claim.
 
 Every scored decision records the full breakdown in `/_system/decisions`:
-`quality`, `quality_base`, `quality_recency`, `role`, `cost_score`,
-`reliability`, `latency`, `headroom`, `scarcity`, `affinity`, the final score and
-the weights applied.
+`quality`, `quality_base`, `quality_recency`, `quality_evidence`,
+`quality_known`, `quality_confidence`, `role`, `cost_score`, `reliability`,
+`latency`, `headroom`, `scarcity`, `affinity`, the final score and the weights
+applied.
 
 ## 3b. Response normalisation
 

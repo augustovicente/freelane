@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Reachable low mode: `low`'s quality floor now applies only to models with
+  quality evidence. A reported parameter count derives a score (`550b` and
+  `1.7b` no longer both score 0.55), a context window is a weak seed, and a
+  model with neither is admitted under `unknown_quality = "allow"` with a
+  confidence penalty. `unknown_quality = "strict"` restores the old exclusion.
+  Scarcity is calibrated so a monthly pool at 57% remaining loses a close
+  decision to an unbounded free pool, with a `scarcity-escape` for hard numeric
+  requests. The numeric heuristic now fires on arithmetic intent rather than
+  digits, and a numeric request served without a reasoning-capable model emits
+  `X-Lanemux-Warning: arithmetic-request-served-by-non-reasoning-model`.
 - Scoring truth: quality now has `[quality.models]` overrides, snapshot
   recency and `search`/`reasoning` role tags, so five variants of one family no
   longer collapse to one score. The cost objective carries a small quality

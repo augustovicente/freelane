@@ -778,3 +778,51 @@ async fn wrapper_tags_are_stripped_from_streams_split_across_chunks() {
     assert!(text.contains("the settled answer"), "{text}");
     assert!(text.contains("\"usage\""), "{text}");
 }
+
+/// M12: a numeric request served by a non-reasoning model says so in the
+/// response header, not only in the decision log.
+#[tokio::test]
+async fn a_numeric_request_without_a_reasoning_model_emits_a_warning_header() {
+    let upstream = models_router(vec![model("plain-chat", 131_072, true, true)])
+        .route("/v1/chat/completions", post(fixed_chat));
+    let (upstream_base, _upstream) = spawn(upstream).await;
+    let (proxy, _proxy, _state) = start_proxy(&config_for(
+        "acme",
+        &format!("{upstream_base}/v1"),
+        r#"{ kind = "all" }"#,
+    ))
+    .await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{proxy}/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "model": "free",
+            "messages": [{
+                "role": "user",
+                "content": "Compare 12 USD per 100 contacts versus 15 USD per 90 contacts. Which is cheaper?"
+            }],
+            "stream": false
+        }))
+        .send()
+        .await
+        .expect("proxy request");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-lanemux-warning")
+            .and_then(|value| value.to_str().ok()),
+        Some("arithmetic-request-served-by-non-reasoning-model")
+    );
+    let decision = response
+        .headers()
+        .get("x-lanemux-decision")
+        .and_then(|value| value.to_str().ok())
+        .expect("decision header");
+    assert!(
+        decision.contains("numeric-heuristic,no-reasoning-capable"),
+        "{decision}"
+    );
+}
