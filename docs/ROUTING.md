@@ -141,7 +141,7 @@ When the ideal is unavailable, relax in order, and say so:
 | --- | --- | --- |
 | 1 | exact mode and class | — |
 | 2 | drop `vision`, answer in text | `degraded=vision` |
-| 3 | drop `tools` — **only if** no `tool_calls`/`tool` messages in history | `degraded=tools` |
+| 3 | drop `tools` — **only if** the request did not ask for them and no `tool_calls`/`tool` messages are in history | `degraded=tools` |
 | 4 | mode budget exhausted → next cheaper mode | `mode=low->free degraded=budget` |
 | 5 | on-device, if text-only and it fits ~3.8k | `degraded=on-device` |
 | 6 | `503` + `Retry-After` = soonest quota reset, body listing every excluded endpoint and why | — |

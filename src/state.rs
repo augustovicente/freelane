@@ -1018,6 +1018,10 @@ impl RuntimeState {
         self.writer.send(WriteOp::Request(record));
     }
 
+    pub fn record_evidence(&self, record: crate::store::EvidenceRecord) {
+        self.writer.send(WriteOp::Evidence(record));
+    }
+
     pub fn persist_endpoints(&self, records: Vec<EndpointRecord>) {
         self.writer.send(WriteOp::Endpoints(records));
     }

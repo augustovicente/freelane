@@ -80,6 +80,7 @@ free = {{ kind = "all" }}
         .env("LANEMUX_KEY", "serve-test-key")
         .env("RUST_LOG", "warn")
         .env("LANEMUX_MODELS_DEV", "off")
+        .env("LANEMUX_ADMISSION", "off")
         .env(
             "LANEMUX_STATE_DIR",
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))

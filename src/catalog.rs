@@ -13,6 +13,32 @@ use crate::pricing::{PriceBook, ResolvedPrice};
 use crate::provider::Provider;
 use crate::spec::FreeRule;
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AdmissionStatus {
+    #[default]
+    Pending,
+    Passed,
+    Failed(String),
+}
+
+impl AdmissionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Passed => "passed",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ObservedCaps {
+    pub smoke: bool,
+    pub tools: bool,
+    pub json_schema: bool,
+    pub context: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     /// Index into `Catalog::providers`, preserving config order.
@@ -22,6 +48,10 @@ pub struct Endpoint {
     pub free: bool,
     /// The price that admission and spend actually use, with provenance.
     pub price: Option<ResolvedPrice>,
+    /// Admission gate state. M4 refuses to route models that have not passed
+    /// smoke (and, for tools/json routes, the matching probe).
+    pub admission: AdmissionStatus,
+    pub observed: Option<ObservedCaps>,
 }
 
 impl Endpoint {
@@ -220,6 +250,53 @@ pub async fn sync(
     assemble(providers, data, prices)
 }
 
+/// Overlay admission evidence onto a freshly built catalog. With admission
+/// disabled (tests and `--no-probe` smoke), every endpoint is marked passed
+/// and declared caps are kept.
+pub fn apply_evidence(catalog: &mut Catalog, evidence: &crate::admission::Evidence, enforce: bool) {
+    for endpoint in &mut catalog.endpoints {
+        if !enforce {
+            endpoint.admission = AdmissionStatus::Passed;
+            endpoint.observed = None;
+            continue;
+        }
+        let version = crate::admission::model_version(&endpoint.model);
+        let Some(probes) = evidence.get(&endpoint.provider_id, &endpoint.model.id, &version) else {
+            endpoint.admission = AdmissionStatus::Pending;
+            endpoint.observed = None;
+            continue;
+        };
+        let smoke = probes.smoke_passed();
+        if !smoke {
+            endpoint.admission = AdmissionStatus::Failed(
+                probes
+                    .smoke
+                    .as_ref()
+                    .and_then(|probe| probe.detail.clone())
+                    .unwrap_or_else(|| "smoke probe failed".to_owned()),
+            );
+            endpoint.observed = Some(probes.observed());
+            continue;
+        }
+        endpoint.admission = AdmissionStatus::Passed;
+        endpoint.observed = Some(probes.observed());
+        endpoint.model.capabilities.tools = probes.tools_passed();
+        endpoint.model.capabilities.json_schema = probes.json_passed();
+        // Vision is not probed; keep the declared value. A failed context probe
+        // means the advertised window is overstated, so the conservative 32k
+        // floor is used until the model proves otherwise.
+        if !probes.context_passed() {
+            let floor = 32_768;
+            endpoint.model.context_length = Some(
+                endpoint
+                    .model
+                    .context_length
+                    .map_or(floor, |declared| declared.min(floor)),
+            );
+        }
+    }
+}
+
 fn assemble(
     providers: &[Arc<dyn Provider>],
     data: Vec<ProviderData>,
@@ -255,6 +332,8 @@ fn assemble(
                 model: resolved_model,
                 free,
                 price,
+                admission: AdmissionStatus::Pending,
+                observed: None,
             });
         }
 
@@ -377,6 +456,8 @@ mod tests {
             },
             free: true,
             price: None,
+            admission: AdmissionStatus::Pending,
+            observed: None,
         };
         let _ = PriceSource::Provider;
         assert!(endpoint.pricing().is_none());

@@ -1,0 +1,2185 @@
+//! `lanemux init`, `doctor` and `admit`.
+//!
+//! Setup is a reconciler, not a generator: every source is read-only, every
+//! credential is displayed masked, and every write is compared first. The
+//! whole module is injectable (home, env, commands, HTTP, clock) so the test
+//! suite can exercise the owner's machine shape without touching it.
+
+use std::collections::HashMap;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use futures_util::future::join_all;
+use serde_json::{Value, json};
+use tokio::time::timeout;
+
+use crate::admission::{AdmissionOptions, Evidence};
+use crate::catalog;
+use crate::clock::{Clock, SystemClock};
+use crate::config::Config;
+use crate::pricing::{PriceBook, PricePreference};
+use crate::provider::{ChatRequest, HttpProvider, Provider, UnavailableProvider, UpstreamError};
+use crate::router::{OpenState, Router};
+use crate::secret::Secret;
+use crate::spec::{AuthStrategy, FreeRule, Limits, ProviderSpec};
+use crate::store;
+
+pub const DEFAULT_CONFIG_RELATIVE: &str = ".config/lanemux/lanemux.toml";
+pub const KEYCHAIN_PREFIX: &str = "lanemux/";
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(8);
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(1_200);
+
+#[derive(Debug, Clone)]
+pub struct CommandOutput {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CommandOutput {
+    pub fn success(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// All external processes go through this seam. Tests record calls instead of
+/// running `gh`, `security`, `launchctl` or `systemctl`.
+pub trait CommandRunner: Send + Sync {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&str>,
+    ) -> Result<CommandOutput, String>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProcessRunner;
+
+impl CommandRunner for ProcessRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&str>,
+    ) -> Result<CommandOutput, String> {
+        let mut command = Command::new(program);
+        command.args(args);
+        if stdin.is_some() {
+            command.stdin(std::process::Stdio::piped());
+        }
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        if let Some(input) = stdin {
+            use std::io::Write;
+            if let Some(mut pipe) = child.stdin.take() {
+                let _ = pipe.write_all(input.as_bytes());
+            }
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| error.to_string())?;
+        Ok(CommandOutput {
+            status: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct SetupEnv {
+    pub home: PathBuf,
+    pub env: HashMap<String, String>,
+    pub runner: Arc<dyn CommandRunner>,
+    pub client: reqwest::Client,
+    pub clock: Arc<dyn Clock>,
+    /// Provider base URL overrides, primarily for tests.
+    pub base_urls: HashMap<String, String>,
+    /// Local runtime base URLs (`/v1`), primarily for tests.
+    pub local_urls: HashMap<String, String>,
+    /// Run `gh`, `security`, `launchctl`, `systemctl`. False in tests.
+    pub commands_enabled: bool,
+    pub interactive: bool,
+    pub lanemux_bin: PathBuf,
+    pub config_path: PathBuf,
+    pub state_dir: PathBuf,
+}
+
+impl SetupEnv {
+    pub fn production() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let env = std::env::vars().collect::<HashMap<_, _>>();
+        let config_path = std::env::var_os("LANEMUX_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(DEFAULT_CONFIG_RELATIVE));
+        let state_dir = store::state_dir();
+        let lanemux_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lanemux"));
+        Self {
+            home,
+            env,
+            runner: Arc::new(ProcessRunner),
+            client: crate::provider::build_client().expect("building the setup HTTP client"),
+            clock: Arc::new(SystemClock),
+            base_urls: HashMap::new(),
+            local_urls: default_local_urls(),
+            commands_enabled: true,
+            interactive: std::io::stdin().is_terminal(),
+            lanemux_bin,
+            config_path,
+            state_dir,
+        }
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.state_dir.join("lanemux.db")
+    }
+
+    fn env_value(&self, name: &str) -> Option<&str> {
+        self.env
+            .get(name)
+            .map(String::as_str)
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    fn command(&self, program: &str, args: &[String]) -> Result<CommandOutput, String> {
+        if !self.commands_enabled {
+            return Ok(CommandOutput {
+                status: 1,
+                stdout: String::new(),
+                stderr: "commands disabled".to_owned(),
+            });
+        }
+        self.runner.run(program, args, None)
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    fn command_with_stdin(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: &str,
+    ) -> Result<CommandOutput, String> {
+        if !self.commands_enabled {
+            return Ok(CommandOutput {
+                status: 1,
+                stdout: String::new(),
+                stderr: "commands disabled".to_owned(),
+            });
+        }
+        self.runner.run(program, args, Some(stdin))
+    }
+}
+
+fn default_local_urls() -> HashMap<String, String> {
+    [
+        ("ollama", "http://127.0.0.1:11434/v1"),
+        ("lmstudio", "http://127.0.0.1:1234/v1"),
+        ("vllm", "http://127.0.0.1:8000/v1"),
+        ("llamacpp", "http://127.0.0.1:8080/v1"),
+    ]
+    .into_iter()
+    .map(|(name, url)| (name.to_owned(), url.to_owned()))
+    .collect()
+}
+
+// ---- detection ----------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedAuth {
+    Bearer,
+    GitHubCopilot,
+    None,
+}
+
+#[derive(Clone)]
+pub struct DetectedProvider {
+    pub id: String,
+    pub base_url: String,
+    pub source: String,
+    pub auth: DetectedAuth,
+    pub secret: Option<Secret>,
+    pub free: FreeRule,
+    pub limits: Limits,
+    pub pricing: PricePreference,
+    pub preset: Option<String>,
+}
+
+impl std::fmt::Debug for DetectedProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DetectedProvider")
+            .field("id", &self.id)
+            .field("base_url", &self.base_url)
+            .field("source", &self.source)
+            .field("auth", &self.auth)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("free", &self.free)
+            .field("limits", &self.limits)
+            .field("pricing", &self.pricing)
+            .field("preset", &self.preset)
+            .finish()
+    }
+}
+
+impl DetectedProvider {
+    pub fn masked_key(&self) -> Option<String> {
+        self.secret.as_ref().map(|secret| mask_key(secret.expose()))
+    }
+}
+
+/// Always show only the last four characters, and never the whole value.
+pub fn mask_key(value: &str) -> String {
+    let trimmed = value.trim();
+    let characters = trimmed.chars().collect::<Vec<_>>();
+    if characters.len() <= 4 {
+        "****".to_owned()
+    } else {
+        let tail = characters[characters.len() - 4..]
+            .iter()
+            .collect::<String>();
+        format!("…{tail}")
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct DetectReport {
+    pub providers: Vec<DetectedProvider>,
+    pub notes: Vec<String>,
+}
+
+pub async fn detect(env: &SetupEnv, filter: &[String]) -> DetectReport {
+    let mut report = DetectReport::default();
+    let opencode_urls = read_opencode_providers(env, &mut report.notes);
+
+    report
+        .providers
+        .extend(detect_auth_store(env, &mut report.notes));
+    for provider in detect_env(env, &mut report.notes) {
+        report
+            .providers
+            .retain(|existing| existing.id != provider.id);
+        report.providers.push(provider);
+    }
+    for provider in detect_local(env).await {
+        report
+            .providers
+            .retain(|existing| existing.id != provider.id);
+        report.providers.push(provider);
+    }
+    if let Some(provider) = detect_copilot(env) {
+        report
+            .providers
+            .retain(|existing| existing.id != provider.id);
+        report.providers.push(provider);
+    }
+    if let Some(provider) = detect_apple(env) {
+        report
+            .providers
+            .retain(|existing| existing.id != provider.id);
+        report.providers.push(provider);
+    }
+
+    for provider in &mut report.providers {
+        if let Some(url) = opencode_urls.get(&provider.id) {
+            provider.base_url = url.clone();
+        }
+        if let Some(url) = env.base_urls.get(&provider.id) {
+            provider.base_url = url.clone();
+        }
+    }
+
+    if !filter.is_empty() {
+        report
+            .providers
+            .retain(|provider| filter.iter().any(|id| id == &provider.id));
+    }
+    report
+        .providers
+        .sort_by(|left, right| left.id.cmp(&right.id));
+    report
+}
+
+fn detect_auth_store(env: &SetupEnv, notes: &mut Vec<String>) -> Vec<DetectedProvider> {
+    let path = env.home.join(".local/share/opencode/auth.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            notes.push(format!("could not parse {}: {error}", path.display()));
+            return Vec::new();
+        }
+    };
+    let Some(entries) = value.as_object() else {
+        return Vec::new();
+    };
+    let mut providers = Vec::new();
+    for (raw_id, entry) in entries {
+        let id = if raw_id == "github-copilot" {
+            "copilot"
+        } else {
+            raw_id.as_str()
+        };
+        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("api");
+        let key = match kind {
+            "oauth" => entry.get("access").and_then(Value::as_str),
+            _ => entry.get("key").and_then(Value::as_str),
+        };
+        let Some(key) = key.filter(|key| !key.trim().is_empty()) else {
+            notes.push(format!("{id}: {kind} entry has no usable token"));
+            continue;
+        };
+        let Some(preset) = preset_for(id) else {
+            notes.push(format!("{id}: detected in OpenCode but has no preset"));
+            continue;
+        };
+        providers.push(DetectedProvider {
+            id: id.to_owned(),
+            base_url: preset.base_url.to_owned(),
+            source: format!("{} ({kind})", path.display()),
+            auth: if matches!(preset.auth, crate::presets::PresetAuth::GitHubCopilot) {
+                DetectedAuth::GitHubCopilot
+            } else {
+                DetectedAuth::Bearer
+            },
+            secret: Some(Secret::new(key.trim())),
+            free: free_rule(preset),
+            limits: limits(preset),
+            pricing: preset.pricing,
+            preset: Some(preset.name.to_owned()),
+        });
+    }
+    providers
+}
+
+fn detect_env(env: &SetupEnv, notes: &mut Vec<String>) -> Vec<DetectedProvider> {
+    const ENV_PROVIDERS: &[(&str, &str)] = &[
+        ("openrouter", "OPENROUTER_API_KEY"),
+        ("groq", "GROQ_API_KEY"),
+        ("cerebras", "CEREBRAS_API_KEY"),
+        ("together", "TOGETHER_API_KEY"),
+        ("mistral", "MISTRAL_API_KEY"),
+        ("deepseek", "DEEPSEEK_API_KEY"),
+        ("gemini", "GEMINI_API_KEY"),
+        ("openai", "OPENAI_API_KEY"),
+    ];
+    let mut providers = Vec::new();
+    for (id, variable) in ENV_PROVIDERS {
+        let Some(value) = env.env_value(variable) else {
+            continue;
+        };
+        if let Some(preset) = preset_for(id) {
+            providers.push(DetectedProvider {
+                id: (*id).to_owned(),
+                base_url: preset.base_url.to_owned(),
+                source: format!("env:{variable}"),
+                auth: DetectedAuth::Bearer,
+                secret: Some(Secret::new(value)),
+                free: free_rule(preset),
+                limits: limits(preset),
+                pricing: preset.pricing,
+                preset: Some(preset.name.to_owned()),
+            });
+        } else if *id == "openai" {
+            providers.push(DetectedProvider {
+                id: "openai".to_owned(),
+                base_url: "https://api.openai.com/v1".to_owned(),
+                source: format!("env:{variable}"),
+                auth: DetectedAuth::Bearer,
+                secret: Some(Secret::new(value)),
+                free: FreeRule::None,
+                limits: Limits::default(),
+                pricing: PricePreference::Provider,
+                preset: None,
+            });
+        }
+    }
+    if env.env_value("ANTHROPIC_API_KEY").is_some() {
+        notes.push(
+            "ANTHROPIC_API_KEY found, skipped: the native Anthropic API is not \
+             OpenAI-compatible"
+                .to_owned(),
+        );
+    }
+    providers
+}
+
+async fn detect_local(env: &SetupEnv) -> Vec<DetectedProvider> {
+    let mut providers = Vec::new();
+    let ollama = env
+        .local_urls
+        .get("ollama")
+        .cloned()
+        .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_owned());
+    let tags = ollama.trim_end_matches("/v1").to_owned() + "/api/tags";
+    if probe_url(env, &tags).await {
+        if let Some(preset) = preset_for("ollama") {
+            providers.push(local_provider(env, "ollama", preset, &ollama));
+        }
+    }
+    for id in ["lmstudio", "vllm", "llamacpp"] {
+        let Some(base) = env.local_urls.get(id).cloned() else {
+            continue;
+        };
+        if probe_url(env, &format!("{}/models", base.trim_end_matches('/'))).await {
+            if let Some(preset) = preset_for(id) {
+                providers.push(local_provider(env, id, preset, &base));
+            }
+        }
+    }
+    providers
+}
+
+fn local_provider(
+    _env: &SetupEnv,
+    id: &str,
+    preset: &'static crate::presets::Preset,
+    base_url: &str,
+) -> DetectedProvider {
+    DetectedProvider {
+        id: id.to_owned(),
+        base_url: base_url.to_owned(),
+        source: format!("local runtime at {base_url}"),
+        auth: DetectedAuth::None,
+        secret: None,
+        free: free_rule(preset),
+        limits: limits(preset),
+        pricing: preset.pricing,
+        preset: Some(preset.name.to_owned()),
+    }
+}
+
+fn detect_copilot(env: &SetupEnv) -> Option<DetectedProvider> {
+    let output = env
+        .command("gh", &["auth".to_owned(), "token".to_owned()])
+        .ok()?;
+    if !output.success() || output.stdout.trim().is_empty() {
+        return None;
+    }
+    let preset = preset_for("copilot")?;
+    Some(DetectedProvider {
+        id: "copilot".to_owned(),
+        base_url: preset.base_url.to_owned(),
+        source: "gh auth token".to_owned(),
+        auth: DetectedAuth::GitHubCopilot,
+        secret: Some(Secret::new(output.stdout.trim())),
+        free: free_rule(preset),
+        limits: limits(preset),
+        pricing: preset.pricing,
+        preset: Some(preset.name.to_owned()),
+    })
+}
+
+fn detect_apple(env: &SetupEnv) -> Option<DetectedProvider> {
+    let output = env.command("lanemux-apple", &["--probe".to_owned()]).ok()?;
+    if !output.success() {
+        return None;
+    }
+    let preset = preset_for("apple")?;
+    Some(DetectedProvider {
+        id: "apple".to_owned(),
+        base_url: preset.base_url.to_owned(),
+        source: "lanemux-apple --probe".to_owned(),
+        auth: DetectedAuth::None,
+        secret: None,
+        free: free_rule(preset),
+        limits: limits(preset),
+        pricing: preset.pricing,
+        preset: Some(preset.name.to_owned()),
+    })
+}
+
+async fn probe_url(env: &SetupEnv, url: &str) -> bool {
+    match timeout(LOCAL_PROBE_TIMEOUT, env.client.get(url).send()).await {
+        Ok(Ok(response)) => response.status().is_success(),
+        _ => false,
+    }
+}
+
+fn preset_for(id: &str) -> Option<&'static crate::presets::Preset> {
+    crate::presets::get(id)
+}
+
+fn free_rule(preset: &crate::presets::Preset) -> FreeRule {
+    match preset.free {
+        crate::presets::PresetFree::PricingZero => FreeRule::PricingZero,
+        crate::presets::PresetFree::All => FreeRule::All,
+        crate::presets::PresetFree::Allow(models) => {
+            FreeRule::Allow(models.iter().map(|model| (*model).to_owned()).collect())
+        }
+        crate::presets::PresetFree::None => FreeRule::None,
+    }
+}
+
+fn limits(preset: &crate::presets::Preset) -> Limits {
+    Limits {
+        rpm: preset.limits.rpm,
+        rpd: preset.limits.rpd,
+        monthly: preset.limits.monthly,
+        reset: None,
+        headers: Default::default(),
+    }
+}
+
+fn read_opencode_providers(env: &SetupEnv, notes: &mut Vec<String>) -> HashMap<String, String> {
+    let path = env.home.join(".config/opencode/opencode.jsonc");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => return HashMap::new(),
+    };
+    let value: Value = match serde_json::from_str(&strip_jsonc(&text)) {
+        Ok(value) => value,
+        Err(error) => {
+            notes.push(format!("could not parse {}: {error}", path.display()));
+            return HashMap::new();
+        }
+    };
+    let mut urls = HashMap::new();
+    let providers = value
+        .get("providers")
+        .and_then(Value::as_object)
+        .or_else(|| value.get("provider").and_then(Value::as_object));
+    if let Some(providers) = providers {
+        for (id, block) in providers {
+            let url = block
+                .get("baseURL")
+                .or_else(|| block.get("base_url"))
+                .or_else(|| {
+                    block
+                        .get("options")
+                        .and_then(|options| options.get("baseURL"))
+                })
+                .and_then(Value::as_str);
+            if let Some(url) = url {
+                urls.insert(id.clone(), url.to_owned());
+            }
+        }
+    }
+    urls
+}
+
+// ---- verify -------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum VerifyFailure {
+    Auth(String),
+    Quota(String),
+    NotFound(String),
+    Network(String),
+    Unsupported(String),
+}
+
+impl VerifyFailure {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Auth(_) => "401 auth",
+            Self::Quota(_) => "402 quota",
+            Self::NotFound(_) => "404 base URL",
+            Self::Network(_) => "network",
+            Self::Unsupported(_) => "unsupported",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Auth(message)
+            | Self::Quota(message)
+            | Self::NotFound(message)
+            | Self::Network(message)
+            | Self::Unsupported(message) => message,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedProvider {
+    pub detected: DetectedProvider,
+    pub base_url: String,
+    pub models: usize,
+    pub free_models: usize,
+    pub failure: Option<VerifyFailure>,
+}
+
+impl VerifiedProvider {
+    pub fn usable(&self, allow_paid: bool) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
+        self.free_models > 0 || allow_paid || self.detected.auth == DetectedAuth::None
+    }
+}
+
+pub async fn verify(detected: &[DetectedProvider]) -> Vec<VerifiedProvider> {
+    let client = crate::provider::build_client().expect("setup HTTP client");
+    verify_with_client(detected, client).await
+}
+
+async fn verify_with_client(
+    detected: &[DetectedProvider],
+    client: reqwest::Client,
+) -> Vec<VerifiedProvider> {
+    join_all(detected.iter().cloned().map(|detected| {
+        let client = client.clone();
+        async move { verify_one(detected, client).await }
+    }))
+    .await
+}
+
+async fn verify_one(detected: DetectedProvider, client: reqwest::Client) -> VerifiedProvider {
+    let mut verified = VerifiedProvider {
+        base_url: detected.base_url.clone(),
+        models: 0,
+        free_models: 0,
+        failure: None,
+        detected: detected.clone(),
+    };
+    if detected.auth == DetectedAuth::GitHubCopilot {
+        verified.failure = Some(VerifyFailure::Unsupported(
+            "GitHub Copilot token exchange is not implemented yet; \
+             `gh auth token` was detected but the provider is skipped"
+                .to_owned(),
+        ));
+        return verified;
+    }
+    if detected.base_url.starts_with("stdio://") {
+        verified.failure = Some(VerifyFailure::Unsupported(
+            "Apple Intelligence bridge is not available yet (M4b)".to_owned(),
+        ));
+        return verified;
+    }
+
+    let spec = ProviderSpec {
+        id: detected.id.clone(),
+        base_url: detected.base_url.clone(),
+        auth: match (&detected.auth, &detected.secret) {
+            (DetectedAuth::Bearer, Some(secret)) => AuthStrategy::Resolved(secret.clone()),
+            _ => AuthStrategy::None,
+        },
+        free: detected.free.clone(),
+        limits: detected.limits.clone(),
+        headers: Default::default(),
+        pricing: crate::spec::ProviderPricing {
+            preference: detected.pricing,
+            overrides: HashMap::new(),
+        },
+    };
+    let provider = HttpProvider::new(spec, client);
+    match timeout(VERIFY_TIMEOUT, provider.list_models()).await {
+        Ok(Ok(models)) => {
+            verified.models = models.len();
+            verified.free_models = models
+                .iter()
+                .filter(|model| detected.free.is_free(model))
+                .count();
+        }
+        Ok(Err(error)) => verified.failure = Some(classify_verify(error)),
+        Err(_) => {
+            verified.failure = Some(VerifyFailure::Network(format!(
+                "GET {}/models timed out after {}s",
+                detected.base_url,
+                VERIFY_TIMEOUT.as_secs()
+            )))
+        }
+    }
+    verified
+}
+
+fn classify_verify(error: UpstreamError) -> VerifyFailure {
+    match error {
+        UpstreamError::Auth { message } => VerifyFailure::Auth(message),
+        UpstreamError::Quota { message } => VerifyFailure::Quota(message),
+        UpstreamError::NotFound { message } => VerifyFailure::NotFound(message),
+        UpstreamError::Network { message } => VerifyFailure::Network(message),
+        other => VerifyFailure::Network(other.to_string()),
+    }
+}
+
+// ---- config rendering and writing --------------------------------------
+
+pub fn render_config(providers: &[VerifiedProvider], allow_paid: bool) -> String {
+    let mut out = String::new();
+    out.push_str("# Generated by `lanemux init`. Keys are references, never literals.\n");
+    if allow_paid {
+        out.push_str(
+            "# --allow-paid: paid providers are enabled. Spend is still capped by mode.\n",
+        );
+    }
+    out.push_str(
+        "\n[server]\nport = 8787\nbind = \"127.0.0.1\"\n\n\
+         [router]\nhedge_after_ms = 900\nmax_attempts = 3\nsticky_ttl_minutes = 30\n",
+    );
+    out.push_str(&format!(
+        "default_mode = \"{}\"\n",
+        if allow_paid { "low" } else { "free" }
+    ));
+    let mut sorted = providers
+        .iter()
+        .filter(|provider| provider.usable(allow_paid))
+        .collect::<Vec<_>>();
+    sorted.sort_by(|left, right| left.detected.id.cmp(&right.detected.id));
+    for provider in sorted {
+        let detected = &provider.detected;
+        out.push_str(&format!("\n[providers.{}]\n", detected.id));
+        out.push_str(&format!("base_url = \"{}\"\n", escape(&provider.base_url)));
+        match detected.auth {
+            DetectedAuth::Bearer => out.push_str(&format!(
+                "key = \"keychain:{}{}\"\n",
+                KEYCHAIN_PREFIX, detected.id
+            )),
+            DetectedAuth::GitHubCopilot => out.push_str(&format!(
+                "auth = {{ type = \"github_copilot\", token = \"keychain:{}{}\" }}\n",
+                KEYCHAIN_PREFIX, detected.id
+            )),
+            DetectedAuth::None => out.push_str("auth = { type = \"none\" }\n"),
+        }
+        out.push_str(&format!("free = {}\n", render_free(&detected.free)));
+        let limits = render_limits(&detected.limits);
+        if !limits.is_empty() {
+            out.push_str(&format!("limits = {{ {limits} }}\n"));
+        }
+        if detected.pricing == PricePreference::AllFree {
+            out.push_str("pricing = { source = \"all_free\" }\n");
+        }
+    }
+    out
+}
+
+fn render_free(free: &FreeRule) -> String {
+    match free {
+        FreeRule::PricingZero => "{ kind = \"pricing_zero\" }".to_owned(),
+        FreeRule::All => "{ kind = \"all\" }".to_owned(),
+        FreeRule::None => "{ kind = \"none\" }".to_owned(),
+        FreeRule::IdSuffix(value) => {
+            format!("{{ kind = \"id_suffix\", value = \"{}\" }}", escape(value))
+        }
+        FreeRule::Allow(models) => format!(
+            "{{ kind = \"allow\", models = [{}] }}",
+            models
+                .iter()
+                .map(|model| format!("\"{}\"", escape(model)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn render_limits(limits: &Limits) -> String {
+    let mut parts = Vec::new();
+    if let Some(rpm) = limits.rpm {
+        parts.push(format!("rpm = {rpm}"));
+    }
+    if let Some(rpd) = limits.rpd {
+        parts.push(format!("rpd = {rpd}"));
+    }
+    if let Some(monthly) = limits.monthly {
+        parts.push(format!("monthly = {monthly}"));
+    }
+    parts.join(", ")
+}
+
+fn escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn write_plain(path: &Path, contents: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, contents)?;
+    Ok(())
+}
+
+fn redact(secret: &Secret, text: &str) -> String {
+    if secret.expose().is_empty() {
+        return text.to_owned();
+    }
+    text.replace(secret.expose(), &mask_key(secret.expose()))
+}
+
+fn store_secret(env: &SetupEnv, provider: &DetectedProvider) -> Result<(), String> {
+    let Some(secret) = &provider.secret else {
+        return Ok(());
+    };
+    if !env.commands_enabled {
+        // Tests must never touch the real Keychain/Secret Service.
+        return Ok(());
+    }
+    let service = format!("{}{}", KEYCHAIN_PREFIX, provider.id);
+    #[cfg(target_os = "macos")]
+    {
+        let args = vec![
+            "add-generic-password".to_owned(),
+            "-s".to_owned(),
+            service,
+            "-a".to_owned(),
+            "lanemux".to_owned(),
+            "-w".to_owned(),
+            secret.expose().to_owned(),
+            "-U".to_owned(),
+        ];
+        let output = env.command("security", &args)?;
+        if !output.success() {
+            return Err(format!(
+                "security add-generic-password failed: {}",
+                redact(secret, &output.stderr)
+            ));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let args = vec![
+            "store".to_owned(),
+            "--label".to_owned(),
+            service.clone(),
+            "service".to_owned(),
+            service,
+            "account".to_owned(),
+            "lanemux".to_owned(),
+        ];
+        let output = env.command_with_stdin("secret-tool", &args, secret.expose())?;
+        if !output.success() {
+            return Err(format!(
+                "secret-tool store failed: {}",
+                redact(secret, &output.stderr)
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---- OpenCode wiring ----------------------------------------------------
+
+fn opencode_path(env: &SetupEnv) -> PathBuf {
+    env.home.join(".config/opencode/opencode.jsonc")
+}
+
+fn lanemux_client_block() -> Value {
+    json!({
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "lanemux",
+        "options": {
+            "baseURL": "http://127.0.0.1:8787/v1",
+            "apiKey": "{env:LANEMUX_KEY}"
+        },
+        "models": {
+            "auto": {"name": "auto"},
+            "free": {"name": "free"},
+            "low": {"name": "low"},
+            "best": {"name": "best"}
+        }
+    })
+}
+
+fn patched_opencode_value(mut value: Value) -> Value {
+    if !value.is_object() {
+        value = json!({});
+    }
+    let object = value.as_object_mut().expect("object");
+    let providers = object.entry("providers").or_insert_with(|| json!({}));
+    if !providers.is_object() {
+        *providers = json!({});
+    }
+    providers
+        .as_object_mut()
+        .expect("providers object")
+        .insert("lanemux".to_owned(), lanemux_client_block());
+    value
+}
+
+fn jsonc_diff(old: &str, new: &str) -> String {
+    let old_lines = old.lines().collect::<Vec<_>>();
+    let new_lines = new.lines().collect::<Vec<_>>();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < old_lines.len().max(new_lines.len()) {
+        let previous = old_lines.get(index);
+        let next = new_lines.get(index);
+        if previous != next {
+            if let Some(previous) = previous {
+                out.push_str(&format!("- {previous}\n"));
+            }
+            if let Some(next) = next {
+                out.push_str(&format!("+ {next}\n"));
+            }
+        }
+        index += 1;
+    }
+    out
+}
+
+// ---- service ------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ServiceOutcome {
+    pub path: Option<PathBuf>,
+    pub changed: bool,
+    pub started: bool,
+    pub note: String,
+}
+
+fn plist_path(env: &SetupEnv) -> PathBuf {
+    env.home
+        .join("Library/LaunchAgents/dev.lanemux.serve.plist")
+}
+
+fn systemd_path(env: &SetupEnv) -> PathBuf {
+    env.home.join(".config/systemd/user/lanemux.service")
+}
+
+fn render_plist(env: &SetupEnv) -> String {
+    let log_dir = env.home.join("Library/Logs/lanemux");
+    let bin = env.lanemux_bin.display();
+    let config = env.config_path.display();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.lanemux.serve</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{bin}</string>
+    <string>serve</string>
+    <string>--config</string>
+    <string>{config}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{}</string>
+  <key>StandardErrorPath</key><string>{}</string>
+</dict>
+</plist>
+"#,
+        log_dir.join("serve.log").display(),
+        log_dir.join("serve.err.log").display()
+    )
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn render_systemd(env: &SetupEnv) -> String {
+    format!(
+        "[Unit]\nDescription=lanemux gateway\n\n[Service]\nExecStart={} serve --config {}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
+        env.lanemux_bin.display(),
+        env.config_path.display()
+    )
+}
+
+pub fn install_service(env: &SetupEnv, no_service: bool, dry_run: bool) -> ServiceOutcome {
+    if no_service {
+        return ServiceOutcome {
+            path: None,
+            changed: false,
+            started: false,
+            note: "service skipped (--no-service)".to_owned(),
+        };
+    }
+    if dry_run {
+        return ServiceOutcome {
+            path: None,
+            changed: false,
+            started: false,
+            note: "service not installed (--dry-run)".to_owned(),
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = plist_path(env);
+        let contents = render_plist(env);
+        if std::fs::create_dir_all(env.home.join("Library/Logs/lanemux")).is_err() {
+            // Logs are a convenience; the service still works without them.
+        }
+        let changed = std::fs::read_to_string(&path)
+            .map(|existing| existing != contents)
+            .unwrap_or(true);
+        if changed {
+            if let Err(error) = write_plain(&path, &contents) {
+                return ServiceOutcome {
+                    path: Some(path),
+                    changed: false,
+                    started: false,
+                    note: format!("could not write plist: {error}"),
+                };
+            }
+        }
+        let mut started = false;
+        if changed && env.commands_enabled {
+            let args = vec![
+                "bootstrap".to_owned(),
+                format!("gui/{}", uid()),
+                path.display().to_string(),
+            ];
+            started = env
+                .command("launchctl", &args)
+                .map(|output| output.success())
+                .unwrap_or(false);
+        }
+        ServiceOutcome {
+            path: Some(path),
+            changed,
+            started,
+            note: if changed {
+                "launchd agent written".to_owned()
+            } else {
+                "launchd agent unchanged".to_owned()
+            },
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let path = systemd_path(env);
+        let contents = render_systemd(env);
+        let changed = std::fs::read_to_string(&path)
+            .map(|existing| existing != contents)
+            .unwrap_or(true);
+        if changed {
+            if let Err(error) = write_plain(&path, &contents) {
+                return ServiceOutcome {
+                    path: Some(path),
+                    changed: false,
+                    started: false,
+                    note: format!("could not write unit: {error}"),
+                };
+            }
+        }
+        let mut started = false;
+        if changed && env.commands_enabled {
+            let _ = env.command(
+                "systemctl",
+                &["--user".to_owned(), "daemon-reload".to_owned()],
+            );
+            started = env
+                .command(
+                    "systemctl",
+                    &[
+                        "--user".to_owned(),
+                        "enable".to_owned(),
+                        "--now".to_owned(),
+                        "lanemux.service".to_owned(),
+                    ],
+                )
+                .map(|output| output.success())
+                .unwrap_or(false);
+        }
+        ServiceOutcome {
+            path: Some(path),
+            changed,
+            started,
+            note: if changed {
+                "systemd unit written".to_owned()
+            } else {
+                "systemd unit unchanged".to_owned()
+            },
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn uid() -> u32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid is always safe and does not touch memory.
+        unsafe { libc_getuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn libc_getuid() -> u32 {
+    // Avoid a libc dependency for a single call.
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
+}
+
+pub fn uninstall_service(env: &SetupEnv) -> anyhow::Result<Option<PathBuf>> {
+    let path = if cfg!(target_os = "macos") {
+        plist_path(env)
+    } else {
+        systemd_path(env)
+    };
+    let existed = path.exists();
+    if existed {
+        let _ = std::fs::remove_file(&path);
+    }
+    if existed && env.commands_enabled {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = env.command(
+                "launchctl",
+                &[
+                    "bootout".to_owned(),
+                    format!("gui/{}", uid()),
+                    path.display().to_string(),
+                ],
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = env.command(
+                "systemctl",
+                &[
+                    "--user".to_owned(),
+                    "disable".to_owned(),
+                    "--now".to_owned(),
+                    "lanemux.service".to_owned(),
+                ],
+            );
+        }
+    }
+    Ok(existed.then_some(path))
+}
+
+// ---- init ---------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct InitOptions {
+    pub yes: bool,
+    pub dry_run: bool,
+    pub no_service: bool,
+    pub no_probe: bool,
+    pub print_config: bool,
+    pub providers: Vec<String>,
+    pub allow_paid: bool,
+    pub force: bool,
+    pub config_path: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct InitOutcome {
+    pub verified: Vec<VerifiedProvider>,
+    pub config_path: PathBuf,
+    pub config_changed: bool,
+    pub wired: bool,
+    pub service: ServiceOutcome,
+    pub smoked: Option<SmokeResult>,
+    pub healthy: bool,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SmokeResult {
+    pub endpoint: String,
+    pub mode: String,
+    pub latency_ms: u64,
+}
+
+pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<InitOutcome> {
+    let mut notes = Vec::new();
+    println!("lanemux init");
+    println!("\n  detecting credentials");
+    let mut detection = detect(env, &options.providers).await;
+    if !options.yes && env.interactive {
+        prompt_missing(env, &mut detection, &options.providers);
+    }
+    for provider in &detection.providers {
+        let key = provider.masked_key().unwrap_or_else(|| "no key".to_owned());
+        println!("  ✓ {:<16} from {} ({key})", provider.id, provider.source);
+    }
+    for note in &detection.notes {
+        println!("  · {note}");
+    }
+    notes.extend(detection.notes);
+
+    if detection.providers.is_empty() {
+        println!("  no credentials detected");
+        return Ok(InitOutcome {
+            verified: Vec::new(),
+            config_path: options
+                .config_path
+                .clone()
+                .unwrap_or_else(|| env.config_path.clone()),
+            config_changed: false,
+            wired: false,
+            service: ServiceOutcome {
+                path: None,
+                changed: false,
+                started: false,
+                note: "not installed".to_owned(),
+            },
+            smoked: None,
+            healthy: false,
+            notes,
+        });
+    }
+
+    println!("\n  verifying");
+    let mut verified = verify_with_client(&detection.providers, env.client.clone()).await;
+    for provider in &verified {
+        match &provider.failure {
+            None => println!(
+                "  ✓ {:<16} {} models, {} free",
+                provider.detected.id, provider.models, provider.free_models
+            ),
+            Some(failure) => println!(
+                "  ✗ {:<16} {}: {}",
+                provider.detected.id,
+                failure.kind(),
+                failure.message()
+            ),
+        }
+    }
+    let usable = verified
+        .iter()
+        .filter(|provider| provider.usable(options.allow_paid))
+        .count();
+    if usable == 0 {
+        notes
+            .push("no provider passed verification; set a key or start a local runtime".to_owned());
+    }
+
+    let config_path = options
+        .config_path
+        .clone()
+        .unwrap_or_else(|| env.config_path.clone());
+    let config = render_config(&verified, options.allow_paid);
+
+    if options.print_config {
+        print!("{config}");
+        return Ok(InitOutcome {
+            verified,
+            config_path,
+            config_changed: false,
+            wired: false,
+            service: ServiceOutcome {
+                path: None,
+                changed: false,
+                started: false,
+                note: "config printed, nothing written".to_owned(),
+            },
+            smoked: None,
+            healthy: usable > 0,
+            notes,
+        });
+    }
+
+    if usable == 0 {
+        println!("  setup stopped: no provider passed verification");
+        return Ok(InitOutcome {
+            verified,
+            config_path,
+            config_changed: false,
+            wired: false,
+            service: ServiceOutcome {
+                path: None,
+                changed: false,
+                started: false,
+                note: "not installed (no providers)".to_owned(),
+            },
+            smoked: None,
+            healthy: false,
+            notes,
+        });
+    }
+
+    // Admit before writing, per the setup pipeline. Evidence updates the
+    // smoke request's eligibility as well.
+    let mut evidence =
+        Evidence::from_records(store::load_evidence(&env.db_path()).unwrap_or_default());
+    if !options.no_probe {
+        let providers = build_runtime_providers(env, &verified, options.allow_paid);
+        let price_book = PriceBook::default();
+        let catalog = catalog::discover(&providers, Duration::from_secs(8), &price_book).await;
+        let admission_options = AdmissionOptions {
+            all: false,
+            free_only: true,
+            provider: None,
+            dry_run: options.dry_run,
+            run_context: true,
+            max_models_per_provider: 64,
+        };
+        let outcomes =
+            crate::admission::run(&providers, &catalog, &evidence, None, &admission_options).await;
+        let passed = outcomes
+            .iter()
+            .filter(|outcome| outcome.probes.smoke_passed())
+            .count();
+        println!(
+            "\n  probing free models: {} checked, {} passed smoke",
+            outcomes.len(),
+            passed
+        );
+        if !options.dry_run {
+            crate::admission::persist_to_path(&env.db_path(), &outcomes)?;
+        }
+        for outcome in &outcomes {
+            evidence.insert(
+                &outcome.provider,
+                &outcome.model,
+                &outcome.version,
+                outcome.probes.clone(),
+            );
+        }
+    }
+
+    if options.dry_run {
+        println!("\n  dry run: would write {config_path:?}");
+        let providers = build_runtime_providers(env, &verified, options.allow_paid);
+        let smoked = if usable > 0 {
+            smoke(env, &providers, &evidence).await.ok()
+        } else {
+            None
+        };
+        println!("  dry run: nothing written");
+        return Ok(InitOutcome {
+            verified,
+            config_path,
+            config_changed: false,
+            wired: false,
+            service: ServiceOutcome {
+                path: None,
+                changed: false,
+                started: false,
+                note: "dry run".to_owned(),
+            },
+            smoked,
+            healthy: usable > 0,
+            notes,
+        });
+    }
+
+    // Keys first: the config only ever holds references.
+    let mut key_failures = HashMap::new();
+    for provider in verified.iter().filter(|p| p.usable(options.allow_paid)) {
+        if let Err(error) = store_secret(env, &provider.detected) {
+            key_failures.insert(provider.detected.id.clone(), error);
+        }
+    }
+    for (id, error) in &key_failures {
+        notes.push(format!("{id}: keychain write failed: {error}"));
+    }
+    verified.retain(|provider| !key_failures.contains_key(&provider.detected.id));
+    if !verified
+        .iter()
+        .any(|provider| provider.usable(options.allow_paid))
+    {
+        notes.push("no provider survived keychain writes; setup stopped".to_owned());
+        return Ok(InitOutcome {
+            verified,
+            config_path,
+            config_changed: false,
+            wired: false,
+            service: ServiceOutcome {
+                path: None,
+                changed: false,
+                started: false,
+                note: "not installed (no keys stored)".to_owned(),
+            },
+            smoked: None,
+            healthy: false,
+            notes,
+        });
+    }
+    let config = render_config(&verified, options.allow_paid);
+
+    let existing = std::fs::read_to_string(&config_path).ok();
+    let changed = existing.as_deref() != Some(config.as_str());
+    let mut config_ready = !changed;
+    if changed {
+        if let Some(existing) = &existing {
+            println!("\n  proposed config diff ({}):", config_path.display());
+            print!("{}", jsonc_diff(existing, &config));
+            let apply = options.force || options.yes || prompt_yes(env);
+            if !apply {
+                notes.push("config drift not applied; rerun with --yes or --force".to_owned());
+            } else {
+                write_private(&config_path, &config)?;
+                config_ready = true;
+                println!("  ✓ wrote {} (0600)", config_path.display());
+            }
+        } else {
+            write_private(&config_path, &config)?;
+            config_ready = true;
+            println!("  ✓ wrote {} (0600)", config_path.display());
+        }
+    } else {
+        println!("  ✓ config unchanged ({})", config_path.display());
+    }
+
+    if !config_ready {
+        notes.push(
+            "config not applied; service and smoke skipped to avoid a half-finished setup"
+                .to_owned(),
+        );
+        return Ok(InitOutcome {
+            verified,
+            config_path,
+            config_changed: changed,
+            wired: false,
+            service: ServiceOutcome {
+                path: None,
+                changed: false,
+                started: false,
+                note: "not installed (config not applied)".to_owned(),
+            },
+            smoked: None,
+            healthy: false,
+            notes,
+        });
+    }
+
+    let client_config = opencode_path(env);
+    let wired = wire_opencode(env, &client_config, options, &mut notes)?;
+
+    let mut service_env = env.clone();
+    service_env.config_path = config_path.clone();
+    let service = install_service(&service_env, options.no_service, options.dry_run);
+
+    let smoked = if usable > 0 {
+        let providers = build_runtime_providers(env, &verified, options.allow_paid);
+        match smoke(env, &providers, &evidence).await {
+            Ok(result) => {
+                println!(
+                    "\n  ready → http://127.0.0.1:8787/v1\n  first request: {} mode={} {}ms",
+                    result.endpoint, result.mode, result.latency_ms
+                );
+                Some(result)
+            }
+            Err(error) => {
+                println!("\n  smoke failed: {error}");
+                notes.push(format!("smoke failed: {error}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let healthy = usable > 0 && smoked.is_some();
+    if let Some(path) = &service.path {
+        println!("  service: {} ({})", path.display(), service.note);
+    }
+    for note in &notes {
+        println!("  · {note}");
+    }
+    if !healthy {
+        println!("  setup is not finished: no provider answered a smoke request");
+    }
+
+    Ok(InitOutcome {
+        verified,
+        config_path,
+        config_changed: changed,
+        wired,
+        service,
+        smoked,
+        healthy,
+        notes,
+    })
+}
+
+fn prompt_missing(_env: &SetupEnv, detection: &mut DetectReport, filter: &[String]) {
+    const CANDIDATES: &[&str] = &[
+        "openrouter",
+        "groq",
+        "cerebras",
+        "together",
+        "mistral",
+        "deepseek",
+        "gemini",
+        "openai",
+    ];
+    use std::io::Write;
+    for id in CANDIDATES {
+        if !filter.is_empty() && !filter.iter().any(|wanted| wanted == id) {
+            continue;
+        }
+        if detection
+            .providers
+            .iter()
+            .any(|provider| provider.id == *id)
+        {
+            continue;
+        }
+        let Some(preset) = preset_for(id) else {
+            continue;
+        };
+        print!("  · {id:<16} paste a key, or leave blank to skip: ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err() {
+            return;
+        }
+        let answer = answer.trim();
+        if answer.is_empty() {
+            continue;
+        }
+        detection.providers.push(DetectedProvider {
+            id: (*id).to_owned(),
+            base_url: preset.base_url.to_owned(),
+            source: "prompt".to_owned(),
+            auth: DetectedAuth::Bearer,
+            secret: Some(Secret::new(answer)),
+            free: free_rule(preset),
+            limits: limits(preset),
+            pricing: preset.pricing,
+            preset: Some(preset.name.to_owned()),
+        });
+    }
+    detection
+        .providers
+        .sort_by(|left, right| left.id.cmp(&right.id));
+}
+
+fn prompt_yes(env: &SetupEnv) -> bool {
+    if !env.interactive {
+        return false;
+    }
+    use std::io::Write;
+    print!("  apply? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn wire_opencode(
+    env: &SetupEnv,
+    path: &Path,
+    options: &InitOptions,
+    notes: &mut Vec<String>,
+) -> anyhow::Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return Ok(false),
+    };
+    let value: Value = match serde_json::from_str(&strip_jsonc(&text)) {
+        Ok(value) => value,
+        Err(error) => {
+            notes.push(format!(
+                "client config {} is not valid JSONC: {error}; not touched",
+                path.display()
+            ));
+            return Ok(false);
+        }
+    };
+    let patched = patched_opencode_value(value);
+    let rendered = serde_json::to_string_pretty(&patched)? + "\n";
+    if rendered
+        == serde_json::to_string_pretty(&serde_json::from_str::<Value>(&strip_jsonc(&text))?)?
+            + "\n"
+    {
+        return Ok(false);
+    }
+    println!("\n  proposed client block for {}", path.display());
+    println!("{}", serde_json::to_string_pretty(&lanemux_client_block())?);
+    println!("  diff:");
+    print!("{}", jsonc_diff(&text, &rendered));
+    if options.dry_run || options.print_config {
+        return Ok(false);
+    }
+    let apply = options.force || options.yes || prompt_yes(env);
+    if !apply {
+        notes.push(format!(
+            "client {} not patched; rerun with --yes to apply",
+            path.display()
+        ));
+        return Ok(false);
+    }
+    let backup = path.with_extension("jsonc.bak");
+    std::fs::copy(path, &backup).with_context(|| format!("backing up {}", path.display()))?;
+    write_plain(path, &rendered)?;
+    println!(
+        "  ✓ patched {} (backup: {})",
+        path.display(),
+        backup.display()
+    );
+    Ok(true)
+}
+
+fn build_runtime_providers(
+    env: &SetupEnv,
+    verified: &[VerifiedProvider],
+    allow_paid: bool,
+) -> Vec<Arc<dyn Provider>> {
+    let client = env.client.clone();
+    verified
+        .iter()
+        .filter(|provider| provider.usable(allow_paid))
+        .map(|provider| {
+            let detected = &provider.detected;
+            if detected.base_url.starts_with("stdio://") {
+                let spec = ProviderSpec {
+                    id: detected.id.clone(),
+                    base_url: detected.base_url.clone(),
+                    auth: AuthStrategy::None,
+                    free: detected.free.clone(),
+                    limits: detected.limits.clone(),
+                    headers: Default::default(),
+                    pricing: Default::default(),
+                };
+                return Arc::new(UnavailableProvider::new(
+                    spec,
+                    "Apple Intelligence bridge is not available yet",
+                )) as Arc<dyn Provider>;
+            }
+            let spec = ProviderSpec {
+                id: detected.id.clone(),
+                base_url: provider.base_url.clone(),
+                auth: match (&detected.auth, &detected.secret) {
+                    (DetectedAuth::Bearer, Some(secret)) => AuthStrategy::Resolved(secret.clone()),
+                    _ => AuthStrategy::None,
+                },
+                free: detected.free.clone(),
+                limits: detected.limits.clone(),
+                headers: Default::default(),
+                pricing: crate::spec::ProviderPricing {
+                    preference: detected.pricing,
+                    overrides: HashMap::new(),
+                },
+            };
+            Arc::new(HttpProvider::new(spec, client.clone())) as Arc<dyn Provider>
+        })
+        .collect()
+}
+
+async fn smoke(
+    env: &SetupEnv,
+    providers: &[Arc<dyn Provider>],
+    evidence: &Evidence,
+) -> anyhow::Result<SmokeResult> {
+    let price_book = PriceBook::default();
+    let mut catalog = catalog::discover(providers, Duration::from_secs(8), &price_book).await;
+    catalog::apply_evidence(&mut catalog, evidence, !evidence.is_empty());
+    let router = Router::configured(
+        vec![
+            crate::mode::Mode::free(),
+            crate::mode::Mode::low(),
+            crate::mode::Mode::best(),
+        ],
+        "free".to_owned(),
+        900,
+        30,
+        crate::quality::QualityTable::default(),
+        env.clock.clone(),
+    );
+    let body = json!({
+        "messages": [{"role": "user", "content": "Reply with the single word: ready."}],
+        "max_tokens": 16
+    });
+    let request = router
+        .request("auto", None, &body)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let decision = router
+        .choose_with(&request, &catalog, &OpenState)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let provider = providers
+        .iter()
+        .find(|provider| provider.id() == decision.provider_id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("smoke selected an unconfigured provider"))?;
+    let mut upstream_body = body;
+    if let Some(object) = upstream_body.as_object_mut() {
+        object.insert("model".to_owned(), json!(decision.model_id));
+        object.insert("max_tokens".to_owned(), json!(decision.max_tokens));
+    }
+    let started = Instant::now();
+    let response = provider
+        .chat(ChatRequest {
+            body: upstream_body,
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", error))?;
+    let status = response.status.as_u16();
+    if !(200..300).contains(&status) {
+        anyhow::bail!("smoke returned HTTP {status}");
+    }
+    Ok(SmokeResult {
+        endpoint: format!("{}/{}", decision.provider_id, decision.model_id),
+        mode: decision.mode.clone().unwrap_or_else(|| "auto".to_owned()),
+        latency_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+// ---- admit CLI ----------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct AdmitOptions {
+    pub provider: Option<String>,
+    pub all: bool,
+    pub dry_run: bool,
+    pub config_path: Option<PathBuf>,
+}
+
+pub async fn run_admit(env: &SetupEnv, options: &AdmitOptions) -> anyhow::Result<usize> {
+    let config_path = resolve_config_for(env, options.config_path.clone());
+    let config_text = std::fs::read_to_string(&config_path)
+        .with_context(|| format!("reading config {}", config_path.display()))?;
+    let mut config = Config::parse(&config_text)
+        .with_context(|| format!("parsing config {}", config_path.display()))?;
+    config.apply_env().context("applying LANEMUX_* overrides")?;
+    let providers = build_providers_from_config(&config, env.client.clone());
+    let price_book = PriceBook::new(config.pricing_overrides.clone(), None);
+    let catalog = catalog::discover(&providers, Duration::from_secs(8), &price_book).await;
+    let mut evidence =
+        Evidence::from_records(store::load_evidence(&env.db_path()).unwrap_or_default());
+    let admission_options = AdmissionOptions {
+        all: options.all,
+        free_only: false,
+        provider: options.provider.clone(),
+        dry_run: options.dry_run,
+        run_context: true,
+        max_models_per_provider: 64,
+    };
+    let outcomes =
+        crate::admission::run(&providers, &catalog, &evidence, None, &admission_options).await;
+    println!(
+        "{:<16} {:<32} {:<6} {:<6} {:<6} {:<6}",
+        "provider", "model", "smoke", "tools", "json", "context"
+    );
+    for outcome in &outcomes {
+        println!(
+            "{:<16} {:<32} {:<6} {:<6} {:<6} {:<6}",
+            outcome.provider,
+            outcome.model,
+            pass(outcome.probes.smoke_passed()),
+            pass(outcome.probes.tools_passed()),
+            pass(outcome.probes.json_passed()),
+            pass(outcome.probes.context_passed()),
+        );
+    }
+    if !options.dry_run {
+        crate::admission::persist_to_path(&env.db_path(), &outcomes)?;
+    }
+    for outcome in &outcomes {
+        evidence.insert(
+            &outcome.provider,
+            &outcome.model,
+            &outcome.version,
+            outcome.probes.clone(),
+        );
+    }
+    Ok(outcomes.len())
+}
+
+fn pass(value: bool) -> &'static str {
+    if value { "pass" } else { "fail" }
+}
+
+fn build_providers_from_config(config: &Config, client: reqwest::Client) -> Vec<Arc<dyn Provider>> {
+    config
+        .providers
+        .iter()
+        .map(|spec| {
+            if spec.is_local_transport() {
+                Arc::new(UnavailableProvider::new(
+                    spec.clone(),
+                    "stdio providers are not available",
+                )) as Arc<dyn Provider>
+            } else {
+                Arc::new(HttpProvider::new(spec.clone(), client.clone())) as Arc<dyn Provider>
+            }
+        })
+        .collect()
+}
+
+// ---- doctor -------------------------------------------------------------
+
+pub fn resolve_config_for(env: &SetupEnv, explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    if let Some(path) = env
+        .env
+        .get("LANEMUX_CONFIG")
+        .filter(|path| !path.is_empty())
+    {
+        return PathBuf::from(path);
+    }
+    env.config_path.clone()
+}
+
+#[derive(Debug, Default)]
+pub struct DoctorReport {
+    pub healthy: bool,
+    pub lines: Vec<String>,
+}
+
+pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
+    let mut report = DoctorReport::default();
+    let config_path = resolve_config_for(env, None);
+    report
+        .lines
+        .push(format!("config      {}", config_path.display()));
+    let config_text = match std::fs::read_to_string(&config_path) {
+        Ok(text) => text,
+        Err(error) => {
+            report
+                .lines
+                .push(format!("            missing or unreadable ({error})"));
+            report.healthy = false;
+            return Ok(report);
+        }
+    };
+    let config = match Config::parse(&config_text) {
+        Ok(mut config) => match config.apply_env() {
+            Ok(()) => config,
+            Err(error) => {
+                report
+                    .lines
+                    .push(format!("            invalid environment override: {error}"));
+                report.healthy = false;
+                return Ok(report);
+            }
+        },
+        Err(error) => {
+            report.lines.push(format!("            invalid: {error}"));
+            report.healthy = false;
+            return Ok(report);
+        }
+    };
+    report.lines.push("            ok".to_owned());
+    report.lines.push(format!(
+        "bind        {}:{}",
+        config.server.bind, config.server.port
+    ));
+
+    let db_path = env.db_path();
+    match std::fs::metadata(&db_path) {
+        Ok(metadata) => report.lines.push(format!(
+            "database    ok, {:.1} MB, {}",
+            metadata.len() as f64 / 1_048_576.0,
+            db_path.display()
+        )),
+        Err(_) => {
+            report
+                .lines
+                .push(format!("database    missing at {}", db_path.display()));
+            report.healthy = false;
+        }
+    }
+
+    let service = doctor_service(env);
+    report.lines.push(format!("service     {service}"));
+
+    let mut provider_ok = true;
+    let mut db_rows: HashMap<String, (u64, u64)> = HashMap::new();
+    if let Ok(database) = store::Database::open_readonly(&db_path) {
+        if let Ok(rows) = database.load_outcomes(env.clock.now_ms()) {
+            for row in rows {
+                let entry = db_rows.entry(row.provider).or_default();
+                entry.0 += 1;
+                if !row.ok {
+                    entry.1 += 1;
+                }
+            }
+        }
+    }
+
+    report.lines.push(String::new());
+    report.lines.push(format!(
+        "  {:<16} {:<14} {:<16} {}",
+        "provider", "auth", "quota", "health"
+    ));
+    for spec in &config.providers {
+        let auth = if spec.is_local_transport() {
+            "none".to_owned()
+        } else {
+            let provider = HttpProvider::new(spec.clone(), env.client.clone());
+            match timeout(VERIFY_TIMEOUT, provider.list_models()).await {
+                Ok(Ok(models)) => format!("ok ({} models)", models.len()),
+                Ok(Err(error)) => {
+                    provider_ok = false;
+                    error_kind(&error).to_string()
+                }
+                Err(_) => {
+                    provider_ok = false;
+                    "network timeout".to_owned()
+                }
+            }
+        };
+        let (total, errors) = db_rows.get(&spec.id).copied().unwrap_or_default();
+        let health = if total == 0 {
+            "no requests".to_owned()
+        } else {
+            format!("{errors} err / {total} ok")
+        };
+        let quota = quota_summary(env, &spec.id);
+        report.lines.push(format!(
+            "  {:<16} {:<14} {:<16} {}",
+            spec.id, auth, quota, health
+        ));
+    }
+    if config.providers.is_empty() {
+        provider_ok = false;
+        report.lines.push("  no providers configured".to_owned());
+    }
+    report.healthy = provider_ok;
+
+    report.lines.push(String::new());
+    report.lines.push("last 3 fallbacks".to_owned());
+    if let Ok(database) = store::Database::open_readonly(&db_path) {
+        if let Ok(requests) = database.recent_requests(3) {
+            for request in requests {
+                report.lines.push(format!(
+                    "  {}/{} {} → {}",
+                    request.provider,
+                    request.model,
+                    request.outcome,
+                    request.mode.as_deref().unwrap_or("unrouted")
+                ));
+            }
+        }
+    } else {
+        report.lines.push("  unavailable".to_owned());
+    }
+
+    Ok(report)
+}
+
+fn error_kind(error: &UpstreamError) -> &'static str {
+    match error {
+        UpstreamError::Auth { .. } => "401 rejected",
+        UpstreamError::Quota { .. } => "402 exhausted",
+        UpstreamError::NotFound { .. } => "404 wrong base URL",
+        UpstreamError::Network { .. } => "network error",
+        _ => "error",
+    }
+}
+
+fn quota_summary(env: &SetupEnv, provider: &str) -> String {
+    let Ok(database) = store::Database::open_readonly(&env.db_path()) else {
+        return "—".to_owned();
+    };
+    let Ok(rows) = database.load_quota() else {
+        return "—".to_owned();
+    };
+    let mut parts = Vec::new();
+    for row in rows.into_iter().filter(|row| row.provider == provider) {
+        if let Some(limit) = row.limit {
+            parts.push(format!("{} {}/{}", row.kind, row.used, limit));
+        }
+    }
+    if parts.is_empty() {
+        "—".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn doctor_service(env: &SetupEnv) -> String {
+    if !env.commands_enabled {
+        return "not checked (commands disabled)".to_owned();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = env.command(
+            "launchctl",
+            &[
+                "print".to_owned(),
+                format!("gui/{}/dev.lanemux.serve", uid()),
+            ],
+        );
+        match output {
+            Ok(output) if output.success() => {
+                let pid = output
+                    .stdout
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("pid = "))
+                    .map(str::trim)
+                    .and_then(|pid| pid.parse::<u32>().ok());
+                match pid {
+                    Some(pid) => format!("running, pid {pid}{}", uptime(env, pid)),
+                    None => "running".to_owned(),
+                }
+            }
+            _ => "not running".to_owned(),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let output = env.command(
+            "systemctl",
+            &[
+                "--user".to_owned(),
+                "show".to_owned(),
+                "lanemux.service".to_owned(),
+                "--property=ActiveState,MainPID".to_owned(),
+            ],
+        );
+        match output {
+            Ok(output) if output.success() => {
+                let pid = output
+                    .stdout
+                    .lines()
+                    .find_map(|line| line.strip_prefix("MainPID="))
+                    .and_then(|pid| pid.trim().parse::<u32>().ok())
+                    .filter(|pid| *pid > 0);
+                match pid {
+                    Some(pid) => format!("running, pid {pid}{}", uptime(env, pid)),
+                    None => "running".to_owned(),
+                }
+            }
+            _ => "not running".to_owned(),
+        }
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn uptime(env: &SetupEnv, pid: u32) -> String {
+    match env.command(
+        "ps",
+        &[
+            "-o".to_owned(),
+            "etime=".to_owned(),
+            "-p".to_owned(),
+            pid.to_string(),
+        ],
+    ) {
+        Ok(output) if output.success() && !output.stdout.trim().is_empty() => {
+            format!(", up {}", output.stdout.trim())
+        }
+        _ => String::new(),
+    }
+}
+
+// ---- JSONC --------------------------------------------------------------
+
+/// Strip `//` and `/* */` comments and trailing commas. Strings are tracked so
+/// `http://` inside a value is not mistaken for a comment.
+pub fn strip_jsonc(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            out.push(byte as char);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' => {
+                in_string = true;
+                out.push('"');
+                index += 1;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+            }
+            _ => {
+                out.push(byte as char);
+                index += 1;
+            }
+        }
+    }
+
+    // Trailing commas: iterate again outside strings.
+    let mut cleaned = String::with_capacity(out.len());
+    let characters = out.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < characters.len() {
+        let character = characters[index];
+        if in_string {
+            cleaned.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if character == '"' {
+            in_string = true;
+            cleaned.push(character);
+            index += 1;
+            continue;
+        }
+        if character == ',' {
+            let mut lookahead = index + 1;
+            while lookahead < characters.len() && characters[lookahead].is_whitespace() {
+                lookahead += 1;
+            }
+            if lookahead < characters.len()
+                && (characters[lookahead] == '}' || characters[lookahead] == ']')
+            {
+                index += 1;
+                continue;
+            }
+        }
+        cleaned.push(character);
+        index += 1;
+    }
+    cleaned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_masked_to_the_last_four() {
+        assert_eq!(mask_key("sk-or-v1-abcdef1234"), "…1234");
+        assert_eq!(mask_key("abc"), "****");
+        assert!(!mask_key("sk-or-v1-abcdef1234").contains("abcdef"));
+    }
+
+    #[test]
+    fn jsonc_comments_and_trailing_commas_are_stripped() {
+        let input = r#"{
+            // a comment with http://inside
+            "providers": {
+                "x": {"baseURL": "http://example.invalid/v1",},
+            },
+            /* block */
+        }"#;
+        let cleaned = strip_jsonc(input);
+        let value: Value = serde_json::from_str(&cleaned).expect("valid json");
+        assert_eq!(
+            value["providers"]["x"]["baseURL"],
+            "http://example.invalid/v1"
+        );
+    }
+}

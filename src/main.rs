@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -39,6 +39,76 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+
+    ///
+    /// Detect credentials, verify providers, admit models, write config and
+    /// install the gateway service.
+    Init {
+        /// Non-interactive: use detection and env only, install the service.
+        #[arg(long)]
+        yes: bool,
+        /// Do everything except write, install or start anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Write config but do not install a background service.
+        #[arg(long)]
+        no_service: bool,
+        /// Skip admission probes.
+        #[arg(long)]
+        no_probe: bool,
+        /// Print the config to stdout and write nothing.
+        #[arg(long)]
+        print_config: bool,
+        /// Restrict detection to these provider ids (comma separated).
+        #[arg(long, value_delimiter = ',')]
+        providers: Vec<String>,
+        /// Permit paid providers as a last resort.
+        #[arg(long)]
+        allow_paid: bool,
+        /// Overwrite config instead of reporting drift.
+        #[arg(long)]
+        force: bool,
+        /// Config path (defaults to ~/.config/lanemux/lanemux.toml).
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+
+    ///
+    /// Explain a broken installation in one page. Exits non-zero if unhealthy.
+    Doctor {
+        /// Config path (defaults to ~/.config/lanemux/lanemux.toml).
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+
+    ///
+    /// Probe model capabilities and store admission evidence.
+    Admit {
+        /// Only this provider id.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Re-probe models that already have evidence.
+        #[arg(long)]
+        all: bool,
+        /// Print results without writing evidence.
+        #[arg(long)]
+        dry_run: bool,
+        /// Config path (defaults to ~/.config/lanemux/lanemux.toml).
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+
+    ///
+    /// Manage the background service.
+    Service {
+        #[arg(value_enum)]
+        action: ServiceAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ServiceAction {
+    Uninstall,
 }
 
 #[tokio::main]
@@ -51,6 +121,72 @@ async fn main() -> anyhow::Result<()> {
             let path = lanemux::config::resolve_config_path(config)?;
             lanemux::server::serve(path).await?;
         }
+        Command::Init {
+            yes,
+            dry_run,
+            no_service,
+            no_probe,
+            print_config,
+            providers,
+            allow_paid,
+            force,
+            config,
+        } => {
+            let env = lanemux::setup::SetupEnv::production();
+            let options = lanemux::setup::InitOptions {
+                yes,
+                dry_run,
+                no_service,
+                no_probe,
+                print_config,
+                providers,
+                allow_paid,
+                force,
+                config_path: config,
+            };
+            let outcome = lanemux::setup::run_init(&env, &options).await?;
+            if !outcome.healthy {
+                std::process::exit(1);
+            }
+        }
+        Command::Doctor { config } => {
+            let mut env = lanemux::setup::SetupEnv::production();
+            if let Some(path) = config {
+                env.config_path = path;
+            }
+            let report = lanemux::setup::run_doctor(&env).await?;
+            println!("lanemux doctor\n");
+            for line in &report.lines {
+                println!("{line}");
+            }
+            if !report.healthy {
+                std::process::exit(1);
+            }
+        }
+        Command::Admit {
+            provider,
+            all,
+            dry_run,
+            config,
+        } => {
+            let env = lanemux::setup::SetupEnv::production();
+            let options = lanemux::setup::AdmitOptions {
+                provider,
+                all,
+                dry_run,
+                config_path: config,
+            };
+            lanemux::setup::run_admit(&env, &options).await?;
+        }
+        Command::Service { action } => match action {
+            ServiceAction::Uninstall => {
+                let env = lanemux::setup::SetupEnv::production();
+                match lanemux::setup::uninstall_service(&env)? {
+                    Some(path) => println!("removed {}", path.display()),
+                    None => println!("no service installed"),
+                }
+            }
+        },
         Command::Spend { db, month, json } => {
             let path = db.unwrap_or_else(lanemux::store::default_db_path);
             let period = month.unwrap_or_else(|| {

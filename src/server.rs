@@ -59,12 +59,27 @@ const SYNC_POLL: Duration = Duration::from_millis(500);
 /// How [`bootstrap`] is parameterised. Production uses the defaults; tests
 /// inject a manual clock and a temporary database so no network or real state
 /// directory is touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionMode {
+    Enforce,
+    Off,
+}
+
+impl AdmissionMode {
+    pub fn enforce(self) -> bool {
+        matches!(self, Self::Enforce)
+    }
+}
+
 pub struct BootstrapOptions {
     pub clock: Arc<dyn Clock>,
     pub store_path: Option<PathBuf>,
     pub models_dev: Option<Arc<ModelsDev>>,
     /// Fetch models.dev once at startup. Never true in tests.
     pub fetch_models_dev: bool,
+    /// M4 gates routing on observed evidence. Tests inject declared caps with
+    /// `Off`; production defaults to `Enforce`.
+    pub admission: AdmissionMode,
 }
 
 impl Default for BootstrapOptions {
@@ -74,6 +89,7 @@ impl Default for BootstrapOptions {
             store_path: None,
             models_dev: None,
             fetch_models_dev: false,
+            admission: AdmissionMode::Enforce,
         }
     }
 }
@@ -92,6 +108,8 @@ pub struct AppState {
     pub client: reqwest::Client,
     /// Whether this process should refresh models.dev with the sync.
     pub refresh_models_dev: bool,
+    pub evidence: Arc<RwLock<crate::admission::Evidence>>,
+    pub admission_mode: AdmissionMode,
 }
 
 impl AppState {
@@ -105,6 +123,14 @@ impl AppState {
 
     pub fn price_book(&self) -> Arc<PriceBook> {
         self.pricing.read().expect("pricing lock").clone()
+    }
+
+    /// Re-apply admission evidence to the current catalog after probes land.
+    pub fn refresh_catalog_evidence(&self) {
+        let mut catalog = (*self.catalog()).clone();
+        let evidence = self.evidence.read().expect("evidence lock").clone();
+        catalog::apply_evidence(&mut catalog, &evidence, self.admission_mode.enforce());
+        self.set_catalog(catalog);
     }
 
     fn note_sync_error(&self, provider: &str, kind: FailureKind) {
@@ -154,7 +180,7 @@ pub async fn bootstrap_with(
         .iter()
         .map(|spec| build_provider(spec.clone(), client.clone()))
         .collect::<Vec<_>>();
-    let catalog = catalog::discover(&providers, CATALOG_TIMEOUT, &price_book).await;
+    let mut catalog = catalog::discover(&providers, CATALOG_TIMEOUT, &price_book).await;
     let clock = options.clock.clone();
     let router = Router::configured(
         config.modes.clone(),
@@ -171,6 +197,10 @@ pub async fn bootstrap_with(
         .unwrap_or_else(store::default_db_path);
     let runtime = RuntimeState::open(&store_path, &config, clock)
         .with_context(|| format!("opening state at {}", store_path.display()))?;
+    let evidence = crate::admission::Evidence::from_records(
+        crate::store::load_evidence(&store_path).unwrap_or_default(),
+    );
+    catalog::apply_evidence(&mut catalog, &evidence, options.admission.enforce());
     let now = runtime.now_ms();
     runtime.persist_endpoints(endpoint_records(&catalog, now));
 
@@ -185,6 +215,8 @@ pub async fn bootstrap_with(
         sync: Arc::new(Mutex::new(Scheduler::new(now))),
         client,
         refresh_models_dev: options.fetch_models_dev,
+        evidence: Arc::new(RwLock::new(evidence)),
+        admission_mode: options.admission,
     };
 
     Ok(state)
@@ -256,6 +288,13 @@ async fn list_models(
                 "free": endpoint.free,
                 "context_length": endpoint.model.context_length,
                 "capabilities": capabilities_json(endpoint.model.capabilities),
+                "admission": endpoint.admission.as_str(),
+                "observed": endpoint.observed.map(|observed| json!({
+                    "smoke": observed.smoke,
+                    "tools": observed.tools,
+                    "json_schema": observed.json_schema,
+                    "context": observed.context,
+                })),
                 "price_known": endpoint.price.is_some(),
             }
         }));
@@ -964,12 +1003,20 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
         .endpoints
         .iter()
         .map(|endpoint| {
-            let why = state.runtime.admission_exclusion(
-                &endpoint.provider_id,
-                &endpoint.model.id,
-                None,
-                0.0,
-            );
+            let why = match &endpoint.admission {
+                crate::catalog::AdmissionStatus::Passed => state.runtime.admission_exclusion(
+                    &endpoint.provider_id,
+                    &endpoint.model.id,
+                    None,
+                    0.0,
+                ),
+                crate::catalog::AdmissionStatus::Pending => {
+                    Some("admission pending: not routed blind".to_owned())
+                }
+                crate::catalog::AdmissionStatus::Failed(detail) => {
+                    Some(format!("admission failed: {detail}"))
+                }
+            };
             let (quality, family) = state.router.quality().score(&endpoint.model.id);
             json!({
                 "provider": &endpoint.provider_id,
@@ -1581,6 +1628,31 @@ fn endpoint_records(catalog: &Catalog, now: i64) -> Vec<EndpointRecord> {
 /// Run the adaptive sync loop. Tokio drives the wall clock, but the decision
 /// of *when* to sync lives in [`Scheduler`], which is clock-injected and
 /// unit-tested without sleeping.
+/// Probe every model that does not yet have complete evidence. Runs before
+/// serving and whenever the catalog brings in new models.
+async fn ensure_admission(state: &AppState) {
+    let catalog = state.catalog();
+    let evidence = state.evidence.read().expect("evidence lock").clone();
+    let options = crate::admission::AdmissionOptions::default();
+    let outcomes = crate::admission::run(
+        &state.providers,
+        &catalog,
+        &evidence,
+        Some(&state.runtime),
+        &options,
+    )
+    .await;
+    if outcomes.is_empty() {
+        return;
+    }
+    {
+        let mut evidence = state.evidence.write().expect("evidence lock");
+        crate::admission::persist(&mut evidence, Some(&state.runtime), &outcomes, false);
+    }
+    state.refresh_catalog_evidence();
+    info!(models = outcomes.len(), "admission evidence updated");
+}
+
 fn spawn_sync(state: AppState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(SYNC_POLL);
@@ -1640,6 +1712,9 @@ fn spawn_sync(state: AppState) {
             state
                 .runtime
                 .persist_endpoints(endpoint_records(&catalog, state.runtime.now_ms()));
+            if state.admission_mode.enforce() {
+                ensure_admission(&state).await;
+            }
             state.runtime.prune();
 
             let finished = state.runtime.now_ms();
@@ -1678,9 +1753,21 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
             std::env::var("LANEMUX_MODELS_DEV").as_deref(),
             Ok("off") | Ok("0") | Ok("false")
         ),
+        admission: if matches!(
+            std::env::var("LANEMUX_ADMISSION").as_deref(),
+            Ok("off") | Ok("0") | Ok("false")
+        ) {
+            AdmissionMode::Off
+        } else {
+            AdmissionMode::Enforce
+        },
         ..BootstrapOptions::default()
     };
     let state = bootstrap_with(config, key, options).await?;
+
+    if state.admission_mode.enforce() {
+        ensure_admission(&state).await;
+    }
 
     let bind = state.config.server.bind.clone();
     let port = state.config.server.port;

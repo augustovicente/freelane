@@ -1,0 +1,659 @@
+mod common;
+
+// M4 setup/doctor/admission tests. Fake home, fake upstream and a recording
+// command runner: no real service, Keychain, or network.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::routing::{get, post};
+use axum::{Json, Router as AxumRouter};
+use serde_json::{Value, json};
+
+use lanemux::admission::Evidence;
+use lanemux::catalog::{self, AdmissionStatus};
+use lanemux::clock::{Clock, ManualClock};
+use lanemux::config::Config;
+use lanemux::model::{Capabilities, UpstreamModel};
+use lanemux::pricing::PriceBook;
+use lanemux::provider::{HttpProvider, Provider, build_client};
+use lanemux::quality::QualityTable;
+use lanemux::router::Router;
+use lanemux::setup::{
+    AdmitOptions, CommandOutput, CommandRunner, DetectedAuth, DetectedProvider, InitOptions,
+    SetupEnv, install_service, mask_key, run_admit, run_doctor, run_init, verify,
+};
+use lanemux::spec::{AuthStrategy, FreeRule, Limits, ProviderSpec};
+
+const NOW: i64 = 1_767_225_600_000;
+
+#[derive(Default)]
+struct FakeRunner {
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+    gh_token: Mutex<Option<String>>,
+}
+
+impl CommandRunner for FakeRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        _stdin: Option<&str>,
+    ) -> Result<CommandOutput, String> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push((program.to_owned(), args.to_vec()));
+        if program == "gh" {
+            if let Some(token) = self.gh_token.lock().expect("gh").as_ref() {
+                return Ok(CommandOutput {
+                    status: 0,
+                    stdout: token.clone(),
+                    stderr: String::new(),
+                });
+            }
+            return Ok(CommandOutput {
+                status: 1,
+                stdout: String::new(),
+                stderr: "not signed in".to_owned(),
+            });
+        }
+        Ok(CommandOutput {
+            status: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+fn unique_home(tag: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-tmp")
+        .join("m4");
+    let index = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let home = root.join(format!("{tag}-{}-{index}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("fake home");
+    home
+}
+
+fn setup_env(home: &Path) -> (SetupEnv, Arc<FakeRunner>) {
+    let runner = Arc::new(FakeRunner::default());
+    let dead = "http://127.0.0.1:9/v1".to_owned();
+    let local_urls = ["ollama", "lmstudio", "vllm", "llamacpp"]
+        .into_iter()
+        .map(|name| (name.to_owned(), dead.clone()))
+        .collect();
+    let env = SetupEnv {
+        home: home.to_path_buf(),
+        env: HashMap::new(),
+        runner: runner.clone(),
+        client: build_client().expect("client"),
+        clock: Arc::new(ManualClock::new(NOW)) as Arc<dyn Clock>,
+        base_urls: HashMap::new(),
+        local_urls,
+        commands_enabled: false,
+        interactive: false,
+        lanemux_bin: PathBuf::from("/usr/local/bin/lanemux"),
+        config_path: home.join(".config/lanemux/lanemux.toml"),
+        state_dir: home.join(".local/state/lanemux"),
+    };
+    (env, runner)
+}
+
+fn write_auth_store(home: &Path, entries: &[(&str, &str)]) {
+    let path = home.join(".local/share/opencode/auth.json");
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("auth dir");
+    let mut map = serde_json::Map::new();
+    for (id, key) in entries {
+        map.insert((*id).to_owned(), json!({"type": "api", "key": key}));
+    }
+    std::fs::write(
+        path,
+        serde_json::to_string_pretty(&Value::Object(map)).expect("json"),
+    )
+    .expect("auth write");
+}
+
+fn fake_model() -> Value {
+    json!({
+        "id": "free-glm",
+        "context_length": 131_072,
+        "max_output_tokens": 4096,
+        "pricing": {"prompt": "0", "completion": "0"},
+        "supported_parameters": ["tools", "response_format"]
+    })
+}
+
+async fn fake_models() -> Json<Value> {
+    Json(json!({"data": [fake_model()]}))
+}
+
+async fn fake_chat(Json(body): Json<Value>) -> Json<Value> {
+    let has_tools = body.get("tools").is_some();
+    let wants_json = body.get("response_format").is_some();
+    if has_tools {
+        Json(json!({
+            "id": "chatcmpl-probe",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_probe",
+                        "type": "function",
+                        "function": {"name": "get_time", "arguments": "{\"timezone\":\"UTC\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+    } else if wants_json {
+        Json(json!({
+            "id": "chatcmpl-probe",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "{\"ok\":true}"},
+                "finish_reason": "stop"
+            }]
+        }))
+    } else {
+        Json(json!({
+            "id": "chatcmpl-probe",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "ready"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1}
+        }))
+    }
+}
+
+async fn malformed_tools_chat(Json(body): Json<Value>) -> Json<Value> {
+    if body.get("tools").is_some() {
+        return Json(json!({
+            "id": "chatcmpl-probe",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_probe",
+                        "type": "function",
+                        "function": {"name": "get_time", "arguments": "{not-json"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }));
+    }
+    fake_chat(Json(body)).await
+}
+
+async fn fake_upstream(malformed: bool) -> (String, tokio::task::JoinHandle<()>) {
+    let tags = || async { Json(json!({"models": []})) };
+    let router = if malformed {
+        AxumRouter::new()
+            .route("/v1/models", get(fake_models))
+            .route("/api/tags", get(tags))
+            .route("/v1/chat/completions", post(malformed_tools_chat))
+    } else {
+        AxumRouter::new()
+            .route("/v1/models", get(fake_models))
+            .route("/api/tags", get(tags))
+            .route("/v1/chat/completions", post(fake_chat))
+    };
+    common::spawn(router).await
+}
+
+async fn status_upstream(status: u16) -> (String, tokio::task::JoinHandle<()>) {
+    let handler = move || async move {
+        axum::response::Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(format!(
+                r#"{{"error":{{"message":"upstream said {status}"}}}}"#
+            )))
+            .expect("status response")
+    };
+    let router = AxumRouter::new().route("/v1/models", get(handler));
+    common::spawn(router).await
+}
+
+/// 1. Detection reuses auth.json and never prints the key.
+#[tokio::test]
+async fn detection_reuses_auth_store_and_masks_keys() {
+    let home = unique_home("detect");
+    let (upstream, _upstream) = fake_upstream(false).await;
+    write_auth_store(
+        &home,
+        &[
+            ("openrouter", "sk-or-v1-super-secret-1234"),
+            ("opencode", "opencode-secret-abcd"),
+            ("opencode-go", "opencode-go-secret-wxyz"),
+        ],
+    );
+    let (mut env, _runner) = setup_env(&home);
+    for id in ["openrouter", "opencode", "opencode-go"] {
+        env.base_urls
+            .insert(id.to_owned(), format!("{upstream}/v1"));
+    }
+    let report = lanemux::setup::detect(&env, &[]).await;
+    assert_eq!(report.providers.len(), 3, "{:?}", report.notes);
+    for provider in &report.providers {
+        let masked = provider.masked_key().expect("key");
+        assert!(masked.starts_with('…'), "{masked}");
+        assert_eq!(masked.chars().count(), 5);
+        let rendered = format!("{provider:?}");
+        assert!(!rendered.contains("super-secret"), "{rendered}");
+        assert!(!rendered.contains("opencode-secret"), "{rendered}");
+    }
+    assert_eq!(mask_key("sk-or-v1-super-secret-1234"), "…1234");
+}
+
+/// Environment keys are detected, and an existing OpenCode base URL is reused.
+#[tokio::test]
+async fn env_keys_and_opencode_base_urls_are_detected() {
+    let home = unique_home("envdetect");
+    write_opencode(
+        &home,
+        r#"{"providers": {"openrouter": {"options": {"baseURL": "http://opencode.invalid/v1"}}}}"#,
+    );
+    let (mut env, _runner) = setup_env(&home);
+    env.env.insert(
+        "OPENROUTER_API_KEY".to_owned(),
+        "sk-or-v1-env-secret-7777".to_owned(),
+    );
+    let report = lanemux::setup::detect(&env, &[]).await;
+    let provider = report
+        .providers
+        .iter()
+        .find(|provider| provider.id == "openrouter")
+        .expect("env provider");
+    assert_eq!(provider.source, "env:OPENROUTER_API_KEY");
+    assert_eq!(provider.base_url, "http://opencode.invalid/v1");
+    assert_eq!(provider.masked_key().as_deref(), Some("…7777"));
+}
+
+/// A machine with only a local runtime is a valid setup.
+#[tokio::test]
+async fn only_ollama_is_a_valid_setup() {
+    let home = unique_home("ollama");
+    let (upstream, _upstream) = fake_upstream(false).await;
+    let (mut env, _runner) = setup_env(&home);
+    env.local_urls
+        .insert("ollama".to_owned(), format!("{upstream}/v1"));
+    let options = InitOptions {
+        yes: true,
+        no_service: true,
+        no_probe: true,
+        ..InitOptions::default()
+    };
+    let outcome = run_init(&env, &options).await.expect("ollama init");
+    assert!(outcome.healthy, "{:?}", outcome.notes);
+    let config = std::fs::read_to_string(&env.config_path).expect("config");
+    assert!(config.contains("[providers.ollama]"), "{config}");
+    assert!(
+        config.contains("pricing = { source = \"all_free\" }"),
+        "{config}"
+    );
+    assert!(config.contains("auth = { type = \"none\" }"), "{config}");
+}
+
+/// 2 + 4. Config is 0600 with keychain refs, and the second init is a no-op.
+#[tokio::test]
+async fn init_writes_private_config_and_is_idempotent() {
+    let home = unique_home("init");
+    let (upstream, _upstream) = fake_upstream(false).await;
+    write_auth_store(&home, &[("openrouter", "sk-or-v1-test-secret-9876")]);
+    let (mut env, runner) = setup_env(&home);
+    env.base_urls
+        .insert("openrouter".to_owned(), format!("{upstream}/v1"));
+    write_opencode(&home, r#"{"providers": {}}"#);
+
+    let options = InitOptions {
+        yes: true,
+        no_service: true,
+        no_probe: true,
+        ..InitOptions::default()
+    };
+    let first = run_init(&env, &options).await.expect("first init");
+    assert!(first.healthy, "{:?}", first.notes);
+    let config = std::fs::read_to_string(&env.config_path).expect("config written");
+    assert!(config.contains("keychain:lanemux/openrouter"), "{config}");
+    assert!(!config.contains("sk-or-v1-test-secret"), "{config}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&env.config_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(runner.calls.lock().expect("calls").is_empty());
+
+    let opencode = home.join(".config/opencode/opencode.jsonc");
+    let first_client = std::fs::read_to_string(&opencode).expect("client config");
+    assert!(first_client.contains("\"lanemux\""), "{first_client}");
+    let first_config = config.clone();
+
+    let second = run_init(&env, &options).await.expect("second init");
+    assert!(!second.config_changed);
+    assert!(!second.wired);
+    assert_eq!(
+        std::fs::read_to_string(&env.config_path).expect("config"),
+        first_config
+    );
+    assert_eq!(
+        std::fs::read_to_string(&opencode).expect("client"),
+        first_client
+    );
+    assert_eq!(
+        std::fs::read_to_string(opencode.with_extension("jsonc.bak")).expect("backup"),
+        r#"{"providers": {}}"#
+    );
+}
+
+fn write_opencode(home: &Path, contents: &str) {
+    let path = home.join(".config/opencode/opencode.jsonc");
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+    std::fs::write(path, contents).expect("opencode write");
+}
+
+/// 3. A literal key is rejected with the documented message.
+#[test]
+fn a_literal_key_is_rejected() {
+    let error = Config::parse(
+        r#"
+[providers.bad]
+base_url = "http://127.0.0.1:9/v1"
+key = "sk-live-literal-secret"
+free = { kind = "all" }
+"#,
+    )
+    .expect_err("literal key");
+    let message = error.to_string();
+    assert!(message.contains("literal secret"), "{message}");
+    assert!(!message.contains("sk-live-literal-secret"), "{message}");
+}
+
+/// 5. Verify classifies 401, 402, 404 and network failures distinctly.
+#[tokio::test]
+async fn verify_classifies_the_onboarding_failures() {
+    let (auth, _) = status_upstream(401).await;
+    let (quota, _) = status_upstream(402).await;
+    let (not_found, _) = status_upstream(404).await;
+    let dead = common::dead_base_url().await;
+
+    let detected = vec![
+        detected("auth", &format!("{auth}/v1")),
+        detected("quota", &format!("{quota}/v1")),
+        detected("notfound", &format!("{not_found}/v1")),
+        detected("network", &dead),
+    ];
+    let verified = verify(&detected).await;
+    assert_eq!(verified.len(), 4);
+    let mut kinds = HashMap::new();
+    for provider in &verified {
+        kinds.insert(
+            provider.detected.id.clone(),
+            provider
+                .failure
+                .as_ref()
+                .map(|failure| failure.kind())
+                .unwrap_or("ok"),
+        );
+    }
+    assert_eq!(kinds["auth"], "401 auth", "{kinds:?}");
+    assert_eq!(kinds["quota"], "402 quota", "{kinds:?}");
+    assert_eq!(kinds["notfound"], "404 base URL", "{kinds:?}");
+    assert_eq!(kinds["network"], "network", "{kinds:?}");
+}
+
+fn detected(id: &str, base_url: &str) -> DetectedProvider {
+    DetectedProvider {
+        id: id.to_owned(),
+        base_url: base_url.to_owned(),
+        source: "test".to_owned(),
+        auth: DetectedAuth::Bearer,
+        secret: Some(lanemux::secret::Secret::new("test-key-1234")),
+        free: FreeRule::PricingZero,
+        limits: Limits::default(),
+        pricing: lanemux::pricing::PricePreference::Provider,
+        preset: None,
+    }
+}
+
+/// 6. Service install writes the platform unit and never invokes launchctl.
+#[test]
+fn service_install_writes_a_unit_without_invoking_launchctl() {
+    let home = unique_home("service");
+    let (env, runner) = setup_env(&home);
+    let outcome = install_service(&env, false, false);
+    let path = outcome.path.expect("service path");
+    assert!(path.exists(), "{}", path.display());
+    let contents = std::fs::read_to_string(&path).expect("unit");
+    #[cfg(target_os = "macos")]
+    {
+        assert!(contents.contains("dev.lanemux.serve"));
+        assert!(contents.contains("<key>KeepAlive</key><true/>"));
+        assert!(contents.contains("Library/Logs/lanemux"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(contents.contains("Restart=always"));
+        assert!(contents.contains("lanemux.service"));
+    }
+    assert!(
+        runner.calls.lock().expect("calls").is_empty(),
+        "tests must not invoke launchctl/systemctl"
+    );
+}
+
+/// 7. Doctor exits non-zero when the configured key is rejected.
+#[tokio::test]
+async fn doctor_is_unhealthy_when_the_key_is_rejected() {
+    let home = unique_home("doctor");
+    let (upstream, _upstream) = status_upstream(401).await;
+    let (env, _runner) = setup_env(&home);
+    let config = format!(
+        r#"
+[server]
+port = 8787
+bind = "127.0.0.1"
+
+[providers.bad]
+base_url = "{upstream}/v1"
+key = "env:LANEMUX_DOCTOR_KEY"
+free = {{ kind = "none" }}
+"#
+    );
+    std::fs::create_dir_all(env.config_path.parent().expect("parent")).expect("dir");
+    std::fs::write(&env.config_path, config).expect("config");
+    lanemux::store::Database::open(&env.db_path()).expect("db");
+
+    // SAFETY: the variable name is unique to this test.
+    unsafe { std::env::set_var("LANEMUX_DOCTOR_KEY", "doctor-test-key-1234") };
+    let report = run_doctor(&env).await.expect("doctor");
+    unsafe { std::env::remove_var("LANEMUX_DOCTOR_KEY") };
+    assert!(!report.healthy, "{:?}", report.lines);
+    assert!(
+        report.lines.iter().any(|line| line.contains("401")),
+        "{:?}",
+        report.lines
+    );
+}
+
+/// 8. A malformed tool call is recorded as not tool-capable and eligibility
+/// respects it.
+#[tokio::test]
+async fn admit_marks_malformed_tools_and_eligibility_respects_it() {
+    let home = unique_home("admit");
+    let (upstream, _upstream) = fake_upstream(true).await;
+    let (env, _runner) = setup_env(&home);
+    let config = format!(
+        r#"
+[router]
+default_mode = "free"
+
+[providers.acme]
+base_url = "{upstream}/v1"
+auth = {{ type = "none" }}
+free = {{ kind = "all" }}
+"#
+    );
+    std::fs::create_dir_all(env.config_path.parent().expect("parent")).expect("dir");
+    std::fs::write(&env.config_path, config).expect("config");
+
+    let options = AdmitOptions {
+        provider: None,
+        all: true,
+        dry_run: false,
+        config_path: Some(env.config_path.clone()),
+    };
+    let count = run_admit(&env, &options).await.expect("admit");
+    assert_eq!(count, 1);
+
+    let records = lanemux::store::load_evidence(&env.db_path()).expect("evidence");
+    let evidence = Evidence::from_records(records);
+    let version = lanemux::admission::model_version(&upstream_model());
+    let probes = evidence.get("acme", "free-glm", &version).expect("probes");
+    assert!(probes.smoke_passed());
+    assert!(
+        !probes.tools_passed(),
+        "malformed arguments must fail tools"
+    );
+    assert!(probes.json_passed());
+
+    let spec = ProviderSpec {
+        id: "acme".to_owned(),
+        base_url: format!("{upstream}/v1"),
+        auth: AuthStrategy::None,
+        free: FreeRule::All,
+        limits: Limits::default(),
+        headers: Default::default(),
+        pricing: Default::default(),
+    };
+    let provider: Arc<dyn Provider> =
+        Arc::new(HttpProvider::new(spec, build_client().expect("client")));
+    let providers = vec![provider];
+    let mut catalog = catalog::discover(
+        &providers,
+        std::time::Duration::from_secs(5),
+        &PriceBook::default(),
+    )
+    .await;
+    catalog::apply_evidence(&mut catalog, &evidence, true);
+    let endpoint = &catalog.endpoints[0];
+    assert_eq!(endpoint.admission, AdmissionStatus::Passed);
+    assert!(!endpoint.model.capabilities.tools);
+
+    let router = Router::configured(
+        vec![
+            lanemux::mode::Mode::free(),
+            lanemux::mode::Mode::low(),
+            lanemux::mode::Mode::best(),
+        ],
+        "free".to_owned(),
+        900,
+        30,
+        QualityTable::default(),
+        Arc::new(ManualClock::new(NOW)),
+    );
+    let tools_body = json!({
+        "messages": [{"role": "user", "content": "time?"}],
+        "tools": [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        "max_tokens": 64
+    });
+    let request = router.request("free", None, &tools_body).expect("request");
+    let error = router
+        .choose_with(&request, &catalog, &lanemux::router::OpenState)
+        .expect_err("tools route must reject a failed tool probe");
+    match error {
+        lanemux::router::RouteError::NoEligible { excluded, .. } => assert!(
+            excluded
+                .iter()
+                .any(|entry| entry.reason.contains("tool calling")),
+            "{excluded:?}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let fast_body = json!({
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 64
+    });
+    let request = router
+        .request("free-fast", None, &fast_body)
+        .expect("fast request");
+    let decision = router
+        .choose_with(&request, &catalog, &lanemux::router::OpenState)
+        .expect("free-fast must route without tools");
+    assert_eq!(decision.model_id, "free-glm");
+}
+
+fn upstream_model() -> UpstreamModel {
+    UpstreamModel {
+        id: "free-glm".to_owned(),
+        context_length: Some(131_072),
+        max_output_tokens: Some(4_096),
+        text_output: true,
+        pricing: Some(lanemux::model::Pricing {
+            prompt: 0.0,
+            completion: 0.0,
+        }),
+        supported_parameters: vec!["tools".to_owned(), "response_format".to_owned()],
+        capabilities: Capabilities {
+            tools: true,
+            vision: false,
+            json_schema: true,
+        },
+    }
+}
+
+/// 9. Dry run touches nothing in the fake home.
+#[tokio::test]
+async fn dry_run_writes_nothing() {
+    let home = unique_home("dryrun");
+    let (upstream, _upstream) = fake_upstream(false).await;
+    write_auth_store(&home, &[("openrouter", "sk-or-v1-dry-secret-5555")]);
+    write_opencode(&home, r#"{"providers": {}}"#);
+    let (mut env, _runner) = setup_env(&home);
+    env.base_urls
+        .insert("openrouter".to_owned(), format!("{upstream}/v1"));
+
+    let options = InitOptions {
+        yes: true,
+        dry_run: true,
+        no_service: true,
+        no_probe: true,
+        ..InitOptions::default()
+    };
+    let outcome = run_init(&env, &options).await.expect("dry run");
+    assert!(!outcome.config_changed);
+    assert!(!env.config_path.exists(), "config written during dry run");
+    assert!(!home.join(".local/state/lanemux/lanemux.db").exists());
+    assert!(!home.join(".config/opencode/opencode.jsonc.bak").exists());
+    assert!(
+        !home
+            .join("Library/LaunchAgents/dev.lanemux.serve.plist")
+            .exists()
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join(".config/opencode/opencode.jsonc")).expect("client"),
+        r#"{"providers": {}}"#
+    );
+}

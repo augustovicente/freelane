@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 use lanemux::clock::{Clock, ManualClock, SystemClock};
 use lanemux::model::Pricing;
 use lanemux::pricing::{ModelsDev, PriceSource, ResolvedPrice};
-use lanemux::server::BootstrapOptions;
+use lanemux::server::{AdmissionMode, BootstrapOptions};
 use lanemux::state::RuntimeState;
 
 use common::{KEY, model, models_router, spawn, start_proxy_with, unique_store_path};
@@ -33,6 +33,7 @@ fn options(tag: &str, clock: Option<Arc<ManualClock>>) -> BootstrapOptions {
         store_path: Some(unique_store_path(tag)),
         models_dev: None,
         fetch_models_dev: false,
+        admission: AdmissionMode::Off,
     }
 }
 

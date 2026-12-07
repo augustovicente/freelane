@@ -151,6 +151,18 @@ pub struct EndpointRecord {
     pub updated_at: i64,
 }
 
+/// One admission probe result.
+#[derive(Debug, Clone)]
+pub struct EvidenceRecord {
+    pub provider: String,
+    pub model: String,
+    pub version: String,
+    pub probe: String,
+    pub passed: bool,
+    pub at: i64,
+    pub detail: Option<String>,
+}
+
 /// Request metadata. Never prompts or completions.
 #[derive(Debug, Clone)]
 pub struct RequestRecord {
@@ -174,6 +186,7 @@ pub enum WriteOp {
     Spend(SpendRecord),
     Endpoints(Vec<EndpointRecord>),
     Request(RequestRecord),
+    Evidence(EvidenceRecord),
     Prune(i64),
     Flush(Sender<()>),
     Shutdown,
@@ -321,6 +334,26 @@ impl Database {
                 }
                 tx.commit()?;
             }
+            WriteOp::Evidence(record) => {
+                self.conn.execute(
+                    "INSERT INTO model_evidence
+                        (provider, model, version, probe, passed, at, detail)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(provider, model, version, probe) DO UPDATE SET
+                        passed = excluded.passed,
+                        at = excluded.at,
+                        detail = excluded.detail",
+                    params![
+                        record.provider,
+                        record.model,
+                        record.version,
+                        record.probe,
+                        record.passed,
+                        record.at,
+                        record.detail,
+                    ],
+                )?;
+            }
             WriteOp::Request(record) => {
                 self.conn.execute(
                     "INSERT INTO requests
@@ -400,6 +433,47 @@ impl Database {
                 confidence: row.get(5)?,
                 reset_at: row.get(6)?,
                 exhausted_until: row.get(7)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    }
+
+    pub fn load_evidence(&self) -> rusqlite::Result<Vec<EvidenceRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT provider, model, version, probe, passed, at, detail FROM model_evidence",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(EvidenceRecord {
+                provider: row.get(0)?,
+                model: row.get(1)?,
+                version: row.get(2)?,
+                probe: row.get(3)?,
+                passed: row.get::<_, i64>(4)? != 0,
+                at: row.get(5)?,
+                detail: row.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    }
+
+    pub fn recent_requests(&self, limit: usize) -> rusqlite::Result<Vec<RequestRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT at, provider, model, mode, prompt_tokens, completion_tokens, cost_usd,
+                    estimated, latency_ms, outcome
+             FROM requests ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit as i64], |row| {
+            Ok(RequestRecord {
+                at: row.get(0)?,
+                provider: row.get(1)?,
+                model: row.get(2)?,
+                mode: row.get(3)?,
+                prompt_tokens: row.get::<_, Option<i64>>(4)?.map(|value| value as u64),
+                completion_tokens: row.get::<_, Option<i64>>(5)?.map(|value| value as u64),
+                cost_usd: row.get(6)?,
+                estimated: row.get::<_, i64>(7)? != 0,
+                latency_ms: row.get::<_, Option<i64>>(8)?.map(|value| value as u64),
+                outcome: row.get(9)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -619,6 +693,22 @@ pub fn default_db_path() -> PathBuf {
 }
 
 /// A read-only view of the spend table, used by `lanemux spend`.
+/// Read every admission probe without starting the writer.
+pub fn load_evidence(path: &Path) -> Result<Vec<EvidenceRecord>, rusqlite::Error> {
+    let database = Database::open_readonly(path)?;
+    database.load_evidence()
+}
+
+/// Append evidence through a short-lived connection. Used by `init` and
+/// `admit`, which are one-shot commands rather than a running gateway.
+pub fn append_evidence(path: &Path, records: &[EvidenceRecord]) -> anyhow::Result<()> {
+    let database = Database::open(path)?;
+    for record in records {
+        database.apply(&WriteOp::Evidence(record.clone()))?;
+    }
+    Ok(())
+}
+
 pub fn spend_report(path: &Path, period: &str) -> Result<Vec<SpendRecord>, rusqlite::Error> {
     let database = Database::open_readonly(path)?;
     database.spend_report(period)

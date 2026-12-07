@@ -772,6 +772,7 @@ impl Router {
         if !budget_exhausted
             && current.candidates.is_empty()
             && requirements.tools
+            && !request.normalized.tools
             && !request.normalized.tool_history
         {
             requirements.tools = false;
@@ -863,6 +864,7 @@ impl Router {
             }
             if attempt.candidates.is_empty()
                 && requirements.tools
+                && !request.normalized.tools
                 && !request.normalized.tool_history
             {
                 requirements.tools = false;
@@ -924,6 +926,15 @@ impl Router {
         pin: Option<&(String, String)>,
         endpoint: &Endpoint,
     ) -> Result<Candidate, String> {
+        match &endpoint.admission {
+            crate::catalog::AdmissionStatus::Passed => {}
+            crate::catalog::AdmissionStatus::Pending => {
+                return Err("admission pending: not routed blind".to_owned());
+            }
+            crate::catalog::AdmissionStatus::Failed(detail) => {
+                return Err(format!("admission failed: {detail}"));
+            }
+        }
         let model = &endpoint.model;
         if !model.text_output {
             return Err("output modality is not text".to_owned());

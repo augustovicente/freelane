@@ -148,8 +148,36 @@ fn resolve_keychain(service: &str) -> Result<String, SecretError> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn resolve_keychain(_service: &str) -> Result<String, SecretError> {
-    Err(SecretError::KeychainUnsupported)
+fn resolve_keychain(service: &str) -> Result<String, SecretError> {
+    if service.is_empty() {
+        return Err(SecretError::Empty);
+    }
+    // Linux: Secret Service via libsecret's `secret-tool`, matching the
+    // `keychain:` reference written by setup.
+    let output = Command::new("secret-tool")
+        .args(["lookup", "service", service])
+        .output()
+        .map_err(|source| SecretError::Keychain {
+            service: service.to_owned(),
+            detail: source.to_string(),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(SecretError::KeychainNotFound {
+            service: service.to_owned(),
+            detail: if stderr.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                stderr
+            },
+        });
+    }
+    String::from_utf8(output.stdout)
+        .map(|value| value.trim().to_owned())
+        .map_err(|source| SecretError::Keychain {
+            service: service.to_owned(),
+            detail: source.to_string(),
+        })
 }
 
 fn resolve_gh_cli() -> Result<String, SecretError> {
@@ -220,7 +248,7 @@ pub enum SecretError {
     #[error("keychain entry `{service}` was not found: {detail}")]
     KeychainNotFound { service: String, detail: String },
 
-    #[error("keychain: references are not implemented on Linux yet; use `env:NAME` instead")]
+    #[error("keychain: references need `secret-tool` on Linux; use `env:NAME` instead")]
     KeychainUnsupported,
 
     #[error("could not read a GitHub token with `gh auth token`: {detail}")]

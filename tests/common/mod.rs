@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use lanemux::clock::SystemClock;
 use lanemux::config::Config;
 use lanemux::secret::Secret;
-use lanemux::server::{AppState, BootstrapOptions, bootstrap_with, build_router};
+use lanemux::server::{AdmissionMode, AppState, BootstrapOptions, bootstrap_with, build_router};
 
 pub const KEY: &str = "test-client-key";
 
@@ -70,6 +70,7 @@ pub fn test_options(tag: &str) -> BootstrapOptions {
         store_path: Some(unique_store_path(tag)),
         models_dev: None,
         fetch_models_dev: false,
+        admission: AdmissionMode::Off,
     }
 }
 
