@@ -2,146 +2,176 @@
 
 ## The question being answered
 
-Not "which model is best" — that is unanswerable in general and meaningless here. The real question is:
+Not "which model is best" — that is unanswerable in general. The real question is:
 
-> Given this exact request, which endpoint can serve it *right now*, for free, with the least risk of failing or producing garbage?
+> Given this request, this mode, and the state of every provider right now, what should serve it?
 
-Three facts shape the whole design:
+Four facts shape the design:
 
-1. **"Best" is per-request.** A 400k-token document and a one-line classification do not want the same model. A tool loop wants strict schema adherence, not prose quality.
-2. **Capability and health are different things.** Quality is a property of the *model family* (stable, curated, in git). Reliability, latency and quota are properties of the *endpoint* (volatile, learned). Mixing them into one number makes routing impossible to reason about.
+1. **"Best" is relative to a mode.** `free` wants the best that is free. `low` wants the cheapest that is still good enough. `best` wants the best, full stop. Same request, three different correct answers.
+2. **Capability and health are different things.** Quality is a property of the *model family* (stable, curated, in git). Reliability, latency, quota and spend are properties of the *endpoint* (volatile, learned).
 3. **Agent loops are stateful.** Switching models between steps of a tool loop breaks more than it fixes. Stickiness beats per-request optimality.
+4. **Cost is a dimension, not a filter bolted on.** It enters eligibility (ceiling, budget) *and* the objective (ranking). Conflating the two produces either silent overspend or needless cheapness.
 
-## 1. Eligibility (hard filter)
+## 1. Mode resolution
 
-```ts
-eligible = endpoints.filter(e =>
-  e.pricing.in === 0 && e.pricing.out === 0          // free, by construction
-  && breaker(e).state !== 'open'
-  && ledger(e).remaining > 0
-  && caps(e) ⊇ req.required                          // tools, vision, json_schema
-  && e.context >= req.estTokens + req.maxTokens
-  && e.output_modalities.contains(Text)              // never route chat to an audio model
-  && req.input_modalities ⊆ e.input_modalities
+```
+model "low"            → mode=low,  class=auto
+model "free-smart"     → mode=free, class=smart
+model "auto"           → mode=<default>, class=auto
+model "groq/llama-3.3" → pin: no mode, no routing
+header X-Lanemux-Mode  → overrides the mode, keeps the class
+```
+
+A mode is a policy:
+
+```toml
+[modes.low]
+label            = "Low cost"
+max_price        = { input = 0.50, output = 1.50 }   # USD per Mtok
+max_request_cost = 0.02                              # worst case, USD
+monthly_budget   = 10.0
+min_quality      = 0.55
+objective        = "cost"                            # quality | cost | value
+on_budget_end    = "degrade"                          # degrade | fail
+```
+
+`min_quality` is what separates "cheap" from "false economy". A $0.10/Mtok model that cannot emit a valid tool call costs more than a $0.30 one that can.
+
+## 2. Eligibility (hard filter)
+
+```rust
+eligible = endpoints.filter(|e|
+    e.up
+    && e.output_modalities.contains(Text)
+    && req.input_modalities ⊆ e.input_modalities
+    && e.caps ⊇ req.required                       // tools, vision, json_schema
+    && e.context >= req.est_tokens + req.max_tokens
+    && e.price_known                               // no price, no ceiling
+    && e.price <= mode.max_price                   // per-direction
+    && worst_case_cost(e, req) <= mode.max_request_cost
+    && mode.budget_remaining >= worst_case_cost(e, req)
 )
 ```
 
-The modality line is not theoretical. Of the 15 zero-priced models in OpenRouter's catalog on 2026-12-07, two are text-to-audio generators with `pricing: 0`. A free filter alone would happily send a chat completion to one of them and get a truncated audio payload back.
+Three of those lines are the whole cost story:
 
-Note what is *not* here: price ranking, "cheapest wins", any notion of credits. Free is binary. If `eligible` is empty the request does not proceed to scoring — it proceeds to the degradation ladder.
+- **`price_known`.** A model with no price from the provider, models.dev, or config is excluded from any capped mode. You cannot promise a ceiling on an unknown number. It stays eligible in `best`.
+- **`worst_case_cost`.** `est_in × price_in + max_tokens × price_out`. Ranking on the *expected* cost is fine, but admission must use the worst case, or one long completion blows the monthly budget.
+- **`budget_remaining`.** Checked before dispatch, not after. The ledger is optimistic, so concurrent requests cannot all take the last cent.
 
-Token estimation without per-model tokenizers: `estTokens = chars / 3.6` clamped by a 10% safety margin, calibrated per provider family from reported `usage.prompt_tokens` once enough samples exist. Cheap, and errs upward.
+Note the modality line — it is not theoretical. Two of the fifteen zero-priced models on OpenRouter are text-to-audio generators. Price alone would route a chat completion into one.
 
-## 2. Scoring
+## 3. Objectives
+
+Eligibility leaves a set. The mode decides how to rank it:
 
 ```
-score = 0.40 · quality[tier]
-      + 0.20 · reliability          // 1 − EWMA(error)
-      + 0.15 · latency              // exp(−EWMA(ttft_ms) / 2000)
-      + 0.15 · headroom             // min(1, remaining / soft_cap)
-      + 0.10 · affinity             // same endpoint as the session, or last success
+health    = 0.40·reliability + 0.30·latency + 0.30·headroom          (0..1)
+cost_score = 1 − min(1, expected_cost / mode.max_request_cost)      (0..1)
+
+quality : score = 0.55·quality    + 0.35·health + 0.10·affinity
+cost    : score = 0.55·cost_score + 0.35·health + 0.10·affinity
+value   : score = 0.55·√(quality·cost_score) + 0.35·health + 0.10·affinity
 ```
 
-Tie-break, in order: sooner quota reset (spend the window that refills first), then fewer recent switches, then alphabetical (deterministic output is a debugging feature).
+- `free` mode has `max_request_cost = 0`, so every candidate scores `cost_score = 1` and the objective collapses to `quality` — "best free model", expressed as a special case rather than a separate code path.
+- `cost` never trades below the floor: candidates under `min_quality` were already removed by eligibility. Among what remains, cheapest wins unless it is visibly unreliable.
+- `value` is the interesting one: it prefers a $0.30 model at quality 0.85 over a $0.05 model at 0.56, which is usually what people mean by "low cost".
 
-Two deliberate choices:
+Ties break on: cheaper, then more headroom, then fewer recent switches, then alphabetical (deterministic output is a debugging feature).
 
-- **Quality is weighted highest but cannot win alone.** At 0.40, a tier-5 model with a broken breaker or no quota still loses to a tier-3 model with headroom. Availability is a large part of what "best" means here.
-- **Headroom is capped at `soft_cap`, not the real limit.** You do not want the router to burn the last 10% of a daily window on a trivial task at 09:00 and then have nothing left for the hard request at 17:00.
-
-Quality tiers are a small curated table, versioned in git, one row per model family:
-
-| tier | score | character |
-| --- | --- | --- |
-| flagship | 0.90–1.00 | frontier-class reasoning and tool use |
-| strong | 0.75–0.89 | solid general/coding, occasional slips |
-| mid | 0.55–0.74 | fine for extraction, chat, simple loops |
-| small | 0.30–0.54 | classification, short rewrites |
-| tiny | 0.00–0.29 | last resort for short completions |
-
-A family is scored once by hand when it appears; admission tests then validate that the *endpoint* behaves like its family. This is boring on purpose — a learned quality model would flip-flop with catalog churn and be impossible to debug at 2 a.m.
-
-## 3. Session stickiness
-
-Before scoring, the router looks for an existing pin:
+## 4. Session stickiness
 
 | Priority | Session key |
 | --- | --- |
-| 1 | `X-Session-Id` request header, if the client sends one |
-| 2 | `sha256(system prompt ‖ first user message)` — stable across turns of the same conversation |
+| 1 | `X-Session-Id` header, if the client sends one |
+| 2 | `sha256(system prompt ‖ first user message)` |
 | 3 | none → stateless routing |
 
-A pin holds for `sticky_ttl_minutes` (default 30) and is refreshed on each successful turn. It survives model failure only if the failure happens before the first token; otherwise the loop keeps its model and the client decides.
+A pin holds for `sticky_ttl_minutes` (default 30) and refreshes on success. It survives failure only if the failure happened before the first token; otherwise the loop keeps its model and the client decides.
 
-Stickiness is also what makes tool loops safe: the assistant messages carrying `tool_calls` were produced by one model, and its schema expectations should not change mid-loop.
+Stickiness also bounds cost: without it, every turn of a conversation could land on a different model at a different price, and no budget forecast survives that.
 
-## 4. Hedging
+## 5. Hedging
 
 Only the **pre-first-token** window is hedged, because that is the only window where a duplicate is invisible.
 
 | Condition | Value |
 | --- | --- |
-| top-2 eligible | both score ≥ 0.8 × best |
-| arm 2 starts | no first token after `hedge_after_ms` (900 ms default) |
 | arms | max 2 |
-| headroom gate | both > 50% of `soft_cap` — do not race when quota is scarce |
+| arm 2 starts | no first token after `hedge_after_ms` (900 ms) |
+| closeness | both scores ≥ 0.8 × best |
+| headroom gate | both > 50% of their quota window |
+| **cost gate** | both free, **or** duplicate worst-case ≤ 20% of remaining mode budget |
 | on settle | first byte wins, loser aborted via `AbortController` |
-| accounting | both dispatches count against the ledger |
 
-Hedging is the single biggest perceived-latency win, and the single easiest way to waste quota. Hence the headroom gate: it degrades gracefully to plain retry-on-failure when quota is tight.
+The cost gate is what keeps hedging from becoming a money leak. Racing two paid models on every slow request could triple a bill without a single visible symptom — so paid arms race only when the budget can absorb the duplicate, and `free` arms race freely because the duplicate costs nothing.
 
-## 5. Degradation ladder
+## 6. Degradation
 
-When nothing is eligible, relax in this order, annotating the response each time:
+When the ideal is unavailable, relax in order, and say so:
 
 | Step | Relaxation | Header |
 | --- | --- | --- |
-| 1 | full match | — |
-| 2 | drop `vision` (text-only answer, explain) | `X-FreeLane-Degraded: vision` |
-| 3 | drop `tools` — **only if** no `tool_calls`/`tool` messages in history | `X-FreeLane-Degraded: tools` |
-| 4 | Apple Intelligence, if text-only and `estTokens + max < 3800` | `X-FreeLane-Degraded: on-device` |
-| 5 | `503` with `Retry-After` = soonest quota reset, and a body listing every excluded endpoint and why | — |
+| 1 | exact mode and class | — |
+| 2 | drop `vision`, answer in text | `degraded=vision` |
+| 3 | drop `tools` — **only if** no `tool_calls`/`tool` messages in history | `degraded=tools` |
+| 4 | mode budget exhausted → next cheaper mode | `mode=low->free degraded=budget` |
+| 5 | on-device, if text-only and it fits ~3.8k | `degraded=on-device` |
+| 6 | `503` + `Retry-After` = soonest quota reset, body listing every excluded endpoint and why | — |
 
-Step 3 is deliberately conditional. Dropping tools in the middle of a tool loop produces a model that talks about calling a function instead of calling it — the worst possible failure mode, because it looks like success.
+Step 3 is conditional on purpose. Dropping tools mid-loop produces a model that *talks about* calling a function instead of calling it — the worst failure mode, because it looks like success.
 
-Step 4 is the promised "always up" floor, and it is honest about its limits: ~4k context, no images, tools only if the on-device model is verified to support them. For a coding agent it will almost never qualify; for a short daily task at the end of the month it is exactly right.
+Step 4 is the reason modes are worth having: a script on `low` in the last week of the month gets slower and cheaper instead of failing, and the header tells it why.
 
-## 6. Circuit breaker
+## 7. Circuit breaker
 
 Per endpoint, sliding window of the last 20 outcomes.
 
 | Trigger | Cooldown |
 | --- | --- |
 | error rate > 50% with ≥ 5 samples | open 30 s |
-| `429` | `Retry-After`, minimum 30 s |
-| `401 / 402 / 403` | open 10 min — credential or entitlement, do not retry-loop |
+| `429` | `Retry-After`, min 30 s |
+| `402` | 15 min — out of credit, and retrying spends nothing but annoys everyone |
+| `401 / 403` | 10 min — credential or entitlement, never transient |
 | repeated malformed tool arguments | open 5 min for `tools` requests only |
 | half-open trial succeeds | close, reset window |
 
-`401/402/403` are treated as long outages because they are never transient: a revoked key or exhausted monthly allowance will not fix itself in 30 seconds, and hammering it is both useless and rude to the provider.
+`401/402/403` get long cooldowns because they never fix themselves in 30 seconds, and hammering a dead key is both useless and rude to the provider.
 
-## Worked example
+## Worked example — `low`
 
-Request: agent turn, 3 tools, 42k estimated tokens, `auto`.
+Request: agent turn, 3 tools, 42k estimated input, `max_tokens` 4096, budget has $6.40 left.
 
 ```
-eligible (free, closed breaker, quota left, tools, ctx ≥ 42k+4k)
-  openrouter/glm-4.6:free     tier .88  rel .97  lat .71  hd .80  aff .10 → .352+.194+.107+.120+.010 = .783
-  zen/kimi-k2:free            tier .84  rel .99  lat .64  hd .55  aff .00 → .336+.198+.096+.083+.000 = .713
-  go/qwen3-coder:free         tier .80  rel .90  lat .86  hd .30  aff .00 → .320+.180+.129+.045+.000 = .674
-  copilot/gpt-4.1 (free tier) tier .82  rel .95  lat .55  hd .95  aff .00 → .328+.190+.083+.143+.000 = .744
+mode low: max_price {in 0.50, out 1.50}/Mtok, max_request_cost 0.02, floor 0.55
 
-rank: glm .783 · copilot .744 · kimi .713 · qwen .674
-hedge? top-2 within 0.8×best (.626) → yes, and both have headroom
-dispatch glm; no token by 900 ms → start copilot; copilot emits first → abort glm
-response header: endpoint=copilot/gpt-4.1 score=.744 why=hedge-win,quality,headroom
+worst_case = 42k·p_in + 4096·p_out
+  groq/llama-3.3-70b      p .59/1.79  worst .0103  q .78  → admitted
+  cerebras/qwen-3-32b     p .40/0.80  worst .0069  q .72  → admitted
+  openrouter/mistral-small p .20/0.60 worst .0045  q .61  → admitted
+  openrouter/llama-4-scout p .08/0.30 worst .0033  q .49  → REJECTED, under floor
+
+health: groq .93 · cerebras .88 · openrouter .71
+cost_score vs 0.02: .485 · .655 · .775
+
+score (objective=cost):
+  cerebras  .55·.655 + .35·.88 + .10·0 = .668
+  openrouter .55·.775 + .35·.71 + .10·0 = .675
+  groq      .55·.485 + .35·.93 + .10·0 = .592
+
+rank: openrouter .675 · cerebras .668 · groq .592
+hedge? top two within .8×best and duplicate cost .0113 < 20% of 6.40 → yes
+dispatch openrouter; first token in 700ms → settle
+header: provider=openrouter/mistral-small score=.675 mode=low why=cost,headroom
 ```
 
-Both dispatches are charged to their ledgers. The next identical session pins Copilot, so the hedge cost is paid once per conversation, not once per turn.
+Note what happened: the cheapest model was rejected for being below the quality floor, and the winner was *not* the cheapest survivor. That is the whole design in one example.
 
 ## What routing deliberately does not do
 
-- **No learned quality ranking.** Reliability is learned; taste is curated.
-- **No cross-provider prompt caching.** It would require rewriting prompts per provider and would break stickiness.
+- **No learned quality ranking.** Reliability and latency are learned; taste is curated.
+- **No cross-provider prompt caching.** It requires rewriting prompts per provider and breaks stickiness.
 - **No mid-stream migration.** Never. See DESIGN § Failure semantics.
-- **No paid escape hatch.** Not even under `FREELANE_ALLOW_PAID`. That switch is the whole product failing.
+- **No silent mode escalation.** A request never moves from `free` to a paid mode because a free model was slow. Cost changes only downward, and only with a header saying so.

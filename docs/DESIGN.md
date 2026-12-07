@@ -2,7 +2,7 @@
 
 ## Goals
 
-1. **Zero cost, structurally.** Price is a filter applied before scoring. No code path can bill a paid provider unless the user opted in at setup.
+1. **Cost is a dial, never a surprise.** Every request runs under a named mode that declares its own ceiling and budget. Cost is enforced at admission, before anything is dispatched, and reconciled from real `usage` afterwards. A request never escalates to a dearer mode on its own; it only ever degrades to a cheaper one.
 2. **Always answer.** One call survives a provider dying mid-request, two providers being rate-limited, and every remote being down — ending on-device.
 3. **Provider-agnostic.** The router knows nothing about vendors. A provider is configuration; a preset is pre-filled configuration.
 4. **Fast.** < 1 ms p99 of routing decisions, < 15 ms p95 of proxy overhead. Everything the hot path needs is in memory.
@@ -12,7 +12,41 @@
 
 ## Non-goals
 
-Multi-user auth, hosting, spending money by default, benchmarking, cross-provider prompt caching, protocols other than OpenAI (plus a thin Anthropic shim if a client insists).
+Multi-user auth, hosting, unbounded spending, benchmarking, cross-provider prompt caching, protocols other than OpenAI (plus Anthropic and Gemini through their OpenAI-compatible endpoints).
+
+## Modes
+
+A mode is the unit of policy. It is what a client selects, and what the router obeys.
+
+```toml
+[modes.free]
+label            = "Free"
+max_price        = { input = 0.0, output = 0.0 }
+max_request_cost = 0.0
+monthly_budget   = 0.0
+min_quality      = 0.0
+objective        = "quality"
+on_budget_end    = "fail"        # free has nothing to degrade to but on-device
+
+[modes.low]
+label            = "Low cost"
+max_price        = { input = 0.50, output = 1.50 }
+max_request_cost = 0.02
+monthly_budget   = 10.0
+min_quality      = 0.55
+objective        = "cost"
+on_budget_end    = "degrade"     # low -> free
+```
+
+Design constraints that matter:
+
+- **Modes are configuration.** Adding `balanced`, `best`, or `client-x` is a `[modes.*]` block and a new model ID; no code changes.
+- **Every mode has a budget and a quality floor.** A mode with no floor will happily route to a model that cannot hold a tool schema, which is more expensive than the model it replaced.
+- **Only downward degradation.** `low` may fall to `free`; `free` may never rise to `low`. Cost surprises are the one failure this product cannot have.
+- **Model IDs are derived, not enumerated.** `[modes.X]` plus the class list yields `X`, `X-fast`, `X-smart`, `X-long`, `X-vision`, all served from `/v1/models`.
+- **`free` is a mode, not a special case.** `max_request_cost = 0` makes `cost_score` constant, so the `quality` objective naturally means "best free model". One code path, not two.
+
+See [`ROUTING.md`](ROUTING.md) § Objectives for how each mode ranks its eligible set.
 
 ## Stack
 
@@ -60,24 +94,35 @@ OpenAI-compatible HTTP (`/chat/completions`, `/models`) is the only upstream tra
 | `github_copilot` | GitHub OAuth token → short-lived Copilot token, refreshed in the background |
 | `device_flow` | reserved for future OAuth providers |
 
-Credentials are always references. A literal key in `freelane.toml` is rejected, not merely discouraged.
+Credentials are always references. A literal key in `lanemux.toml` is rejected, not merely discouraged.
 
-### 3. Free rule and limits
+### 3. Price and limits
+
+Price is what modes are enforced against, so it needs a trust hierarchy rather than a single source:
+
+| Source | Used when | Freshness |
+| --- | --- | --- |
+| provider `/models` | it publishes `pricing` (OpenRouter does, most do not) | every sync |
+| [models.dev](https://models.dev) | the provider publishes nothing; 9,898 models, 327 providers | every sync |
+| `[pricing.override]` in config | you know better, or you are behind a reseller | at load |
+| none | nothing knows | excluded from every capped mode |
 
 ```toml
-free   = { kind = "pricing_zero" }         # /models reports price 0
-free   = { kind = "id_suffix", value = ":free" }
-free   = { kind = "all" }                   # local runtime
-free   = { kind = "allow", models = ["a", "b"] }
-limits = { rpm = 20, rpd = 50, monthly = 50, reset = "monthly:UTC+0" }
+pricing = { source = "provider" }            # trust /models
+pricing = { source = "models.dev" }          # look it up
+pricing = { source = "all_free" }            # local runtime
+pricing = { override = { "llama-3.3-70b" = { input = 0.59, output = 0.79 } } }
+limits  = { rpm = 20, rpd = 50, monthly = 2000, reset = "monthly:UTC+0" }
 limits.headers = { remaining = "x-ratelimit-remaining-requests", reset = "x-ratelimit-reset-requests" }
 ```
+
+A model whose price is unknown is **not rare** — most providers omit pricing — and treating "unknown" as "free" is how a project accidentally spends money. It is excluded from `free`, `low` and any capped mode, and stays available in `best` with a warning on `/_system/catalog`.
 
 `limits` is an *estimate seed*; `429` and `Retry-After` are the truth and always win. Providers that publish nothing get conservative defaults and learn from failures.
 
 ### Presets
 
-A preset is a TOML fragment: base URL, auth strategy, free rule, limits, and a few quirks. Adding a provider to the product is adding a fragment, not adding code. See [`PROVIDERS.md`](PROVIDERS.md).
+A preset is a TOML fragment: base URL, auth strategy, price source, limits, and a few quirks. Adding a provider to the product is adding a fragment, not adding code. See [`PROVIDERS.md`](PROVIDERS.md).
 
 ## Request lifecycle
 
@@ -104,8 +149,8 @@ Steps 3–5 do no I/O. The store is written after the response settles.
 | eligible set empty | nothing matches | degradation ladder → `503` + `Retry-After` |
 | connect / headers | timeout, 5xx, 429 | next candidate, max 3, still zero tokens emitted |
 | hedging window | no first token by deadline | start arm 2, first byte wins, abort loser |
-| after first token | upstream stream error | **never retry.** SSE `error` with `freelane.partial=true`, then stop. Mark breaker. |
-| after first token, opted in | `X-FreeLane-Retry: safe` on an idempotent, tool-free request | one restart allowed |
+| after first token | upstream stream error | **never retry.** SSE `error` with `lanemux.partial=true`, then stop. Mark breaker. |
+| after first token, opted in | `X-Lanemux-Retry: safe` on an idempotent, tool-free request | one restart allowed |
 | tool arguments | truncated or invalid JSON | one repair pass on the same model, then fail that call |
 
 A truncated stream is not a routing failure. Restarting it silently would duplicate output, corrupt tool-call state, and double-charge quota.
@@ -124,6 +169,21 @@ quota_windows(provider, kind, window_start, limit, used, confidence, reset_at)
 - `confidence` decays; a low-confidence window still orders candidates but does not gate probing or hedging.
 
 When the ledger is wrong, it is wrong by being too cautious — costing latency, never money.
+
+## Spend ledger
+
+Quota is "how many requests"; spend is "how much money", and modes care about both.
+
+```
+spend(mode, provider, period, usd, confidence)
+```
+
+- Charged from the provider's reported `usage` (prompt, completion, cached tokens) at the price that was in force at dispatch time — never at today's price, because a repricing mid-month must not rewrite history.
+- When a provider reports no usage, estimate from the token counter used for admission and mark the row `estimated`, so `lanemux spend` can say how much of the total is guesswork.
+- Reconciled against the provider's own billing dashboard at setup and on demand, which catches systematic drift in one step.
+- `monthly_budget` is enforced at admission using worst-case cost, so the budget can be slightly under-spent but never over.
+
+The `objectives` in [`ROUTING.md`](ROUTING.md) rank by *expected* cost; admission enforces *worst-case* cost. Ranking optimistic and admitting pessimistic is what keeps a cheap mode from quietly becoming an expensive one.
 
 ## Catalog sync
 
@@ -153,7 +213,7 @@ Before a model is routable it runs four tiny probes, once per model version, a f
 
 Results are stored with a date and model version. **Observed caps override declared caps** for routing. A model that passes `smoke` but fails `tools` is still eligible for `auto-fast`, never for `auto`.
 
-Admission is quota-aware: a few probes per hour per provider, skipped when headroom is low. `freelane init` runs it once so the first request is already fast.
+Admission is quota-aware: a few probes per hour per provider, skipped when headroom is low. `lanemux init` runs it once so the first request is already fast.
 
 ## Setup subsystem
 
@@ -173,7 +233,7 @@ Full behaviour in [`SETUP.md`](SETUP.md). The design constraints that matter:
 
 ## Storage
 
-SQLite in WAL mode at the platform config dir (`~/Library/Application Support/freelane/freelane.db` on macOS, `~/.local/state/freelane/` on Linux).
+SQLite in WAL mode at the platform config dir (`~/Library/Application Support/lanemux/lanemux.db` on macOS, `~/.local/state/lanemux/` on Linux).
 
 | Table | Contents | Retention |
 | --- | --- | --- |
@@ -181,13 +241,14 @@ SQLite in WAL mode at the platform config dir (`~/Library/Application Support/fr
 | `health` | sliding outcomes per endpoint | 24 h |
 | `quota_windows` | ledger | current |
 | `model_evidence` | admission results | per model version |
-| `requests` | metadata only: endpoint, tokens, latency, outcome | 7 days |
+| `spend` | per-mode, per-provider USD from real `usage` | current month |
+| `requests` | metadata only: endpoint, tokens, cost, latency, outcome | 7 days |
 
 Prompts and completions are **not** stored by default. Body logging is opt-in and redacted.
 
 ## Configuration
 
-`freelane.toml` (project, then user), overridden by `FREELANE_*` env, then flags.
+`lanemux.toml` (project, then user), overridden by `LANEMUX_*` env, then flags.
 
 ```toml
 [server]
@@ -198,10 +259,24 @@ bind = "127.0.0.1"
 hedge_after_ms = 900
 max_attempts = 3
 sticky_ttl_minutes = 30
+default_mode = "low"
+
+[modes.free]
+max_price = { input = 0.0, output = 0.0 }
+max_request_cost = 0.0
+objective = "quality"
+
+[modes.low]
+max_price = { input = 0.50, output = 1.50 }
+max_request_cost = 0.02
+monthly_budget = 10.0
+min_quality = 0.55
+objective = "cost"
+on_budget_end = "degrade"
 
 [providers.openrouter]
 preset = "openrouter"
-key = "keychain:freelane/openrouter"
+key = "keychain:lanemux/openrouter"
 
 [quality]
 # curated family → 0.0–1.0, versioned in git
@@ -212,7 +287,7 @@ key = "keychain:freelane/openrouter"
 - Binds `127.0.0.1`; `0.0.0.0` requires an explicit flag and prints a warning.
 - One bearer key for local clients, constant-time compared.
 - Provider credentials from the macOS Keychain (`keychain:` refs) or env. Literal keys in config are a hard error.
-- No prompt or completion logging by default; `X-FreeLane-Log: body` is per-request and still redacted.
+- No prompt or completion logging by default; `X-Lanemux-Log: body` is per-request and still redacted.
 - `/_system/*` requires the client key and is never proxied upstream.
 
 ## Observability

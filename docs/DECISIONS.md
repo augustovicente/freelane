@@ -68,7 +68,7 @@ Short records of choices that are expensive to reverse. Revised after the owner'
 
 **Why.** Partial output is a fact; pretending otherwise corrupts it.
 
-**Exception.** Per-request opt-in via `X-FreeLane-Retry: safe` for idempotent, tool-free requests. Off by default.
+**Exception.** Per-request opt-in via `X-Lanemux-Retry: safe` for idempotent, tool-free requests. Off by default.
 
 ## ADR-008 — Stable virtual model IDs
 
@@ -84,11 +84,11 @@ Short records of choices that are expensive to reverse. Revised after the owner'
 
 **Why.** Single process, single user, tiny data, and quota state must survive restarts. SQLite gives durable windows and ad-hoc inspection (`sqlite3` on a live gateway) for free, and `rusqlite` with the `bundled` feature removes the system dependency. Redis would be a second daemon for zero benefit.
 
-## ADR-010 — Free by default; paid only on explicit opt-in
+## ADR-010 — Free by default; paid only on explicit opt-in *(superseded by ADR-013)*
 
 **Context.** The first design had no paid path at all, deliberately. Making this a public tool for arbitrary setups changes the equation: someone with only a paid Groq key should be able to use the router.
 
-**Decision.** `max_cost` defaults to `0.0`. Reaching a paid provider requires `freelane init --allow-paid`, which prints a warning and writes `allow_paid = true` explicitly into the config. The router never silently crosses from free to paid at runtime.
+**Decision.** `max_cost` defaults to `0.0`. Reaching a paid provider requires `lanemux init --allow-paid`, which prints a warning and writes `allow_paid = true` explicitly into the config. The router never silently crosses from free to paid at runtime.
 
 **Why.** The promise that matters is "does not surprise you with a bill". An explicit, one-time, visible opt-in preserves that while not making the tool useless for someone whose only key is paid.
 
@@ -96,7 +96,7 @@ Short records of choices that are expensive to reverse. Revised after the owner'
 
 ## ADR-011 — Distribution: crates.io + Homebrew tap + release binaries
 
-**Decision.** Publish to crates.io (`cargo install freelane`), maintain `augustovicente/homebrew-tap` with a formula generated per release, ship GitHub Release artifacts for macOS arm64/x86_64 and Linux x86_64/arm64, and an `install.sh` that selects the right one.
+**Decision.** Publish to crates.io (`cargo install lanemux`), maintain `augustovicente/homebrew-tap` with a formula generated per release, ship GitHub Release artifacts for macOS arm64/x86_64 and Linux x86_64/arm64, and an `install.sh` that selects the right one.
 
 **Why.** Each channel serves a different person: Rust users expect `cargo install`; macOS users expect `brew`; everyone else wants one `curl | sh`. All three are generated from the same tagged build, so there is no second source of truth.
 
@@ -104,8 +104,33 @@ Short records of choices that are expensive to reverse. Revised after the owner'
 
 ## ADR-012 — Setup is a component, not documentation
 
-**Decision.** `freelane init` detects existing credentials, verifies them, probes the pool, writes config, wires clients, installs a service and runs a smoke request. It is specified in [`SETUP.md`](SETUP.md) and tested like any other subsystem.
+**Decision.** `lanemux init` detects existing credentials, verifies them, probes the pool, writes config, wires clients, installs a service and runs a smoke request. It is specified in [`SETUP.md`](SETUP.md) and tested like any other subsystem.
 
 **Why.** "Easy and as automated as possible" was an explicit requirement, and the alternative — a README with fifteen manual steps — is how tools like this die. The hard part is not the wizard; it is detection, because most people already have keys installed by other tools and should never be asked to paste them again.
 
 **Consequence.** Setup has a maintenance cost tied to other tools' storage formats (notably OpenCode's `auth.json`). That dependency is isolated behind one detection module so it can break without touching the router.
+
+## ADR-013 — Modes are the product; cost is a policy dimension
+
+**Context.** The project started as a free-model router. The owner redirected it: the value is being an AI gateway with a *selectable* cost profile — `free`, `low cost`, and more later — mapping whatever is available in real time.
+
+**Decision.** A mode is a named policy (cost ceiling, per-request worst case, monthly budget, quality floor, objective, degradation behaviour). Clients select a mode through the model ID (`low`, `free-smart`) or the `X-Lanemux-Mode` header. Modes are config, not code.
+
+**Why.**
+- **The real question is "what am I willing to spend", not "is it free".** Someone with a $10/month budget does not want either extreme; they want the cheapest thing that is still good, and to stop at the budget.
+- **A separate `free` product would fork the codebase.** With modes, `free` is `max_request_cost = 0` and the same router runs it. One engine, several policies.
+- **Degradation becomes a product feature.** `low` running out of budget falls to `free` instead of failing, which is exactly what a background script needs on the 28th of the month.
+
+**Consequence.** Cost must be known to enforce a ceiling, which forces the pricing hierarchy in ADR-014 — and makes "unknown price" a first-class routing concept rather than an edge case.
+
+**Supersedes:** ADR-010's framing. Paid modes still require an explicit opt-in at setup, and the router still never escalates from a cheaper mode to a dearer one on its own.
+
+## ADR-014 — Price has a trust hierarchy, and unknown price is ineligible
+
+**Context.** Most providers do not publish prices in `/models`. OpenRouter does. Groq, Cerebras and the local runtimes do not. A cost ceiling cannot be enforced against a number nobody knows.
+
+**Decision.** Resolve price in order: the provider's own `/models`, then [models.dev](https://models.dev) (9,898 models across 327 providers), then an explicit `[pricing.override]`. If none yields a price, the model is **excluded from every cost-capped mode** and remains available only in `best`, flagged on `/_system/catalog`.
+
+**Why.** The alternative — treating unknown as free, or as zero — turns a budget guarantee into a guess, and the failure is silent: you find out from a statement. models.dev removes the problem for almost every hosted model, so the fallback is rarely needed, but "rarely" is not "never", and the policy has to be decided rather than discovered.
+
+**Consequence.** `lanemux spend` can report how much of a month's total came from estimated rather than reported usage, so the uncertainty is visible instead of hidden.

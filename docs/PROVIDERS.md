@@ -12,13 +12,13 @@ OpenAI-compatible HTTP only: `POST {base_url}/chat/completions` and `GET {base_u
 
 ```toml
 auth = { type = "none" }
-auth = { type = "bearer", key = "keychain:freelane/openrouter" }
+auth = { type = "bearer", key = "keychain:lanemux/openrouter" }
 auth = { type = "bearer", key = "env:GROQ_API_KEY" }
-auth = { type = "header", headers = { "X-Api-Key" = "keychain:freelane/acme" } }
+auth = { type = "header", headers = { "X-Api-Key" = "keychain:lanemux/acme" } }
 auth = { type = "github_copilot", token = "gh:cli" }
 ```
 
-`key` must be a reference — `keychain:`, `env:`, or `gh:` (read `gh auth token` at startup). A literal secret in the config is rejected with an error that tells the user to run `freelane providers add`, because a config file ends up in dotfiles repos.
+`key` must be a reference — `keychain:`, `env:`, or `gh:` (read `gh auth token` at startup). A literal secret in the config is rejected with an error that tells the user to run `lanemux providers add`, because a config file ends up in dotfiles repos.
 
 `github_copilot` is the only strategy with real logic: exchange the GitHub token for a short-lived Copilot token, refresh it in the background, attach the required identity headers.
 
@@ -44,7 +44,7 @@ Every provider defines "free" differently, so it is data:
 | `opencode` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | promotions rotate out without notice |
 | `opencode-go` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | plan windows; verify base URL in M0 |
 | `copilot` | `https://api.githubcopilot.com` | `github_copilot` | `allow` | monthly allowance; token lifetime ~30 min |
-| `apple` | `stdio://freelane-apple` | none | `all` | on-device, ~4k context, last resort |
+| `apple` | `stdio://lanemux-apple` | none | `all` | on-device, ~4k context, last resort |
 | `groq` | `https://api.groq.com/openai/v1` | bearer | `pricing_zero` | very fast; free tier is per-model |
 | `cerebras` | `https://api.cerebras.ai/v1` | bearer | `pricing_zero` | fast |
 | `together` | `https://api.together.xyz/v1` | bearer | `allow` | free list is explicit |

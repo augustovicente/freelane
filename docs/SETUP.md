@@ -1,17 +1,17 @@
 # Setup
 
-The requirement is blunt: a person with a different setup should get to a working router without reading this file. So `freelane init` is a component with a spec, not a convenience wrapper.
+The requirement is blunt: a person with a different setup should get to a working router without reading this file. So `lanemux init` is a component with a spec, not a convenience wrapper.
 
 ## The one command
 
 ```bash
-freelane init
+lanemux init
 ```
 
 Roughly 30 seconds, and at the end a gateway is running on `127.0.0.1:8787` and at least one client is pointed at it.
 
 ```
-freelane init
+lanemux init
 
   detecting credentials
   ✓ openrouter        from ~/.local/share/opencode/auth.json
@@ -29,11 +29,11 @@ freelane init
   probing new free models (37)  ████████████████████ 37/37
   ✓ 31 usable · 4 no tools · 2 failed context
 
-  writing ~/.config/freelane/freelane.toml           (0600)
+  writing ~/.config/lanemux/lanemux.toml           (0600)
   writing ~/.config/opencode/opencode.jsonc          (backup: .bak)
-  installing launchd service                          freelane.serve
+  installing launchd service                          lanemux.serve
 
-  ready → http://127.0.0.1:8787/v1   (key in FREELANE_KEY)
+  ready → http://127.0.0.1:8787/v1   (key in LANEMUX_KEY)
   first request: auto → openrouter/glm-4.6:free (tier 3, 1.2s)
 ```
 
@@ -53,7 +53,7 @@ Nothing is written in this phase. Every source is read-only.
 | | `127.0.0.1:1234/v1` | LM Studio |
 | | `127.0.0.1:8000/v1` | vLLM |
 | | `127.0.0.1:8080/v1` | llama.cpp |
-| Apple helper | `freelane-apple --probe` | on-device availability |
+| Apple helper | `lanemux-apple --probe` | on-device availability |
 
 Reading another app's auth store is only ever a *proposal*. The key is displayed masked, and nothing is imported without a yes. A key is copied into the Keychain; the original file is never modified.
 
@@ -77,9 +77,9 @@ Models that fail `tools` are recorded and routed only to `auto-fast`. Models tha
 
 | File | Contents | Mode |
 | --- | --- | --- |
-| `~/.config/freelane/freelane.toml` | providers, limits, router defaults | `0600` |
+| `~/.config/lanemux/lanemux.toml` | providers, limits, router defaults | `0600` |
 | Keychain | one entry per provider key | — |
-| `~/.local/state/freelane/freelane.db` | catalog, ledger, evidence | `0600` |
+| `~/.local/state/lanemux/lanemux.db` | catalog, ledger, evidence | `0600` |
 
 Credentials land in the Keychain, and the config holds `keychain:` references only. On Linux, the equivalent is the Secret Service (`libsecret`) with an env fallback.
 
@@ -89,8 +89,8 @@ Detected clients are offered a patch, with a backup and a diff:
 
 | Client | Action |
 | --- | --- |
-| OpenCode / Orca | add `providers.freelane` to `opencode.jsonc` |
-| shell | print `export FREELANE_KEY=…` and a `curl` example |
+| OpenCode / Orca | add `providers.lanemux` to `opencode.jsonc` |
+| shell | print `export LANEMUX_KEY=…` and a `curl` example |
 | dotfiles | `init --print-config` emits a config with no secrets for committing |
 
 Nothing is patched without a yes, and the exact block is shown first.
@@ -99,11 +99,11 @@ Nothing is patched without a yes, and the exact block is shown first.
 
 | Platform | Mechanism |
 | --- | --- |
-| macOS | `~/Library/LaunchAgents/dev.freelane.serve.plist`, `KeepAlive`, logs in `~/Library/Logs/freelane/` |
-| Linux | `~/.config/systemd/user/freelane.service`, `Restart=always` |
-| other | `freelane serve` output, and a printed warning that nothing supervises it |
+| macOS | `~/Library/LaunchAgents/dev.lanemux.serve.plist`, `KeepAlive`, logs in `~/Library/Logs/lanemux/` |
+| Linux | `~/.config/systemd/user/lanemux.service`, `Restart=always` |
+| other | `lanemux serve` output, and a printed warning that nothing supervises it |
 
-`freelane service uninstall` reverses it.
+`lanemux service uninstall` reverses it.
 
 ### 8. Smoke
 
@@ -130,11 +130,11 @@ One real request through `auto`, showing which model answered and how long it to
 The recovery path when something is wrong. No arguments, one page, exits non-zero if unhealthy:
 
 ```
-freelane doctor
+lanemux doctor
 
   service     running, pid 4821, up 3d 02h
   bind        127.0.0.1:8787
-  config      ~/.config/freelane/freelane.toml (ok)
+  config      ~/.config/lanemux/lanemux.toml (ok)
   database    ok, 1.2 MB, wal
 
   provider      auth        quota            health
