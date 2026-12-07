@@ -22,9 +22,10 @@ sticky_ttl_minutes = 30
 max_cost = 0.0
 
 # A preset fills base_url, auth, free and limits. Override any field.
+# This preset reads env:OPENROUTER_API_KEY; on macOS you can switch to
+# keychain:freelane/openrouter after storing the key with `freelane providers add`.
 [providers.openrouter]
 preset = "openrouter"
-key = "keychain:freelane/openrouter"
 
 # Anything OpenAI-compatible works with no code and no preset.
 [providers.myllm]
