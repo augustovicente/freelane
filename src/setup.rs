@@ -10,7 +10,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
@@ -31,8 +31,17 @@ use crate::store;
 
 pub const DEFAULT_CONFIG_RELATIVE: &str = ".config/lanemux/lanemux.toml";
 pub const KEYCHAIN_PREFIX: &str = "lanemux/";
+/// Keychain service holding the local client key (`lanemux key`).
+pub const CLIENT_KEY_SERVICE: &str = "lanemux/client";
+/// Environment variable every client sends as `Authorization: Bearer ...`.
+pub const CLIENT_KEY_ENV: &str = "LANEMUX_KEY";
+/// A LaunchAgent inherits a minimal PATH, so the service definition sets one.
+/// Homebrew comes first: that is where `gh` lives on Apple Silicon.
+pub const SERVICE_PATH_BASE: &str =
+    "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(8);
 const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(1_200);
+const DOCTOR_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct CommandOutput {
@@ -1360,6 +1369,241 @@ fn jsonc_diff(old: &str, new: &str) -> String {
     out
 }
 
+// ---- client key ---------------------------------------------------------
+
+/// Where `init` keeps the local client key. 0600, and also the file systemd
+/// reads with `EnvironmentFile=`.
+pub fn client_key_path(env: &SetupEnv) -> PathBuf {
+    env.home.join(".config/lanemux/lanemux.env")
+}
+
+fn parse_key_file(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(value) = line.strip_prefix("LANEMUX_KEY=") else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+        if !value.is_empty() {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+fn env_file_contents(key: &Secret) -> String {
+    format!(
+        "# lanemux client key. Read with `lanemux key`; systemd loads it as LANEMUX_KEY.\nLANEMUX_KEY={}\n",
+        key.expose()
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientKeySource {
+    Environment,
+    File,
+    Keychain,
+    Generated,
+}
+
+impl ClientKeySource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Environment => "environment",
+            Self::File => "file",
+            Self::Keychain => "Keychain",
+            Self::Generated => "generated",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ClientKeyOutcome {
+    pub secret: Secret,
+    pub source: ClientKeySource,
+    /// The durable copy, always written before the service references it.
+    pub path: PathBuf,
+    pub notes: Vec<String>,
+}
+
+fn keychain_client_key(env: &SetupEnv) -> Option<Secret> {
+    if !env.commands_enabled {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = env
+            .command(
+                "security",
+                &[
+                    "find-generic-password".to_owned(),
+                    "-s".to_owned(),
+                    CLIENT_KEY_SERVICE.to_owned(),
+                    "-w".to_owned(),
+                ],
+            )
+            .ok()?;
+        if output.success() {
+            let value = output.stdout.trim();
+            if !value.is_empty() {
+                return Some(Secret::new(value.to_owned()));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let output = env
+            .command(
+                "secret-tool",
+                &[
+                    "lookup".to_owned(),
+                    "service".to_owned(),
+                    CLIENT_KEY_SERVICE.to_owned(),
+                ],
+            )
+            .ok()?;
+        if output.success() {
+            let value = output.stdout.trim();
+            if !value.is_empty() {
+                return Some(Secret::new(value.to_owned()));
+            }
+        }
+        None
+    }
+}
+
+fn store_keychain_client_key(env: &SetupEnv, key: &Secret) -> Result<(), String> {
+    if !env.commands_enabled {
+        // Tests must never touch the real Keychain/Secret Service.
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = env.command(
+            "security",
+            &[
+                "add-generic-password".to_owned(),
+                "-s".to_owned(),
+                CLIENT_KEY_SERVICE.to_owned(),
+                "-a".to_owned(),
+                "lanemux".to_owned(),
+                "-w".to_owned(),
+                key.expose().to_owned(),
+                "-U".to_owned(),
+            ],
+        )?;
+        if !output.success() {
+            return Err(redact(key, &output.stderr));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let output = env.command_with_stdin(
+            "secret-tool",
+            &[
+                "store".to_owned(),
+                "--label".to_owned(),
+                CLIENT_KEY_SERVICE.to_owned(),
+                "service".to_owned(),
+                CLIENT_KEY_SERVICE.to_owned(),
+                "account".to_owned(),
+                "lanemux".to_owned(),
+            ],
+            key.expose(),
+        )?;
+        if !output.success() {
+            return Err(redact(key, &output.stderr));
+        }
+    }
+    Ok(())
+}
+
+/// The effective client key for this machine: environment, then the durable
+/// env file, then the platform keychain.
+pub fn load_client_key(env: &SetupEnv) -> Option<Secret> {
+    if let Some(value) = env.env_value(CLIENT_KEY_ENV) {
+        return Some(Secret::new(value.to_owned()));
+    }
+    if let Ok(text) = std::fs::read_to_string(client_key_path(env)) {
+        if let Some(value) = parse_key_file(&text) {
+            return Some(Secret::new(value));
+        }
+    }
+    keychain_client_key(env)
+}
+
+fn existing_client_key(env: &SetupEnv) -> Option<(Secret, ClientKeySource)> {
+    if let Some(value) = env.env_value(CLIENT_KEY_ENV) {
+        return Some((Secret::new(value.to_owned()), ClientKeySource::Environment));
+    }
+    if let Ok(text) = std::fs::read_to_string(client_key_path(env)) {
+        if let Some(value) = parse_key_file(&text) {
+            return Some((Secret::new(value), ClientKeySource::File));
+        }
+    }
+    keychain_client_key(env).map(|secret| (secret, ClientKeySource::Keychain))
+}
+
+fn generate_client_key() -> String {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+            if file.read_exact(&mut bytes).is_ok() {
+                return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            }
+        }
+    }
+    // No OS entropy source: hash as much process-unique material as there is.
+    let seed = format!(
+        "{}:{}:{:?}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default(),
+        std::thread::current().id()
+    );
+    let mut buffer = seed.into_bytes();
+    for _ in 0..4_096 {
+        buffer = crate::sha256::digest(&buffer).to_vec();
+    }
+    buffer.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Reuse the key if one exists and only generate when the machine has none.
+/// A second `init` is therefore a no-op for the key, not a silent rotation.
+pub fn ensure_client_key(env: &SetupEnv) -> anyhow::Result<ClientKeyOutcome> {
+    let path = client_key_path(env);
+    let mut notes = Vec::new();
+    let (secret, source) = match existing_client_key(env) {
+        Some(found) => found,
+        None => (
+            Secret::new(generate_client_key()),
+            ClientKeySource::Generated,
+        ),
+    };
+    if source != ClientKeySource::Keychain {
+        // The plist cannot always read the Keychain before login, so the
+        // Keychain copy is a convenience for clients, not the service seed.
+        if let Err(error) = store_keychain_client_key(env, &secret) {
+            notes.push(format!(
+                "could not store the client key in the Keychain: {error}; \
+                 the env file and service definition still carry it"
+            ));
+        }
+    }
+    write_private(&path, &env_file_contents(&secret))?;
+    Ok(ClientKeyOutcome {
+        secret,
+        source,
+        path,
+        notes,
+    })
+}
+
 // ---- service ------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -1380,10 +1624,34 @@ fn systemd_path(env: &SetupEnv) -> PathBuf {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn render_plist(env: &SetupEnv) -> String {
+fn service_path(env: &SetupEnv) -> String {
+    let mut segments = SERVICE_PATH_BASE
+        .split(':')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if let Some(inherited) = env.env_value("PATH") {
+        // Keep the Homebrew-first base, then any inherited directory that is
+        // not already covered. A longer developer PATH survives the install.
+        if inherited.len() > SERVICE_PATH_BASE.len() {
+            for segment in inherited.split(':').filter(|segment| !segment.is_empty()) {
+                if !segments.iter().any(|existing| existing == segment) {
+                    segments.push(segment.to_owned());
+                }
+            }
+        }
+    }
+    segments.join(":")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn render_plist(env: &SetupEnv, client_key: Option<&str>) -> String {
     let log_dir = env.home.join("Library/Logs/lanemux");
     let bin = env.lanemux_bin.display();
     let config = env.config_path.display();
+    let path = service_path(env);
+    let key_entry = client_key
+        .map(|key| format!("    <key>{CLIENT_KEY_ENV}</key><string>{key}</string>\n"))
+        .unwrap_or_default();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1397,6 +1665,10 @@ fn render_plist(env: &SetupEnv) -> String {
     <string>--config</string>
     <string>{config}</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>{path}</string>
+{key_entry}  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>{}</string>
@@ -1410,11 +1682,15 @@ fn render_plist(env: &SetupEnv) -> String {
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-fn render_systemd(env: &SetupEnv) -> String {
+pub fn render_systemd(env: &SetupEnv, client_key: Option<&str>) -> String {
+    let key_line = client_key
+        .map(|key| format!("Environment={CLIENT_KEY_ENV}={key}\n"))
+        .unwrap_or_default();
     format!(
-        "[Unit]\nDescription=lanemux gateway\n\n[Service]\nExecStart={} serve --config {}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=lanemux gateway\n\n[Service]\nExecStart={} serve --config {}\nEnvironmentFile={}\n{key_line}Restart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
         env.lanemux_bin.display(),
-        env.config_path.display()
+        env.config_path.display(),
+        client_key_path(env).display()
     )
 }
 
@@ -1555,10 +1831,12 @@ pub fn install_service(env: &SetupEnv, no_service: bool, dry_run: bool) -> Servi
             note: "would install (dry run)".to_owned(),
         };
     }
+    let client_key = load_client_key(env);
+    let client_key = client_key.as_ref().map(Secret::expose);
     #[cfg(target_os = "macos")]
     {
         let path = plist_path(env);
-        let contents = render_plist(env);
+        let contents = render_plist(env, client_key);
         if std::fs::create_dir_all(env.home.join("Library/Logs/lanemux")).is_err() {
             // Logs are a convenience; the service still works without them.
         }
@@ -1566,7 +1844,7 @@ pub fn install_service(env: &SetupEnv, no_service: bool, dry_run: bool) -> Servi
             .map(|existing| existing != contents)
             .unwrap_or(true);
         if changed {
-            if let Err(error) = write_plain(&path, &contents) {
+            if let Err(error) = write_private(&path, &contents) {
                 return ServiceOutcome {
                     path: Some(path),
                     changed: false,
@@ -1601,12 +1879,12 @@ pub fn install_service(env: &SetupEnv, no_service: bool, dry_run: bool) -> Servi
     #[cfg(not(target_os = "macos"))]
     {
         let path = systemd_path(env);
-        let contents = render_systemd(env);
+        let contents = render_systemd(env, client_key);
         let changed = std::fs::read_to_string(&path)
             .map(|existing| existing != contents)
             .unwrap_or(true);
         if changed {
-            if let Err(error) = write_plain(&path, &contents) {
+            if let Err(error) = write_private(&path, &contents) {
                 return ServiceOutcome {
                     path: Some(path),
                     changed: false,
@@ -1973,27 +2251,50 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
         }
         let client_path = opencode_path(env);
         let _ = wire_opencode(env, &client_path, options, &mut notes)?;
-        let service_plan = install_service(env, options.no_service, true);
+        println!(
+            "  key: would create {} (0600) and wire it in; `lanemux key` prints it",
+            client_key_path(env).display()
+        );
+        let mut service_env = env.clone();
+        service_env.config_path = config_path.clone();
+        let service_plan = install_service(&service_env, options.no_service, true);
         if let Some(path) = service_plan.path {
             println!(
                 "  would install service: {} ({})",
                 path.display(),
                 service_plan.note
             );
+            let preview = if cfg!(target_os = "macos") {
+                render_plist(&service_env, Some("__lanemux_key__"))
+            } else {
+                render_systemd(&service_env, Some("__lanemux_key__"))
+            };
+            println!(
+                "  --- {} (preview; install writes the real key) ---",
+                path.display()
+            );
+            print!("{preview}");
+            println!("  ---");
         }
         let providers = build_runtime_providers(env, &verified, options.allow_paid, copilot_direct);
         let smoked = if usable > 0 {
-            smoke(env, &providers, &evidence).await.ok()
+            match smoke(env, &providers, &evidence).await {
+                Ok(result) => {
+                    println!(
+                        "  smoke: {} mode={} {}ms",
+                        result.endpoint, result.mode, result.latency_ms
+                    );
+                    Some(result)
+                }
+                Err(error) => {
+                    println!("  smoke: {error}");
+                    notes.push(format!("smoke: {error}"));
+                    None
+                }
+            }
         } else {
             None
         };
-        match &smoked {
-            Some(result) => println!(
-                "  smoke: {} mode={} {}ms",
-                result.endpoint, result.mode, result.latency_ms
-            ),
-            None => println!("  smoke: failed, nothing written"),
-        }
         println!("  dry run: nothing written");
         return Ok(InitOutcome {
             verified,
@@ -2092,6 +2393,18 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
         });
     }
 
+    let client_key = ensure_client_key(env)?;
+    for note in &client_key.notes {
+        println!("  · {note}");
+        notes.push(note.clone());
+    }
+    println!(
+        "  key: {} in {} (0600, {}); print it with `lanemux key`",
+        CLIENT_KEY_ENV,
+        client_key.path.display(),
+        client_key.source.label()
+    );
+
     let client_config = opencode_path(env);
     let wired = wire_opencode(env, &client_config, options, &mut notes)?;
 
@@ -2099,6 +2412,7 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
     service_env.config_path = config_path.clone();
     let service = install_service(&service_env, options.no_service, options.dry_run);
 
+    let mut smoke_error = None;
     let smoked = if usable > 0 {
         let providers = build_runtime_providers(env, &verified, options.allow_paid, copilot_direct);
         match smoke(env, &providers, &evidence).await {
@@ -2110,8 +2424,9 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
                 Some(result)
             }
             Err(error) => {
-                println!("\n  smoke failed: {error}");
-                notes.push(format!("smoke failed: {error}"));
+                println!("\n  smoke: {error}");
+                notes.push(format!("smoke: {error}"));
+                smoke_error = Some(error.to_string());
                 None
             }
         }
@@ -2138,7 +2453,10 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
         println!("  · {note}");
     }
     if !healthy {
-        println!("  setup is not finished: no provider answered a smoke request");
+        match &smoke_error {
+            Some(error) => println!("  setup is not finished: {error}"),
+            None => println!("  setup is not finished: no provider answered a smoke request"),
+        }
     }
 
     Ok(InitOutcome {
@@ -2316,11 +2634,17 @@ fn build_runtime_providers(
         .collect()
 }
 
-async fn smoke(
+/// Smoke is a connectivity check, not a routing decision. It may only read
+/// the catalog and talk to providers directly: it never writes evidence, the
+/// ledger or a breaker, so a rate-limited smoke cannot poison real traffic.
+/// It tries up to three eligible endpoints in a deterministic order instead
+/// of betting the whole install on one unlucky model.
+pub async fn smoke(
     env: &SetupEnv,
     providers: &[Arc<dyn Provider>],
     evidence: &Evidence,
 ) -> anyhow::Result<SmokeResult> {
+    const MAX_CANDIDATES: usize = 3;
     let price_book = PriceBook::default();
     let mut catalog = catalog::discover(providers, Duration::from_secs(8), &price_book).await;
     catalog::apply_evidence(&mut catalog, evidence, !evidence.is_empty());
@@ -2343,61 +2667,145 @@ async fn smoke(
     let request = router
         .request("auto", None, &body)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let (provider_id, model_id, mode, max_tokens) =
-        match router.choose_with(&request, &catalog, &OpenState) {
-            Ok(decision) => (
-                decision.provider_id,
-                decision.model_id,
-                decision.mode.unwrap_or_else(|| "auto".to_owned()),
-                decision.max_tokens,
-            ),
-            Err(error) => {
-                // `auto` can be legitimately empty on a cold or fully
-                // rate-limited pool. Prove connectivity against one pinned
-                // model and name it, instead of a generic failure.
-                let endpoint = catalog
-                    .endpoints
-                    .iter()
-                    .find(|endpoint| endpoint.model.text_output)
-                    .ok_or_else(|| anyhow::anyhow!("{error}"))?;
-                println!(
-                    "  smoke: auto has no eligible model ({}); trying pinned {}/{}",
-                    error, endpoint.provider_id, endpoint.model.id
-                );
-                (
-                    endpoint.provider_id.clone(),
-                    endpoint.model.id.clone(),
-                    "pin".to_owned(),
-                    endpoint.model.max_output_tokens.unwrap_or(16).min(16),
-                )
-            }
-        };
-    let provider = providers
+
+    struct Candidate {
+        provider_id: String,
+        model_id: String,
+        mode: String,
+        max_tokens: u64,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    match router.choose_with(&request, &catalog, &OpenState) {
+        Ok(decision) => candidates.push(Candidate {
+            provider_id: decision.provider_id,
+            model_id: decision.model_id,
+            mode: decision.mode.unwrap_or_else(|| "auto".to_owned()),
+            max_tokens: decision.max_tokens,
+        }),
+        Err(error) => {
+            // `auto` can be legitimately empty on a cold or fully
+            // rate-limited pool. Fall through to the eligible endpoints
+            // below and name the one that answers, instead of failing on the
+            // routing error alone.
+            println!("  smoke: auto has no eligible model ({error}); trying free endpoints");
+        }
+    }
+
+    // Deterministic order, so a retry picks the same candidates rather than
+    // whatever the hash map happened to yield.
+    let mut eligible = catalog
+        .endpoints
         .iter()
-        .find(|provider| provider.id() == provider_id)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("smoke selected an unconfigured provider"))?;
-    let mut upstream_body = body;
-    if let Some(object) = upstream_body.as_object_mut() {
-        object.insert("model".to_owned(), json!(model_id));
-        object.insert("max_tokens".to_owned(), json!(max_tokens));
-    }
-    let started = Instant::now();
-    let response = provider
-        .chat(ChatRequest {
-            body: upstream_body,
+        .filter(|endpoint| {
+            endpoint.free
+                && endpoint.model.text_output
+                && !matches!(endpoint.admission, catalog::AdmissionStatus::Failed(_))
         })
-        .await
-        .map_err(|error| anyhow::anyhow!("{}", error))?;
-    let status = response.status.as_u16();
-    if !(200..300).contains(&status) {
-        anyhow::bail!("smoke returned HTTP {status}");
+        .collect::<Vec<_>>();
+    eligible.sort_by(|left, right| {
+        (left.provider_id.as_str(), left.model.id.as_str())
+            .cmp(&(right.provider_id.as_str(), right.model.id.as_str()))
+    });
+    for endpoint in eligible {
+        if candidates.len() >= MAX_CANDIDATES {
+            break;
+        }
+        if candidates.iter().any(|candidate| {
+            candidate.provider_id == endpoint.provider_id && candidate.model_id == endpoint.model.id
+        }) {
+            continue;
+        }
+        candidates.push(Candidate {
+            provider_id: endpoint.provider_id.clone(),
+            model_id: endpoint.model.id.clone(),
+            mode: "free".to_owned(),
+            max_tokens: endpoint.model.max_output_tokens.unwrap_or(16).min(16),
+        });
     }
-    Ok(SmokeResult {
-        endpoint: format!("{provider_id}/{model_id}"),
-        mode,
-        latency_ms: started.elapsed().as_millis() as u64,
-    })
+    candidates.truncate(MAX_CANDIDATES);
+    if candidates.is_empty() {
+        anyhow::bail!("no eligible endpoint to smoke");
+    }
+
+    let mut attempted = 0usize;
+    let mut rate_limited = 0usize;
+    let mut earliest_reset: Option<Duration> = None;
+    let mut last_error: Option<anyhow::Error> = None;
+    for candidate in candidates {
+        let provider = providers
+            .iter()
+            .find(|provider| provider.id() == candidate.provider_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("smoke selected an unconfigured provider"))?;
+        let mut upstream_body = body.clone();
+        if let Some(object) = upstream_body.as_object_mut() {
+            object.insert("model".to_owned(), json!(candidate.model_id));
+            object.insert("max_tokens".to_owned(), json!(candidate.max_tokens));
+        }
+        attempted += 1;
+        let started = Instant::now();
+        match provider
+            .chat(ChatRequest {
+                body: upstream_body,
+            })
+            .await
+        {
+            Ok(response) if (200..300).contains(&response.status.as_u16()) => {
+                return Ok(SmokeResult {
+                    endpoint: format!("{}/{}", candidate.provider_id, candidate.model_id),
+                    mode: candidate.mode,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+            Ok(response) => {
+                last_error = Some(anyhow::anyhow!(
+                    "{}/{} returned HTTP {}",
+                    candidate.provider_id,
+                    candidate.model_id,
+                    response.status.as_u16()
+                ));
+            }
+            Err(UpstreamError::RateLimit { retry_after }) => {
+                rate_limited += 1;
+                earliest_reset = match (earliest_reset, retry_after) {
+                    (Some(current), Some(next)) => Some(current.min(next)),
+                    (current, next) => current.or(next),
+                };
+            }
+            Err(error) => {
+                println!(
+                    "  smoke: {}/{} unavailable ({error}); trying the next endpoint",
+                    candidate.provider_id, candidate.model_id
+                );
+                last_error = Some(anyhow::anyhow!("{error}"));
+            }
+        }
+    }
+
+    if attempted > 0 && rate_limited == attempted {
+        let reset = earliest_reset
+            .map(|duration| format!("in {}", human_duration(duration)))
+            .unwrap_or_else(|| "unknown".to_owned());
+        anyhow::bail!("no provider with headroom right now (earliest reset {reset})");
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no provider answered the smoke request")))
+}
+
+fn human_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 3_600 {
+        let hours = seconds / 3_600;
+        let minutes = (seconds % 3_600) / 60;
+        if minutes > 0 {
+            format!("{hours}h{minutes:02}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else if seconds >= 60 {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 // ---- admit CLI ----------------------------------------------------------
@@ -2572,8 +2980,8 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
         }
     }
 
-    let service = doctor_service(env);
-    report.lines.push(format!("service     {service}"));
+    let service = doctor_service(env, &config).await;
+    report.lines.extend(service);
 
     let mut provider_ok = true;
     let mut db_rows: HashMap<String, (u64, u64)> = HashMap::new();
@@ -2805,65 +3213,179 @@ fn quota_summary(env: &SetupEnv, provider: &str) -> String {
     }
 }
 
-fn doctor_service(env: &SetupEnv) -> String {
-    if !env.commands_enabled {
-        return "not checked (commands disabled)".to_owned();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let output = env.command(
-            "launchctl",
-            &[
-                "print".to_owned(),
-                format!("gui/{}/dev.lanemux.serve", uid()),
-            ],
-        );
-        match output {
-            Ok(output) if output.success() => {
-                let pid = output
-                    .stdout
-                    .lines()
-                    .find_map(|line| line.trim().strip_prefix("pid = "))
-                    .map(str::trim)
-                    .and_then(|pid| pid.parse::<u32>().ok());
-                match pid {
-                    Some(pid) => format!("running, pid {pid}{}", uptime(env, pid)),
-                    None => "running".to_owned(),
+fn health_url(bind: &str, port: u16) -> String {
+    let host = match bind {
+        "0.0.0.0" => "127.0.0.1".to_owned(),
+        "::" | "[::]" => "[::1]".to_owned(),
+        value if value.contains(':') && !value.starts_with('[') => format!("[{value}]"),
+        value => value.to_owned(),
+    };
+    format!("http://{host}:{port}/_system/health")
+}
+
+/// The only truthful answer to "is the service running?" is an authenticated
+/// request to the gateway itself. Registration in launchd/systemd says nothing
+/// about a process that exits immediately and is respawned by KeepAlive.
+async fn doctor_service(env: &SetupEnv, config: &Config) -> Vec<String> {
+    let mut lines = Vec::new();
+    let url = health_url(&config.server.bind, config.server.port);
+    match load_client_key(env) {
+        None => {
+            lines.push(
+                "service     not serving (no client key; run `lanemux init` or `lanemux key`)"
+                    .to_owned(),
+            );
+            lines.extend(service_diagnostics(env));
+        }
+        Some(key) => {
+            let request = env
+                .client
+                .get(&url)
+                .header("authorization", format!("Bearer {}", key.expose()));
+            let outcome = match timeout(DOCTOR_HEALTH_TIMEOUT, request.send()).await {
+                Ok(Ok(response)) if response.status().is_success() => Ok(()),
+                Ok(Ok(response)) => Err(format!("HTTP {} from {url}", response.status())),
+                Ok(Err(error)) => Err(format!("{url}: {error}")),
+                Err(_) => Err(format!(
+                    "{url}: no answer within {}s",
+                    DOCTOR_HEALTH_TIMEOUT.as_secs()
+                )),
+            };
+            match outcome {
+                Ok(()) => {
+                    lines.push(format!("service     running ({url} ok)"));
+                }
+                Err(reason) => {
+                    lines.push(format!("service     not serving ({reason})"));
+                    lines.extend(service_diagnostics(env));
                 }
             }
-            _ => "not running".to_owned(),
+        }
+    }
+    lines
+}
+
+fn service_diagnostics(env: &SetupEnv) -> Vec<String> {
+    let mut lines = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if env.commands_enabled {
+            match env.command(
+                "launchctl",
+                &[
+                    "print".to_owned(),
+                    format!("gui/{}/dev.lanemux.serve", uid()),
+                ],
+            ) {
+                Ok(output) if output.success() => {
+                    let exit = output
+                        .stdout
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix("last exit code = "))
+                        .map(str::trim)
+                        .map(str::to_owned);
+                    if let Some(exit) = exit {
+                        lines.push(format!("            last exit code {exit}"));
+                    }
+                    let pid = output
+                        .stdout
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix("pid = "))
+                        .map(str::trim)
+                        .and_then(|pid| pid.parse::<u32>().ok());
+                    if let Some(pid) = pid {
+                        lines.push(format!("            launchd pid {pid}{}", uptime(env, pid)));
+                    }
+                }
+                _ => lines.push("            launchd: not loaded".to_owned()),
+            }
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let output = env.command(
-            "systemctl",
-            &[
-                "--user".to_owned(),
-                "show".to_owned(),
-                "lanemux.service".to_owned(),
-                "--property=ActiveState,MainPID".to_owned(),
-            ],
-        );
-        match output {
-            Ok(output) if output.success() => {
-                let pid = output
-                    .stdout
-                    .lines()
-                    .find_map(|line| line.strip_prefix("MainPID="))
-                    .and_then(|pid| pid.trim().parse::<u32>().ok())
-                    .filter(|pid| *pid > 0);
-                match pid {
-                    Some(pid) => format!("running, pid {pid}{}", uptime(env, pid)),
-                    None => "running".to_owned(),
+        if env.commands_enabled {
+            match env.command(
+                "systemctl",
+                &[
+                    "--user".to_owned(),
+                    "show".to_owned(),
+                    "lanemux.service".to_owned(),
+                    "--property=ActiveState,MainPID,ExecMainStatus".to_owned(),
+                ],
+            ) {
+                Ok(output) if output.success() => {
+                    let mut exit = None;
+                    for line in output.stdout.lines() {
+                        if let Some(value) = line.trim().strip_prefix("ExecMainStatus=") {
+                            exit = Some(value.trim().to_owned());
+                        }
+                    }
+                    match exit {
+                        Some(exit) => lines.push(format!("            last exit code {exit}")),
+                        None => lines.push("            last exit code unknown".to_owned()),
+                    }
                 }
+                _ => lines.push("            systemd: not loaded".to_owned()),
             }
-            _ => "not running".to_owned(),
         }
+    }
+    if let Some(tail) = service_log_tail(env) {
+        if !tail.is_empty() {
+            lines.push("            stderr (tail):".to_owned());
+            for line in tail {
+                lines.push(format!("              {line}"));
+            }
+        }
+    }
+    lines
+}
+
+fn service_log_tail(env: &SetupEnv) -> Option<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = env.home.join("Library/Logs/lanemux/serve.err.log");
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(tail_lines(&text, 8))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if !env.commands_enabled {
+            return None;
+        }
+        let output = env
+            .command(
+                "journalctl",
+                &[
+                    "--user".to_owned(),
+                    "-u".to_owned(),
+                    "lanemux.service".to_owned(),
+                    "-n".to_owned(),
+                    "8".to_owned(),
+                    "--no-pager".to_owned(),
+                    "-o".to_owned(),
+                    "cat".to_owned(),
+                ],
+            )
+            .ok()?;
+        if !output.success() {
+            return None;
+        }
+        Some(tail_lines(&output.stdout, 8))
     }
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn tail_lines(text: &str, count: usize) -> Vec<String> {
+    let all = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>();
+    all[all.len().saturating_sub(count)..]
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
 fn uptime(env: &SetupEnv, pid: u32) -> String {
     match env.command(
         "ps",

@@ -78,10 +78,13 @@ Models that fail `tools` are recorded and routed only to `auto-fast`. Models tha
 | File | Contents | Mode |
 | --- | --- | --- |
 | `~/.config/lanemux/lanemux.toml` | providers, limits, router defaults | `0600` |
-| Keychain | one entry per provider key | — |
+| `~/.config/lanemux/lanemux.env` | `LANEMUX_KEY`, the local client key | `0600` |
+| Keychain | one entry per provider key, plus `lanemux/client` | — |
 | `~/.local/state/lanemux/lanemux.db` | catalog, ledger, evidence | `0600` |
 
 Credentials land in the Keychain, and the config holds `keychain:` references only. On Linux, the equivalent is the Secret Service (`libsecret`) with an env fallback.
+
+The client key is generated once: a re-run of `init` reuses it. `lanemux key` prints it for any client on the machine, and the installed service gets the same value from the env file (Linux) or the plist (macOS).
 
 ### 6. Wire clients
 
@@ -89,8 +92,8 @@ Detected clients are offered a patch, with a backup and a diff:
 
 | Client | Action |
 | --- | --- |
-| OpenCode / Orca | add `providers.lanemux` to `opencode.jsonc` |
-| shell | print `export LANEMUX_KEY=…` and a `curl` example |
+| OpenCode / Orca | add `providers.lanemux` to `opencode.jsonc`; it reads `{env:LANEMUX_KEY}` |
+| shell | `export LANEMUX_KEY="$(lanemux key)"` and a `curl` example |
 | dotfiles | `init --print-config` emits a config with no secrets for committing |
 
 Nothing is patched without a yes, and the exact block is shown first.
@@ -100,14 +103,16 @@ Nothing is patched without a yes, and the exact block is shown first.
 | Platform | Mechanism |
 | --- | --- |
 | macOS | `~/Library/LaunchAgents/dev.lanemux.serve.plist` and `dev.lanemux.apple.plist`, `KeepAlive`, logs in `~/Library/Logs/lanemux/` |
-| Linux | `~/.config/systemd/user/lanemux.service`, `Restart=always` |
+| Linux | `~/.config/systemd/user/lanemux.service`, `Restart=always`, `EnvironmentFile` for the key |
 | other | `lanemux serve` output, and a printed warning that nothing supervises it |
 
-`lanemux service uninstall` reverses it.
+The generated plist sets `PATH` starting with `/opt/homebrew/bin`, because a LaunchAgent otherwise inherits a minimal `PATH` and cannot find `gh auth token` or `security`. `lanemux service uninstall` reverses it.
 
 ### 8. Smoke
 
-One real request through `auto`, showing which model answered and how long it took. If this fails, setup is not finished — and it says so.
+Up to three eligible, free endpoints are tried in a deterministic order, showing which model answered and how long it took. A single `429` moves to the next candidate; if all three are rate-limited, setup exits non-zero with `no provider with headroom right now (earliest reset …)` instead of a false failure. Smoke never writes admission evidence, the ledger or a breaker.
+
+`lanemux doctor` calls the gateway's authenticated `/_system/health`; `running` means a request answered, not that launchd has a record. Otherwise it prints `not serving (<reason>)`, the last exit code and the stderr tail.
 
 ## Flags
 
