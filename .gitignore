@@ -3,6 +3,9 @@ dist/
 build/
 *.tsbuildinfo
 
+# rust
+target/
+
 # local state
 *.db
 *.db-wal

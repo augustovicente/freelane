@@ -1,0 +1,117 @@
+//! The declarative provider surface: transport, auth, free rule and limits.
+//!
+//! Nothing in the router knows a vendor name. A provider is this struct; a
+//! preset is a pre-filled instance of it.
+
+use std::fmt;
+
+use axum::http::HeaderMap;
+
+use crate::model::UpstreamModel;
+use crate::secret::SecretRef;
+
+/// How to authenticate an upstream request.
+///
+/// Headers hold values that were already resolved at configuration load; the
+/// `Debug` implementation still redacts everything so logs stay clean.
+#[derive(Clone)]
+pub enum AuthStrategy {
+    None,
+    Bearer(SecretRef),
+    Header(HeaderMap),
+    GitHubCopilot { token: SecretRef },
+}
+
+impl AuthStrategy {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+impl fmt::Debug for AuthStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Bearer(reference) => f.debug_tuple("Bearer").field(reference).finish(),
+            Self::Header(headers) => {
+                let names = headers.keys().map(|name| name.as_str()).collect::<Vec<_>>();
+                f.debug_tuple("Header").field(&names).finish()
+            }
+            Self::GitHubCopilot { token } => f
+                .debug_struct("GitHubCopilot")
+                .field("token", token)
+                .finish(),
+        }
+    }
+}
+
+/// Every provider defines "free" differently, so it is data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreeRule {
+    /// `/models` reports `pricing.prompt == 0 && pricing.completion == 0`.
+    PricingZero,
+    /// Free models carry a suffix, e.g. `:free`.
+    IdSuffix(String),
+    /// An explicit list of free model IDs.
+    Allow(Vec<String>),
+    /// Everything is free (local runtimes).
+    All,
+    /// Never free; excluded unless paid routing is explicitly enabled.
+    None,
+}
+
+impl FreeRule {
+    pub fn is_free(&self, model: &UpstreamModel) -> bool {
+        match self {
+            Self::PricingZero => model.pricing.is_some_and(|price| price.is_zero()),
+            Self::IdSuffix(suffix) => model.id.ends_with(suffix),
+            Self::Allow(models) => models.iter().any(|allowed| allowed == &model.id),
+            Self::All => true,
+            Self::None => false,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::PricingZero => "free rule pricing_zero".to_owned(),
+            Self::IdSuffix(suffix) => format!("free rule id_suffix({suffix})"),
+            Self::Allow(models) => format!("free rule allow({} models)", models.len()),
+            Self::All => "free rule all".to_owned(),
+            Self::None => "free rule none (paid only)".to_owned(),
+        }
+    }
+}
+
+/// Estimated quota seeds. M1 records them but does not enforce them yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub rpm: Option<u32>,
+    pub rpd: Option<u32>,
+    pub monthly: Option<u32>,
+    pub reset: Option<String>,
+    pub headers: HeaderLimits,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeaderLimits {
+    pub remaining: Option<String>,
+    pub reset: Option<String>,
+}
+
+/// Everything the provider layer needs, and nothing vendor-specific.
+#[derive(Debug, Clone)]
+pub struct ProviderSpec {
+    pub id: String,
+    pub base_url: String,
+    pub auth: AuthStrategy,
+    pub free: FreeRule,
+    pub limits: Limits,
+    /// Extra non-secret headers (for example OpenRouter attribution headers).
+    pub headers: HeaderMap,
+}
+
+impl ProviderSpec {
+    pub fn is_local_transport(&self) -> bool {
+        !(self.base_url.starts_with("http://") || self.base_url.starts_with("https://"))
+    }
+}
