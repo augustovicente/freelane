@@ -160,7 +160,7 @@ These are deliberate bounds on the spec above:
 - **OpenCode wiring** emits the V2 provider block (`name`, `env`, `package`, `settings`, `models`), patches it into `opencode.jsonc` as text so comments and key order survive, backs the file up to `opencode.jsonc.bak`, and prints the block and diff before writing. If the file cannot be parsed safely it refuses and prints the block for manual pasting. `--yes` is the explicit yes; without it the file is untouched.
 - **`--dry-run` still verifies, admits and smokes**, because those are reads. It writes no config, no client patch, no service unit and no evidence.
 - **Linux credentials** use `secret-tool` (Secret Service) with the same `keychain:` references. macOS uses `security add-generic-password -s lanemux/<provider>`.
-- **`--no-probe`** skips admission during `init`; a gateway started later probes the missing models before it serves them, so the first request never routes blind. The cost is moved to startup instead of the first request.
+- **`--no-probe`** skips admission during `init`. A gateway started later probes the missing models; until they are admitted they are `unproven` and still eligible with the confidence penalty. The probe cost is moved to startup instead of the first request.
 - **Doctor** checks the service, bind, config validity, database, provider auth, quota/health counters and the last three non-OK requests. A rejected key is unhealthy and exits non-zero; a missing service is reported but not fatal.
 
 ## Failure philosophy
