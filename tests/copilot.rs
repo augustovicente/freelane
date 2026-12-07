@@ -34,6 +34,7 @@ struct Fixture {
     chat_calls: Arc<AtomicU64>,
     exchange_ok: bool,
     chat_unauthorized_times: u64,
+    chat_fail_now: Arc<std::sync::atomic::AtomicBool>,
     last_auth: Arc<Mutex<Option<String>>>,
 }
 
@@ -50,6 +51,7 @@ impl Fixture {
             chat_calls: Arc::new(AtomicU64::new(0)),
             exchange_ok: true,
             chat_unauthorized_times: 0,
+            chat_fail_now: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_auth: Arc::new(Mutex::new(None)),
         }
     }
@@ -67,6 +69,11 @@ impl Fixture {
     fn without_exchange(mut self) -> Self {
         self.exchange_ok = false;
         self
+    }
+
+    fn fail_chat(&self, fail: bool) {
+        self.chat_fail_now
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn base(&self) -> String {
@@ -189,7 +196,7 @@ async fn models(State(fixture): State<Fixture>) -> Json<Value> {
 
 async fn chat(State(fixture): State<Fixture>) -> Response {
     let call = fixture.chat_calls.fetch_add(1, Ordering::SeqCst) + 1;
-    if call <= fixture.chat_unauthorized_times {
+    if fixture.chat_fail_now.load(Ordering::SeqCst) || call <= fixture.chat_unauthorized_times {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": {"message": "stale token"}})),
@@ -560,6 +567,7 @@ free = {{ kind = "all" }}
         models_dev: None,
         fetch_models_dev: false,
         admission: lanemux::server::AdmissionMode::Off,
+        notifier: None,
     };
     let store_path = options.store_path.clone().expect("store path");
     let config = lanemux::config::Config::parse(&config).expect("config");
@@ -677,6 +685,7 @@ async fn init_reports_the_exchange_result_without_the_token() {
         print_config: true,
         providers: vec!["copilot".to_owned()],
         allow_paid: false,
+        copilot_direct: false,
         force: false,
         config_path: None,
     };
@@ -761,8 +770,351 @@ free = {{ kind = "all" }}
     );
 }
 
-struct NoCommands;
+#[derive(Clone, Default)]
+struct CountingNotifier {
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+}
 
+impl lanemux::state::Notifier for CountingNotifier {
+    fn notify(&self, title: &str, body: &str) {
+        self.calls
+            .lock()
+            .expect("notifications lock")
+            .push((title.to_owned(), body.to_owned()));
+    }
+}
+
+impl CountingNotifier {
+    fn count(&self) -> usize {
+        self.calls.lock().expect("notifications lock").len()
+    }
+
+    fn text(&self) -> String {
+        self.calls
+            .lock()
+            .expect("notifications lock")
+            .iter()
+            .map(|(title, body)| format!("{title}: {body}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+struct GhRunner;
+
+impl lanemux::setup::CommandRunner for GhRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        _stdin: Option<&str>,
+    ) -> Result<lanemux::setup::CommandOutput, String> {
+        let success = if program == "gh" && args == ["auth", "token"] {
+            GH_TOKEN.to_owned()
+        } else if matches!(program, "security" | "secret-tool") {
+            String::new()
+        } else {
+            return Ok(lanemux::setup::CommandOutput {
+                status: 1,
+                stdout: String::new(),
+                stderr: "not found".to_owned(),
+            });
+        };
+        Ok(lanemux::setup::CommandOutput {
+            status: 0,
+            stdout: success,
+            stderr: String::new(),
+        })
+    }
+}
+
+fn copilot_env(home: &std::path::Path, state_dir: std::path::PathBuf) -> lanemux::setup::SetupEnv {
+    let dead = "http://127.0.0.1:9/v1".to_owned();
+    lanemux::setup::SetupEnv {
+        home: home.to_path_buf(),
+        env: std::collections::HashMap::new(),
+        runner: Arc::new(GhRunner),
+        client: lanemux::provider::build_client().expect("client"),
+        clock: Arc::new(ManualClock::new(1_700_000_000_000)),
+        base_urls: std::collections::HashMap::new(),
+        local_urls: ["ollama", "lmstudio", "vllm", "llamacpp"]
+            .into_iter()
+            .map(|name| (name.to_owned(), dead.clone()))
+            .collect(),
+        commands_enabled: true,
+        interactive: false,
+        lanemux_bin: std::path::PathBuf::from("/usr/local/bin/lanemux"),
+        config_path: home.join(".config/lanemux/lanemux.toml"),
+        state_dir,
+    }
+}
+
+#[tokio::test]
+async fn init_copilot_direct_writes_the_flag_once_and_stays_off_without_it() {
+    let _guard = env_lock().lock().await;
+    let fixture = Fixture::new(true, 1_800);
+    let base = spawn_fixture(fixture.clone()).await;
+    unsafe {
+        std::env::set_var(
+            "LANEMUX_COPILOT_EXCHANGE_URL",
+            format!("{base}/copilot_internal/v2/token"),
+        );
+        std::env::set_var(
+            "LANEMUX_COPILOT_USER_URL",
+            format!("{base}/copilot_internal/user"),
+        );
+        std::env::set_var("LANEMUX_COPILOT_BASE_URL", &base);
+    }
+
+    let home = unique_store_path("copilot-direct-init").with_extension("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let env = copilot_env(&home, home.join(".local/state/lanemux"));
+    let options = lanemux::setup::InitOptions {
+        yes: true,
+        no_service: true,
+        no_probe: true,
+        providers: vec!["copilot".to_owned()],
+        copilot_direct: true,
+        ..lanemux::setup::InitOptions::default()
+    };
+    lanemux::setup::run_init(&env, &options)
+        .await
+        .expect("init with direct fallback");
+    let config = std::fs::read_to_string(&env.config_path).expect("config");
+    assert_eq!(
+        config.matches("direct_token_fallback = true").count(),
+        1,
+        "{config}"
+    );
+
+    // Re-running is idempotent: one line, still true.
+    lanemux::setup::run_init(&env, &options)
+        .await
+        .expect("second init");
+    let config = std::fs::read_to_string(&env.config_path).expect("config");
+    assert_eq!(
+        config.matches("direct_token_fallback = true").count(),
+        1,
+        "{config}"
+    );
+
+    // A fresh machine without the flag keeps M7's off default.
+    let home = unique_store_path("copilot-direct-off").with_extension("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let env = copilot_env(&home, home.join(".local/state/lanemux"));
+    let options = lanemux::setup::InitOptions {
+        yes: true,
+        no_service: true,
+        no_probe: true,
+        providers: vec!["copilot".to_owned()],
+        copilot_direct: false,
+        ..lanemux::setup::InitOptions::default()
+    };
+    lanemux::setup::run_init(&env, &options)
+        .await
+        .expect("init");
+    let config = std::fs::read_to_string(&env.config_path).expect("config");
+    assert!(config.contains("direct_token_fallback = false"), "{config}");
+    assert!(!config.contains("direct_token_fallback = true"), "{config}");
+}
+
+fn rejection_config(base: &str, notify: bool) -> String {
+    format!(
+        r#"
+[router]
+default_mode = "free"
+
+[notify]
+provider_rejected = {notify}
+
+[providers.copilot]
+base_url = "{base}"
+auth = {{ type = "github_copilot", token = "env:COPILOT_SIGNAL_TOKEN" }}
+free = {{ kind = "all" }}
+direct_token_fallback = false
+"#
+    )
+}
+
+async fn send_pinned(base: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("client-key")
+        .json(&json!({
+            "model": "copilot/gpt-4.1",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("proxy request")
+}
+
+#[tokio::test]
+async fn a_copilot_401_notifies_once_rearms_after_success_and_never_leaks_the_token() {
+    let _guard = env_lock().lock().await;
+    let logs = init_logs();
+    let fixture = Fixture::new(true, 1_800);
+    let base = spawn_fixture(fixture.clone()).await;
+    unsafe {
+        std::env::set_var(
+            "LANEMUX_COPILOT_EXCHANGE_URL",
+            format!("{base}/copilot_internal/v2/token"),
+        );
+        std::env::set_var(
+            "LANEMUX_COPILOT_USER_URL",
+            format!("{base}/copilot_internal/user"),
+        );
+        std::env::set_var("LANEMUX_COPILOT_BASE_URL", &base);
+        std::env::set_var("COPILOT_SIGNAL_TOKEN", GH_TOKEN);
+    }
+
+    let notifier = Arc::new(CountingNotifier::default());
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let store = unique_store_path("copilot-signal");
+    let options = lanemux::server::BootstrapOptions {
+        clock: clock.clone(),
+        store_path: Some(store.clone()),
+        models_dev: None,
+        fetch_models_dev: false,
+        admission: lanemux::server::AdmissionMode::Off,
+        notifier: Some(notifier.clone()),
+    };
+    let config = lanemux::config::Config::parse(&rejection_config(&base, true)).expect("config");
+    let state = lanemux::server::bootstrap_with(config, Secret::new("client-key"), options)
+        .await
+        .expect("bootstrap");
+    let (proxy, handle) = spawn_app(lanemux::server::build_router(state.clone())).await;
+
+    fixture.fail_chat(true);
+    let before = rejection_warning_count(&logs);
+    let response = send_pinned(&proxy).await;
+    assert!(!response.status().is_success());
+    for _ in 0..10 {
+        let response = send_pinned(&proxy).await;
+        assert!(!response.status().is_success());
+    }
+    assert_eq!(
+        notifier.count(),
+        1,
+        "one notification per rejection episode"
+    );
+    assert_eq!(
+        rejection_warning_count(&logs) - before,
+        1,
+        "one WARN per rejection episode"
+    );
+
+    let health = reqwest::Client::new()
+        .get(format!("{proxy}/_system/health"))
+        .bearer_auth("client-key")
+        .send()
+        .await
+        .expect("health")
+        .text()
+        .await
+        .expect("health body");
+    assert!(health.contains("\"last_rejection\""), "{health}");
+    assert!(health.contains("\"status\":401"), "{health}");
+    assert!(health.contains("stale token"), "{health}");
+
+    state.runtime.flush();
+    let database = lanemux::store::Database::open_readonly(&store).expect("database");
+    let rejection = database
+        .load_rejections()
+        .expect("rejections")
+        .pop()
+        .expect("one rejection");
+    assert_eq!(rejection.status, 401);
+    assert!(rejection.message.contains("stale token"), "{rejection:?}");
+
+    assert!(
+        !notifier.text().contains(GH_TOKEN),
+        "notification leaked token"
+    );
+    assert!(!health.contains(GH_TOKEN), "health leaked token");
+    assert!(
+        !String::from_utf8_lossy(&logs.lock().expect("logs lock")).contains(GH_TOKEN),
+        "logs leaked token"
+    );
+
+    // A success re-arms the signal, so the next rejection notifies again.
+    fixture.fail_chat(false);
+    let response = send_pinned(&proxy).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    clock.advance_secs(1);
+    fixture.fail_chat(true);
+    let response = send_pinned(&proxy).await;
+    assert!(!response.status().is_success());
+    assert_eq!(notifier.count(), 2, "success must re-arm the signal");
+    assert_eq!(rejection_warning_count(&logs) - before, 2);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn notify_false_keeps_the_warn_and_the_doctor_line() {
+    let _guard = env_lock().lock().await;
+    let logs = init_logs();
+    let fixture = Fixture::new(true, 1_800);
+    let base = spawn_fixture(fixture.clone()).await;
+    unsafe {
+        std::env::set_var(
+            "LANEMUX_COPILOT_EXCHANGE_URL",
+            format!("{base}/copilot_internal/v2/token"),
+        );
+        std::env::set_var(
+            "LANEMUX_COPILOT_USER_URL",
+            format!("{base}/copilot_internal/user"),
+        );
+        std::env::set_var("LANEMUX_COPILOT_BASE_URL", &base);
+        std::env::set_var("COPILOT_SIGNAL_TOKEN", GH_TOKEN);
+    }
+
+    let directory = unique_store_path("copilot-notify-off").with_extension("dir");
+    std::fs::create_dir_all(&directory).expect("state dir");
+    let store = directory.join("lanemux.db");
+    let home = directory.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let config_text = rejection_config(&base, false);
+    let env = copilot_env(&home, directory.clone());
+    std::fs::create_dir_all(env.config_path.parent().expect("parent")).expect("config dir");
+    std::fs::write(&env.config_path, &config_text).expect("config");
+
+    let notifier = Arc::new(CountingNotifier::default());
+    let options = lanemux::server::BootstrapOptions {
+        clock: env.clock.clone(),
+        store_path: Some(store.clone()),
+        models_dev: None,
+        fetch_models_dev: false,
+        admission: lanemux::server::AdmissionMode::Off,
+        notifier: Some(notifier.clone()),
+    };
+    let config = lanemux::config::Config::parse(&config_text).expect("config");
+    let state = lanemux::server::bootstrap_with(config, Secret::new("client-key"), options)
+        .await
+        .expect("bootstrap");
+    let (proxy, handle) = spawn_app(lanemux::server::build_router(state.clone())).await;
+
+    fixture.fail_chat(true);
+    let before = rejection_warning_count(&logs);
+    let response = send_pinned(&proxy).await;
+    assert!(!response.status().is_success());
+    assert_eq!(notifier.count(), 0, "notification must be suppressed");
+    assert_eq!(rejection_warning_count(&logs) - before, 1, "WARN stays");
+    state.runtime.flush();
+
+    let report = lanemux::setup::run_doctor(&env).await.expect("doctor");
+    let text = report.lines.join("\n");
+    assert!(text.contains("last rejection"), "{text}");
+    assert!(text.contains("HTTP 401"), "{text}");
+    assert!(text.contains("stale token"), "{text}");
+    assert!(text.contains("direct_token_fallback = false"), "{text}");
+    assert!(!text.contains(GH_TOKEN), "doctor leaked token");
+
+    handle.abort();
+}
+
+struct NoCommands;
 impl lanemux::setup::CommandRunner for NoCommands {
     fn run(
         &self,
@@ -848,6 +1200,12 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
 fn warning_count(logs: &Arc<Mutex<Vec<u8>>>) -> usize {
     String::from_utf8_lossy(&logs.lock().expect("logs lock"))
         .matches("Copilot direct-token fallback is enabled")
+        .count()
+}
+
+fn rejection_warning_count(logs: &Arc<Mutex<Vec<u8>>>) -> usize {
+    String::from_utf8_lossy(&logs.lock().expect("logs lock"))
+        .matches("provider credential rejected")
         .count()
 }
 

@@ -1056,6 +1056,7 @@ async fn init_and_doctor_report_an_available_apple_bridge_without_credentials() 
         print_config: true,
         providers: vec!["apple".to_owned()],
         allow_paid: false,
+        copilot_direct: false,
         force: false,
         config_path: None,
     };
@@ -1069,7 +1070,7 @@ async fn init_and_doctor_report_an_available_apple_bridge_without_credentials() 
     assert_eq!(verified.auth_note.as_deref(), Some("available"));
     assert_eq!(verified.models, 1);
 
-    let config = lanemux::setup::render_config(&outcome.verified, false);
+    let config = lanemux::setup::render_config(&outcome.verified, false, false);
     assert!(config.contains("[providers.apple]"), "{config}");
     assert!(
         config.contains(&format!("base_url = \"{apple}\"")),
@@ -1106,6 +1107,7 @@ async fn init_and_doctor_report_unavailable_apple_with_its_reason() {
         print_config: true,
         providers: vec!["apple".to_owned()],
         allow_paid: false,
+        copilot_direct: false,
         force: false,
         config_path: None,
     };

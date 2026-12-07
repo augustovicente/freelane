@@ -118,6 +118,16 @@ pub struct CopilotQuota {
     pub unlimited: bool,
 }
 
+/// A final credential rejection observed at the Copilot boundary. The message
+/// is the provider's own body text, redacted and truncated; it never contains
+/// the GitHub token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialRejection {
+    pub at: i64,
+    pub status: u16,
+    pub message: String,
+}
+
 /// One cached Copilot credential. Deliberately has no `Debug` that could print
 /// the token; the custom implementation below redacts it.
 #[derive(Clone)]
@@ -256,6 +266,7 @@ pub struct CopilotAuth {
     direct_token_fallback: bool,
     available: std::sync::atomic::AtomicBool,
     warned: std::sync::atomic::AtomicBool,
+    last_rejection: RwLock<Option<CredentialRejection>>,
 }
 
 impl CopilotAuth {
@@ -291,6 +302,7 @@ impl CopilotAuth {
             direct_token_fallback,
             available: std::sync::atomic::AtomicBool::new(true),
             warned: std::sync::atomic::AtomicBool::new(false),
+            last_rejection: RwLock::new(None),
         }
     }
 
@@ -300,6 +312,31 @@ impl CopilotAuth {
 
     pub fn is_available(&self) -> bool {
         self.available.load(Ordering::SeqCst)
+    }
+
+    /// Record the final `401`/`402`/`403` a caller saw on the Copilot API.
+    /// Only the provider's body text is kept, redacted; the credential is never
+    /// part of this value.
+    pub fn record_rejection(&self, status: StatusCode, body: &str) {
+        if !matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN
+        ) {
+            return;
+        }
+        let message = redact_rejection(&self.github_token, body, status);
+        *self.last_rejection.write().expect("copilot rejection lock") = Some(CredentialRejection {
+            at: self.clock.now_ms(),
+            status: status.as_u16(),
+            message,
+        });
+    }
+
+    pub fn last_rejection(&self) -> Option<CredentialRejection> {
+        self.last_rejection
+            .read()
+            .expect("copilot rejection lock")
+            .clone()
     }
 
     /// Called once at startup when the opt-in fallback is enabled. The warning
@@ -823,6 +860,24 @@ fn as_u64(value: &Value) -> Option<u64> {
         .as_u64()
         .or_else(|| value.as_i64().and_then(|number| u64::try_from(number).ok()))
         .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
+fn redact_rejection(token: &Secret, body: &str, status: StatusCode) -> String {
+    let trimmed = body.trim();
+    let text = if trimmed.is_empty() {
+        status
+            .canonical_reason()
+            .unwrap_or("credential rejected")
+            .to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let redacted = if token.expose().is_empty() {
+        text
+    } else {
+        text.replace(token.expose(), &mask_tail(token.expose()))
+    };
+    truncate(&redacted, 600)
 }
 
 fn mask_tail(value: &str) -> String {

@@ -182,6 +182,37 @@ warning naming that header set, and `doctor` labels the provider
 Do not enable it for a shared or production gateway unless you have made that
 call for the account.
 
+#### Enabling it, and what a rejection looks like
+
+`lanemux init --copilot-direct` writes the line once and prints the identity
+header set it assumes. The flag is the only way to enable it; re-running
+`init` without it never turns a `false` into `true`, and `lanemux doctor`
+prints `direct_token_fallback = true|false` so a forgotten flag is visible.
+
+A final `401`, `402` or `403` from the Copilot path is a credential event, not
+just an endpoint failure. It produces:
+
+- one WARN with the stable text `provider credential rejected`;
+- one macOS notification: `GitHub Copilot rejected the credential (HTTP 401). Run lanemux doctor for details.`;
+- a persisted `last rejection` line in `doctor` with the time, the
+  status and the provider's own message text;
+- `last_rejection` in `GET /_system/health` with the same `provider`, `at`,
+  `status` and `message`.
+
+The signal is emitted once per rejection episode, not per retry. A successful
+request re-arms it, so a later rejection notifies again. The message is the
+provider's body text, redacted and truncated; the GitHub token is never part of
+the WARN, the notification, `doctor` or health output.
+
+Turn off only the desktop notification with:
+
+```toml
+[notify]
+provider_rejected = false
+```
+
+The WARN, the persisted rejection and the `doctor`/health lines remain.
+
 ### Apple Intelligence
 
 The provider layer is HTTP-only, so on-device inference is a separate Swift

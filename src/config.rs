@@ -35,6 +35,9 @@ pub struct Config {
     pub quality: HashMap<String, f64>,
     /// `[compression]`: the master kill switch and the rewrite guardrails.
     pub compression: CompressionConfig,
+    /// `[notify]`: whether a provider credential rejection raises a desktop
+    /// notification. The WARN is unconditional.
+    pub notify: NotifyConfig,
     /// Global `[pricing.override]`, keyed by model id or `provider/model`.
     /// Values are USD per token by the time they reach this map.
     pub pricing_overrides: HashMap<String, Pricing>,
@@ -52,6 +55,19 @@ pub struct RouterConfig {
     pub max_attempts: u32,
     pub sticky_ttl_minutes: u64,
     pub default_mode: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NotifyConfig {
+    pub provider_rejected: bool,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            provider_rejected: true,
+        }
+    }
 }
 
 impl Config {
@@ -121,6 +137,7 @@ impl Config {
         let providers = parse_providers(document.get("providers"))?;
         let pricing_overrides = parse_pricing_overrides(document.get("pricing"))?;
         let compression = parse_compression(document.get("compression"))?;
+        let notify = parse_notify(document.get("notify"))?;
 
         Ok(Self {
             server: ServerConfig {
@@ -137,6 +154,7 @@ impl Config {
             providers,
             quality,
             compression,
+            notify,
             pricing_overrides,
         })
     }
@@ -721,6 +739,26 @@ fn parse_compression(value: Option<&toml::Value>) -> Result<CompressionConfig, C
             "compression.compress_system = true: rewriting system prompts can remove the \
              force of an instruction; prefer per-mode compression"
         );
+    }
+    Ok(config)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawNotify {
+    provider_rejected: Option<bool>,
+}
+
+fn parse_notify(value: Option<&toml::Value>) -> Result<NotifyConfig, ConfigError> {
+    let mut config = NotifyConfig::default();
+    if let Some(value) = value {
+        let raw: RawNotify = value
+            .clone()
+            .try_into()
+            .map_err(|err| ConfigError::Invalid(format!("invalid `[notify]` table: {err}")))?;
+        if let Some(enabled) = raw.provider_rejected {
+            config.provider_rejected = enabled;
+        }
     }
     Ok(config)
 }
@@ -1421,6 +1459,21 @@ pricing = { source = "carrier-pigeon" }
         )
         .expect_err("unknown pricing source");
         assert!(error.to_string().contains("carrier-pigeon"), "{error}");
+    }
+
+    #[test]
+    fn notify_defaults_on_and_can_be_turned_off() {
+        let config = Config::parse("").expect("defaults");
+        assert!(config.notify.provider_rejected);
+
+        let off = Config::parse(
+            r#"
+            [notify]
+            provider_rejected = false
+            "#,
+        )
+        .expect("notify off");
+        assert!(!off.notify.provider_rejected);
     }
 
     #[test]

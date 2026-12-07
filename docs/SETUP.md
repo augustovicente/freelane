@@ -119,7 +119,22 @@ One real request through `auto`, showing which model answered and how long it to
 | `--providers a,b` | restrict to these providers |
 | `--print-config` | emit config to stdout, write nothing |
 | `--allow-paid` | permit paid providers as a last resort; off by default and printed loudly when on |
+| `--copilot-direct` | write `direct_token_fallback = true` for Copilot: sends the GitHub CLI credential to the Copilot host with the VS Code Copilot identity headers. Off by default; a terms-of-service judgement |
 | `--force` | overwrite existing config instead of diffing |
+
+## Copilot direct-credential fallback
+
+`lanemux init --copilot-direct` is the one action that enables it:
+
+```toml
+[providers.copilot]
+preset = "copilot"
+direct_token_fallback = true
+```
+
+The flag makes `init` write that line once and prints exactly what it means: the GitHub CLI token (`gh auth token`) is sent directly to the Copilot account host with the VS Code Copilot identity headers (`Copilot-Integration-Id: vscode-chat`, `Editor-Version: vscode/1.104.1`, `Editor-Plugin-Version: copilot-chat/0.48.1`). This is a terms-of-service judgement you are making, not a neutral setting. It is off by default, cannot be enabled from an environment variable, and re-running `init` without the flag never turns a `false` into `true`.
+
+A rejected credential is loud: one WARN with the stable text `provider credential rejected`, one macOS notification, a line in `doctor` and `last_rejection` in `/_system/health`. The WARN is once per rejection episode; a later successful request re-arms it. `[notify] provider_rejected = false` suppresses only the desktop notification.
 
 ## Idempotency
 
@@ -134,6 +149,7 @@ lanemux doctor
 
   service     running, pid 4821, up 3d 02h
   bind        127.0.0.1:8787
+  compression enabled (min_saving 15%, system prompts off)
   config      ~/.config/lanemux/lanemux.toml (ok)
   database    ok, 1.2 MB, wal
 
@@ -142,6 +158,9 @@ lanemux doctor
   opencode-go   ok          —                9 ok
   ollama        none        —                4 ok
   apple         ok          1 slot            ok
+
+  last rejection
+    copilot HTTP 401 at 2026-12-07T18:14:05Z: stale token
 
   last 3 fallbacks
     openrouter/qwen3:free   429 → opencode-go/glm:free

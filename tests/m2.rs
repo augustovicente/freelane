@@ -34,6 +34,7 @@ fn options(tag: &str, clock: Option<Arc<ManualClock>>) -> BootstrapOptions {
         models_dev: None,
         fetch_models_dev: false,
         admission: AdmissionMode::Off,
+        notifier: None,
     }
 }
 

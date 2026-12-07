@@ -113,6 +113,16 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE requests ADD COLUMN compression TEXT;
     "#,
+    // v5 — the last credential rejection per provider, so `doctor` (a separate
+    // process) can show what the gateway already saw.
+    r#"
+    CREATE TABLE IF NOT EXISTS provider_rejections (
+        provider   TEXT PRIMARY KEY,
+        at         INTEGER NOT NULL,
+        status     INTEGER NOT NULL,
+        message    TEXT NOT NULL
+    );
+    "#,
 ];
 
 /// One observed request outcome, the raw material of the breaker.
@@ -125,6 +135,15 @@ pub struct OutcomeRecord {
     pub status: Option<u16>,
     pub kind: Option<String>,
     pub latency_ms: Option<u64>,
+}
+
+/// The last credential rejection a provider returned.
+#[derive(Debug, Clone)]
+pub struct RejectionRecord {
+    pub provider: String,
+    pub at: i64,
+    pub status: u16,
+    pub message: String,
 }
 
 /// A persisted quota window.
@@ -207,6 +226,7 @@ pub enum WriteOp {
     Endpoints(Vec<EndpointRecord>),
     Request(RequestRecord),
     Evidence(EvidenceRecord),
+    Rejection(RejectionRecord),
     Prune(i64),
     Flush(Sender<()>),
     Shutdown,
@@ -400,6 +420,22 @@ impl Database {
                 )?;
             }
             WriteOp::Prune(now) => self.prune(*now)?,
+            WriteOp::Rejection(record) => {
+                self.conn.execute(
+                    "INSERT INTO provider_rejections (provider, at, status, message)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(provider) DO UPDATE SET
+                        at = excluded.at,
+                        status = excluded.status,
+                        message = excluded.message",
+                    params![
+                        record.provider,
+                        record.at,
+                        i64::from(record.status),
+                        record.message,
+                    ],
+                )?;
+            }
             WriteOp::Flush(_) | WriteOp::Shutdown => {}
         }
         Ok(())
@@ -503,6 +539,21 @@ impl Database {
                 latency_ms: row.get::<_, Option<i64>>(8)?.map(|value| value as u64),
                 outcome: row.get(9)?,
                 compression: row.get(10)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    }
+
+    pub fn load_rejections(&self) -> rusqlite::Result<Vec<RejectionRecord>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT provider, at, status, message FROM provider_rejections")?;
+        let rows = statement.query_map([], |row| {
+            Ok(RejectionRecord {
+                provider: row.get(0)?,
+                at: row.get(1)?,
+                status: row.get::<_, i64>(2)? as u16,
+                message: row.get(3)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()

@@ -17,7 +17,7 @@ use futures_util::{Stream, TryStreamExt};
 use serde_json::Value;
 
 use crate::clock::SystemClock;
-use crate::copilot::{CopilotAuth, CopilotError, filter_entitled_models};
+use crate::copilot::{CopilotAuth, CopilotError, CredentialRejection, filter_entitled_models};
 use crate::model::{UpstreamModel, parse_model_list};
 use crate::spec::{AuthStrategy, ProviderSpec};
 
@@ -144,6 +144,12 @@ pub trait Provider: Send + Sync {
     /// A short, secret-free description of the credential state for `init` and
     /// `doctor` (for example the Copilot token expiry).
     fn auth_note(&self) -> Option<String> {
+        None
+    }
+
+    /// The last final credential rejection seen at the provider boundary, if
+    /// any. Used to persist and notify on a Copilot `401`/`402`/`403`.
+    fn credential_rejection(&self) -> Option<CredentialRejection> {
         None
     }
 
@@ -323,6 +329,7 @@ impl HttpProvider {
 
             if !status.is_success() {
                 if let Some(copilot) = &self.copilot {
+                    copilot.record_rejection(status, &body);
                     if let Some(error) = copilot.classify_error(status, &body) {
                         return Err(error);
                     }
@@ -391,6 +398,7 @@ impl HttpProvider {
                 })?;
             let body = String::from_utf8_lossy(&body);
             if let Some(copilot) = &self.copilot {
+                copilot.record_rejection(status, &body);
                 if let Some(error) = copilot.classify_error(status, &body) {
                     return Err(error);
                 }
@@ -458,6 +466,12 @@ impl Provider for HttpProvider {
 
     fn auth_note(&self) -> Option<String> {
         self.copilot.as_ref().and_then(|copilot| copilot.note())
+    }
+
+    fn credential_rejection(&self) -> Option<CredentialRejection> {
+        self.copilot
+            .as_ref()
+            .and_then(|copilot| copilot.last_rejection())
     }
 
     fn monthly_quota(&self) -> Option<MonthlyQuota> {

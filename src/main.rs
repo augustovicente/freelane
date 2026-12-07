@@ -70,6 +70,11 @@ enum Command {
         /// Permit paid providers as a last resort.
         #[arg(long)]
         allow_paid: bool,
+        /// Enable the Copilot direct-credential fallback. This sends the
+        /// `gh auth token` credential to the Copilot host with the VS Code
+        /// Copilot identity headers; it is a terms-of-service judgement.
+        #[arg(long)]
+        copilot_direct: bool,
         /// Overwrite config instead of reporting drift.
         #[arg(long)]
         force: bool,
@@ -165,6 +170,7 @@ async fn main() -> anyhow::Result<()> {
             print_config,
             providers,
             allow_paid,
+            copilot_direct,
             force,
             config,
         } => {
@@ -177,6 +183,7 @@ async fn main() -> anyhow::Result<()> {
                 print_config,
                 providers,
                 allow_paid,
+                copilot_direct,
                 force,
                 config_path: config,
             };
