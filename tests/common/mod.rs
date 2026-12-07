@@ -1,0 +1,179 @@
+#![allow(dead_code)]
+
+//! Shared harness for the proxy integration tests. Everything is local: no
+//! credentials and no external network.
+
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::Response;
+use axum::routing::get;
+use axum::{Json, Router};
+use futures_util::stream;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+use freelane::config::Config;
+use freelane::secret::Secret;
+use freelane::server::{AppState, bootstrap, build_router};
+
+pub const KEY: &str = "test-client-key";
+
+pub async fn spawn(app: Router) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let address = listener.local_addr().expect("test server address");
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve test app");
+    });
+    (format!("http://{address}"), handle)
+}
+
+/// A URL that is guaranteed to have nothing listening on it.
+pub async fn dead_base_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind unused port");
+    let address = listener.local_addr().expect("unused address");
+    drop(listener);
+    format!("http://{address}/v1")
+}
+
+pub async fn start_proxy(config: &str) -> (String, JoinHandle<()>, AppState) {
+    let config = Config::parse(config).expect("test config");
+    let state = bootstrap(config, Secret::new(KEY))
+        .await
+        .expect("proxy bootstrap");
+    let (base, handle) = spawn(build_router(state.clone())).await;
+    (format!("{base}/v1"), handle, state)
+}
+
+pub fn config_for(provider: &str, upstream: &str, free_rule: &str) -> String {
+    format!(
+        r#"
+[router]
+max_cost = 0.0
+
+[providers.{provider}]
+base_url = "{upstream}"
+auth = {{ type = "none" }}
+free = {free_rule}
+"#
+    )
+}
+
+pub fn model(id: &str, context: u64, free: bool, tools: bool) -> Value {
+    json!({
+        "id": id,
+        "context_length": context,
+        "pricing": if free {
+            json!({"prompt": "0", "completion": "0"})
+        } else {
+            json!({"prompt": "0.001", "completion": "0.002"})
+        },
+        "supported_parameters": if tools {
+            json!(["tools", "response_format"])
+        } else {
+            json!([])
+        }
+    })
+}
+
+pub fn models_router(models: Vec<Value>) -> Router {
+    Router::new().route(
+        "/v1/models",
+        get(move || {
+            let models = models.clone();
+            async move { Json(json!({"data": models})) }
+        }),
+    )
+}
+
+pub fn sse(body: Body) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(body)
+        .expect("SSE response")
+}
+
+pub fn json_response(body: Bytes) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .expect("JSON response")
+}
+
+/// Health state for the streaming test: the second chunk is released only
+/// after the client has observed the first one.
+#[derive(Default)]
+pub struct StreamGate {
+    pub release: tokio::sync::Notify,
+    pub finished: AtomicBool,
+}
+
+pub async fn slow_stream(State(gate): State<Arc<StreamGate>>) -> Response {
+    let gate = gate.clone();
+    let stream = stream::unfold(0u8, move |step| {
+        let gate = gate.clone();
+        async move {
+            match step {
+                0 => Some((
+                    Ok::<_, io::Error>(Bytes::from_static(b"data: {\"n\":1}\n\n")),
+                    1,
+                )),
+                1 => {
+                    gate.release.notified().await;
+                    gate.finished.store(true, Ordering::SeqCst);
+                    Some((
+                        Ok(Bytes::from_static(b"data: {\"n\":2}\n\ndata: [DONE]\n\n")),
+                        2,
+                    ))
+                }
+                _ => None,
+            }
+        }
+    });
+    sse(Body::from_stream(stream))
+}
+
+struct DropCounter(Arc<AtomicUsize>);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// An endless stream that records when its body is dropped. The guard lives
+/// inside the stream, so the drop is only observed when the proxy cancels.
+pub async fn endless_stream(State(dropped): State<Arc<AtomicUsize>>) -> Response {
+    let guard = Arc::new(DropCounter(dropped));
+    let stream = stream::unfold((0u64, guard), |(sequence, guard)| async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let chunk = format!("data: {{\"n\":{sequence}}}\n\n");
+        Some((
+            Ok::<_, io::Error>(Bytes::from(chunk)),
+            (sequence + 1, guard),
+        ))
+    });
+    sse(Body::from_stream(stream))
+}
+
+pub async fn wait_for(counter: &AtomicUsize, expected_at_least: usize) -> bool {
+    for _ in 0..100 {
+        if counter.load(Ordering::SeqCst) >= expected_at_least {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
