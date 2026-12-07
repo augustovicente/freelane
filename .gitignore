@@ -1,0 +1,19 @@
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+
+# local state
+*.db
+*.db-wal
+*.db-shm
+freelane.toml
+.env
+.env.*
+
+# scratch
+.tmp/
+tmp/
+
+.DS_Store
+*.log
