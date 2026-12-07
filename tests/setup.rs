@@ -455,7 +455,7 @@ fn service_install_writes_a_unit_without_invoking_launchctl() {
     #[cfg(not(target_os = "macos"))]
     {
         assert!(contents.contains("Restart=always"));
-        assert!(contents.contains("lanemux.service"));
+        assert!(contents.contains("ExecStart="));
     }
     assert!(
         runner.calls.lock().expect("calls").is_empty(),
