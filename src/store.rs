@@ -499,6 +499,16 @@ impl Database {
         rows.collect::<rusqlite::Result<Vec<_>>>()
     }
 
+    /// Drop one persisted quota window. Used when a config reload no longer
+    /// declares that kind; `used` is deliberately not carried anywhere else.
+    pub fn delete_quota(&self, provider: &str, kind: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM quota_windows WHERE provider = ?1 AND kind = ?2",
+            params![provider, kind],
+        )?;
+        Ok(())
+    }
+
     pub fn load_evidence(&self) -> rusqlite::Result<Vec<EvidenceRecord>> {
         let mut statement = self.conn.prepare(
             "SELECT provider, model, version, probe, status, passed, at, retry_at, detail

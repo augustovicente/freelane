@@ -275,13 +275,25 @@ impl QuotaKind {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "rpm" => Some(Self::Rpm),
             "rpd" => Some(Self::Rpd),
             "monthly" => Some(Self::Monthly),
             _ => None,
         }
+    }
+
+    /// The limit the config declares for this window, or `None` when the kind
+    /// is absent from `limits`. Presets are already folded into `Limits` by
+    /// the time doctor sees it.
+    pub fn configured_limit(self, limits: &crate::spec::Limits) -> Option<u64> {
+        match self {
+            Self::Rpm => limits.rpm,
+            Self::Rpd => limits.rpd,
+            Self::Monthly => limits.monthly,
+        }
+        .map(u64::from)
     }
 
     fn bounds(self, now: i64) -> (i64, i64) {
@@ -567,23 +579,54 @@ impl RuntimeState {
             }
         }
 
+        // Reconcile the durable ledger against the config in force now.
+        // `quota_seeds` is the source of truth: a kind it does not list for a
+        // provider was removed from `limits` and its row is dropped, while a
+        // listed kind keeps its `used` count and adopts the new ceiling. rpm
+        // is always listed (it is the durable home for learned 429s), so
+        // removing `limits.rpm` clears its ceiling instead of deleting the
+        // learned window.
         for record in stored_quota {
             let Some(kind) = QuotaKind::parse(&record.kind) else {
+                continue;
+            };
+            let configured = quota_seeds
+                .get(&record.provider)
+                .and_then(|kinds| kinds.get(&kind))
+                .copied();
+            let Some(limit) = configured else {
+                if record.used > 0 {
+                    tracing::warn!(
+                        provider = %record.provider,
+                        kind = %record.kind,
+                        dropped = record.used,
+                        "dropping persisted quota window: limit is no longer configured"
+                    );
+                }
+                if let Err(error) = database.delete_quota(&record.provider, &record.kind) {
+                    tracing::error!(
+                        provider = %record.provider,
+                        kind = %record.kind,
+                        %error,
+                        "failed to drop a persisted quota window"
+                    );
+                }
                 continue;
             };
             let entry = quotas.entry(record.provider.clone()).or_default();
             let window = entry
                 .windows
                 .entry(kind)
-                .or_insert_with(|| QuotaWindow::fresh(kind, record.limit, now));
+                .or_insert_with(|| QuotaWindow::fresh(kind, limit, now));
             window.window_start = record.window_start;
-            window.limit = record.limit;
+            window.limit = limit;
             window.used = record.used;
             window.confidence = record.confidence;
             window.reset_at = record.reset_at;
             window.exhausted_until = record.exhausted_until;
             // Roll in memory; the writer below persists the rolled values if
-            // they changed.
+            // they changed. A genuine rollover is the only thing that resets
+            // `used`.
             window.roll(kind, now);
         }
 
