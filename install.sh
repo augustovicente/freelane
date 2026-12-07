@@ -42,6 +42,9 @@ fetch() {
     http://*|https://*)
       curl --proto '=https' --tlsv1.2 -fsSL -o "$2" "$1"
       ;;
+    file://*)
+      cp "${1#file://}" "$2"
+      ;;
     *)
       cp "$1" "$2"
       ;;

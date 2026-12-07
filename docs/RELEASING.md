@@ -1,6 +1,6 @@
 # Releasing
 
-`lanemux` releases are cut by a tag, not by a laptop. The tag runs
+`lanemux` releases are cut by a tag, not by a laptop. The local tool is cargo-dist 0.34: `cargo install cargo-dist --version 0.34.0 --locked` installs the `dist` binary. The tag runs
 `.github/workflows/release.yml`, which builds the four supported targets,
 uploads archives and sha256 files to the GitHub Release, publishes the
 Homebrew formula and runs `cargo publish --locked`.
