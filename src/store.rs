@@ -99,6 +99,15 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS requests_at ON requests(at);
     "#,
+    // v2 — admission probes distinguish definitive failure from inconclusive.
+    r#"
+    ALTER TABLE model_evidence ADD COLUMN status TEXT NOT NULL DEFAULT 'passed';
+    UPDATE model_evidence SET status = CASE WHEN passed = 1 THEN 'passed' ELSE 'failed' END;
+    "#,
+    // v3 — remember Retry-After so a 429 sweep resumes when allowed.
+    r#"
+    ALTER TABLE model_evidence ADD COLUMN retry_at INTEGER;
+    "#,
 ];
 
 /// One observed request outcome, the raw material of the breaker.
@@ -158,8 +167,11 @@ pub struct EvidenceRecord {
     pub model: String,
     pub version: String,
     pub probe: String,
+    /// `passed`, `failed` or `inconclusive`.
+    pub status: String,
     pub passed: bool,
     pub at: i64,
+    pub retry_at: Option<i64>,
     pub detail: Option<String>,
 }
 
@@ -337,19 +349,23 @@ impl Database {
             WriteOp::Evidence(record) => {
                 self.conn.execute(
                     "INSERT INTO model_evidence
-                        (provider, model, version, probe, passed, at, detail)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                        (provider, model, version, probe, status, passed, at, retry_at, detail)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                      ON CONFLICT(provider, model, version, probe) DO UPDATE SET
+                        status = excluded.status,
                         passed = excluded.passed,
                         at = excluded.at,
+                        retry_at = excluded.retry_at,
                         detail = excluded.detail",
                     params![
                         record.provider,
                         record.model,
                         record.version,
                         record.probe,
+                        record.status,
                         record.passed,
                         record.at,
+                        record.retry_at,
                         record.detail,
                     ],
                 )?;
@@ -440,7 +456,8 @@ impl Database {
 
     pub fn load_evidence(&self) -> rusqlite::Result<Vec<EvidenceRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT provider, model, version, probe, passed, at, detail FROM model_evidence",
+            "SELECT provider, model, version, probe, status, passed, at, retry_at, detail
+             FROM model_evidence",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(EvidenceRecord {
@@ -448,9 +465,11 @@ impl Database {
                 model: row.get(1)?,
                 version: row.get(2)?,
                 probe: row.get(3)?,
-                passed: row.get::<_, i64>(4)? != 0,
-                at: row.get(5)?,
-                detail: row.get(6)?,
+                status: row.get(4)?,
+                passed: row.get::<_, i64>(5)? != 0,
+                at: row.get(6)?,
+                retry_at: row.get(7)?,
+                detail: row.get(8)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -769,11 +788,17 @@ mod tests {
         cleanup(&path);
         {
             let database = Database::open(&path).expect("open");
-            assert_eq!(database.schema_version().expect("version"), 1);
+            assert_eq!(
+                database.schema_version().expect("version"),
+                MIGRATIONS.len() as i64
+            );
         }
         {
             let database = Database::open(&path).expect("reopen");
-            assert_eq!(database.schema_version().expect("version"), 1);
+            assert_eq!(
+                database.schema_version().expect("version"),
+                MIGRATIONS.len() as i64
+            );
         }
         cleanup(&path);
     }

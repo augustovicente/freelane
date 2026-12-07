@@ -54,6 +54,8 @@ eligible = endpoints.filter(|e|
 )
 ```
 
+Admission evidence adds one more rule: a model that is **unproven** (never probed, or the probe was inconclusive with a 429/402/5xx/network error) is still eligible, but carries a confidence penalty and always ranks below a proven model. Only a definitive failure removes a capability or the model.
+
 Three of those lines are the whole cost story:
 
 - **`price_known`.** A model with no price from the provider, models.dev, or config is excluded from any capped mode. You cannot promise a ceiling on an unknown number. It stays eligible in `best`.

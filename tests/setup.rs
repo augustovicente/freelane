@@ -5,9 +5,12 @@ mod common;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router as AxumRouter};
 use serde_json::{Value, json};
@@ -23,7 +26,8 @@ use lanemux::quality::QualityTable;
 use lanemux::router::Router;
 use lanemux::setup::{
     AdmitOptions, CommandOutput, CommandRunner, DetectedAuth, DetectedProvider, InitOptions,
-    SetupEnv, install_service, mask_key, run_admit, run_doctor, run_init, verify,
+    SetupEnv, install_service, mask_key, patch_opencode_client_text, run_admit, run_doctor,
+    run_init, verify,
 };
 use lanemux::spec::{AuthStrategy, FreeRule, Limits, ProviderSpec};
 
@@ -201,6 +205,38 @@ async fn malformed_tools_chat(Json(body): Json<Value>) -> Json<Value> {
     fake_chat(Json(body)).await
 }
 
+#[derive(Default)]
+struct RateLimitState {
+    calls: AtomicUsize,
+}
+
+async fn limited_models() -> Json<Value> {
+    let models = (0..5)
+        .map(|index| {
+            json!({
+                "id": format!("free-glm-{index}"),
+                "context_length": 131_072,
+                "max_output_tokens": 4096,
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": ["tools", "response_format"]
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({"data": models}))
+}
+
+async fn limited_chat(State(state): State<Arc<RateLimitState>>) -> Response {
+    state.calls.fetch_add(1, Ordering::SeqCst);
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header("retry-after", "42")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            r#"{"error":{"message":"temporarily rate-limited upstream"}}"#,
+        ))
+        .expect("429 response")
+}
+
 async fn fake_upstream(malformed: bool) -> (String, tokio::task::JoinHandle<()>) {
     let tags = || async { Json(json!({"models": []})) };
     let router = if malformed {
@@ -286,6 +322,289 @@ async fn env_keys_and_opencode_base_urls_are_detected() {
     assert_eq!(provider.masked_key().as_deref(), Some("…7777"));
 }
 
+/// A 429 during admission is inconclusive, not a permanent failure, and it
+/// stops the sweep instead of spraying the provider.
+#[tokio::test]
+async fn rate_limited_admission_is_unproven_and_stops_the_sweep() {
+    let home = unique_home("ratelimit");
+    let models = Arc::new(
+        (0..5)
+            .map(|index| {
+                json!({
+                    "id": format!("free-{index}"),
+                    "context_length": 131_072,
+                    "pricing": {"prompt": "0", "completion": "0"},
+                    "supported_parameters": ["tools", "response_format"]
+                })
+            })
+            .collect::<Vec<_>>(),
+    );
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = AxumRouter::new()
+        .route(
+            "/v1/models",
+            get({
+                let models = models.clone();
+                move || {
+                    let models = models.clone();
+                    async move { Json(json!({"data": *models})) }
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post({
+                let calls = calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        axum::response::Response::builder()
+                            .status(429)
+                            .header("retry-after", "1")
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(
+                                r#"{"error":{"message":"temporarily rate-limited upstream"}}"#,
+                            ))
+                            .expect("429")
+                    }
+                }
+            }),
+        );
+    let (upstream, _upstream) = common::spawn(app).await;
+    let (env, _runner) = setup_env(&home);
+    let config = format!(
+        r#"
+[router]
+default_mode = "free"
+
+[providers.acme]
+base_url = "{upstream}/v1"
+auth = {{ type = "none" }}
+free = {{ kind = "all" }}
+"#
+    );
+    std::fs::create_dir_all(env.config_path.parent().expect("parent")).expect("dir");
+    std::fs::write(&env.config_path, config).expect("config");
+    let options = AdmitOptions {
+        provider: None,
+        all: true,
+        dry_run: false,
+        config_path: Some(env.config_path.clone()),
+    };
+    let outcomes = run_admit(&env, &options).await.expect("admit");
+    assert!(outcomes >= 1);
+    assert!(
+        calls.load(Ordering::SeqCst) <= 2,
+        "the sweep must stop after the first 429, calls={}",
+        calls.load(Ordering::SeqCst)
+    );
+
+    let records = lanemux::store::load_evidence(&env.db_path()).expect("evidence");
+    assert!(!records.is_empty());
+    assert!(records.iter().all(|record| record.status == "inconclusive"));
+    assert!(records.iter().all(|record| !record.passed));
+
+    let evidence = Evidence::from_records(records);
+    let spec = ProviderSpec {
+        id: "acme".to_owned(),
+        base_url: format!("{upstream}/v1"),
+        auth: AuthStrategy::None,
+        free: FreeRule::All,
+        limits: Limits::default(),
+        headers: Default::default(),
+        pricing: Default::default(),
+    };
+    let provider: Arc<dyn Provider> =
+        Arc::new(HttpProvider::new(spec, build_client().expect("client")));
+    let providers = vec![provider];
+    let mut catalog = catalog::discover(
+        &providers,
+        std::time::Duration::from_secs(5),
+        &PriceBook::default(),
+    )
+    .await;
+    lanemux::catalog::apply_evidence(&mut catalog, &evidence, true);
+    assert!(catalog.endpoints.iter().all(|endpoint| matches!(
+        endpoint.admission,
+        lanemux::catalog::AdmissionStatus::Unproven(_)
+    )));
+
+    let router = Router::configured(
+        vec![
+            lanemux::mode::Mode::free(),
+            lanemux::mode::Mode::low(),
+            lanemux::mode::Mode::best(),
+        ],
+        "free".to_owned(),
+        900,
+        30,
+        QualityTable::default(),
+        Arc::new(ManualClock::new(NOW)),
+    );
+    let body = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":16});
+    let request = router.request("free", None, &body).expect("request");
+    let decision = router
+        .choose_with(&request, &catalog, &lanemux::router::OpenState)
+        .expect("an unproven model is still eligible");
+    assert!(decision.why.contains(&"unproven".to_owned()));
+}
+
+/// 1 + 2. A 429 is inconclusive, never failed, and stops the sweep.
+#[tokio::test]
+async fn rate_limits_are_unproven_and_stop_the_sweep() {
+    let state = Arc::new(RateLimitState::default());
+    let upstream: AxumRouter<Arc<RateLimitState>> = AxumRouter::new()
+        .route("/v1/models", get(limited_models))
+        .route("/v1/chat/completions", post(limited_chat));
+    let (upstream_base, _upstream) = common::spawn(upstream.with_state(state.clone())).await;
+    let home = unique_home("rate-limit");
+    let (env, _runner) = setup_env(&home);
+    let config = format!(
+        r#"
+[providers.acme]
+base_url = "{upstream_base}/v1"
+auth = {{ type = "none" }}
+free = {{ kind = "all" }}
+"#
+    );
+    std::fs::create_dir_all(env.config_path.parent().expect("parent")).expect("dir");
+    std::fs::write(&env.config_path, config).expect("config");
+
+    let options = AdmitOptions {
+        provider: None,
+        all: true,
+        dry_run: false,
+        config_path: Some(env.config_path.clone()),
+    };
+    run_admit(&env, &options).await.expect("admit");
+
+    let records = lanemux::store::load_evidence(&env.db_path()).expect("evidence");
+    assert!(!records.is_empty());
+    assert!(
+        records.iter().all(|record| record.status == "inconclusive"),
+        "{records:?}"
+    );
+    assert!(records.iter().all(|record| !record.passed), "{records:?}");
+    let calls = state.calls.load(Ordering::SeqCst);
+    assert!(
+        calls <= 2,
+        "sweep should stop after the first 429s, got {calls} calls"
+    );
+}
+
+/// 5 + 6. A JSONC fixture keeps comments and order; the emitted block is V2.
+#[test]
+fn jsonc_patching_is_surgical_and_the_block_is_v2() {
+    let fixture = r#"{
+  // hand-maintained, keep this comment
+  "model": "openai/gpt-5",
+  "providers": {
+    "zeta": { "package": "@zeta/provider" },
+    /* keep the odd order */
+    "alpha": { "settings": { "baseURL": "http://alpha.invalid/v1" } }
+  },
+  "theme": "dark"
+}
+"#;
+    let patched = lanemux::setup::patch_opencode_client_text(fixture)
+        .expect("patch")
+        .expect("changed");
+    assert!(patched.contains("hand-maintained, keep this comment"));
+    assert!(patched.contains("keep the odd order"));
+    assert!(
+        patched.find("\"model\"").expect("model")
+            < patched.find("\"providers\"").expect("providers")
+    );
+    assert!(patched.find("\"zeta\"").expect("zeta") < patched.find("\"alpha\"").expect("alpha"));
+    assert!(patched.contains("\"package\": \"@opencode/ai/providers/openai-compatible\""));
+    assert!(patched.contains("\"settings\": {"));
+    assert!(patched.contains("\"env\": ["));
+    assert!(!patched.contains("\"npm\""));
+
+    // Everything outside the inserted block is byte-identical.
+    let old = fixture.as_bytes();
+    let new = patched.as_bytes();
+    let mut prefix = 0;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old.len().saturating_sub(prefix)
+        && suffix < new.len().saturating_sub(prefix)
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    assert_eq!(&old[..prefix], &new[..prefix]);
+    assert_eq!(&old[old.len() - suffix..], &new[new.len() - suffix..]);
+    let inserted = &patched[prefix..new.len() - suffix];
+    assert!(inserted.contains("\"lanemux\""), "{inserted}");
+    assert!(
+        lanemux::setup::patch_opencode_client_text(&patched)
+            .expect("second patch")
+            .is_none(),
+        "the second patch must be a no-op"
+    );
+}
+
+/// OpenCode V2 block, inserted surgically: comments and unusual key order
+/// survive byte-for-byte.
+#[test]
+fn opencode_patch_is_surgical_and_v2() {
+    let fixture = r#"{
+  // top comment, do not reorder
+  "model": "openrouter/auto",
+  "providers": {
+    "zeta": {"package": "zeta-provider"},
+    // keep alpha exactly where it is
+    "alpha": {"settings": {"baseURL": "http://alpha.invalid/v1"}}
+  },
+  "theme": "dark"
+}
+"#;
+    let patched = patch_opencode_client_text(fixture)
+        .expect("patch")
+        .expect("inserted");
+    assert!(patched.contains("// top comment, do not reorder"));
+    assert!(patched.contains("// keep alpha exactly where it is"));
+    assert!(patched.contains("zeta-provider"));
+    assert!(patched.contains("\"model\": \"openrouter/auto\""));
+    assert!(patched.contains("\"theme\": \"dark\""));
+    assert!(patched.contains("\"name\": \"Lanemux\""));
+    assert!(patched.contains("\"env\": ["));
+    assert!(patched.contains("\"LANEMUX_KEY\""));
+    assert!(patched.contains("\"package\": \"@opencode/ai/providers/openai-compatible\""));
+    assert!(patched.contains("\"settings\""));
+    assert!(patched.contains("http://127.0.0.1:8787/v1"));
+    assert!(!patched.contains("\"npm\""));
+    assert!(!patched.contains("\"options\""));
+
+    // Everything outside the inserted block is the original byte string.
+    let prefix = fixture
+        .bytes()
+        .zip(patched.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let suffix = fixture
+        .bytes()
+        .rev()
+        .zip(patched.bytes().rev())
+        .take_while(|(left, right)| left == right)
+        .count();
+    assert!(prefix > 0 && suffix > 0);
+    let inserted = &patched[prefix..patched.len() - suffix];
+    assert!(inserted.contains("\"lanemux\""), "{inserted}");
+    assert!(inserted.contains("\"package\""), "{inserted}");
+
+    // Idempotent: an already-correct block is not rewritten.
+    assert!(
+        patch_opencode_client_text(&patched)
+            .expect("second patch")
+            .is_none()
+    );
+}
+
 /// A machine with only a local runtime is a valid setup.
 #[tokio::test]
 async fn only_ollama_is_a_valid_setup() {
@@ -348,6 +667,14 @@ async fn init_writes_private_config_and_is_idempotent() {
     let opencode = home.join(".config/opencode/opencode.jsonc");
     let first_client = std::fs::read_to_string(&opencode).expect("client config");
     assert!(first_client.contains("\"lanemux\""), "{first_client}");
+    assert!(
+        first_client.contains("\"package\": \"@opencode/ai/providers/openai-compatible\""),
+        "{first_client}"
+    );
+    assert!(first_client.contains("\"settings\": {"), "{first_client}");
+    assert!(first_client.contains("\"env\": ["), "{first_client}");
+    assert!(first_client.contains("\"LANEMUX_KEY\""), "{first_client}");
+    assert!(!first_client.contains("\"npm\""), "{first_client}");
     let first_config = config.clone();
 
     let second = run_init(&env, &options).await.expect("second init");

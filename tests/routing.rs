@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+use lanemux::admission::Evidence;
 use lanemux::catalog::{AdmissionStatus, Catalog, Endpoint, ProviderStatus};
 use lanemux::clock::{Clock, ManualClock};
 use lanemux::mode::{Mode, Objective, OnBudgetEnd, PriceCeiling};
@@ -1057,6 +1058,133 @@ fn on_device_is_the_last_resort_when_an_apple_endpoint_exists() {
     assert_eq!(decision.model_id, "apple-3b");
     assert!(decision.degraded.contains(&"on-device".to_owned()));
     assert!(decision.header_value().contains("on-device"));
+}
+
+#[test]
+fn unproven_models_are_eligible_but_rank_below_proven_ones() {
+    let mut catalog = Catalog {
+        endpoints: vec![
+            endpoint(
+                "acme",
+                "gpt-4o",
+                128_000,
+                Some(price(2.5, 10.0)),
+                caps(true, false, true),
+                true,
+            ),
+            endpoint(
+                "acme",
+                "claude-3-5-sonnet",
+                128_000,
+                Some(price(3.0, 15.0)),
+                caps(true, false, true),
+                true,
+            ),
+        ],
+        providers: vec![provider("acme", true, 2)],
+    };
+    catalog.endpoints[0].admission = AdmissionStatus::Passed;
+    catalog.endpoints[1].admission = AdmissionStatus::Unproven("upstream rate-limited".to_owned());
+    let router = standard_router();
+    let live = TestLive::default();
+    let decision =
+        choose(&router, &live, &catalog, "best", None, &tiny_body()).expect("proven must win");
+    assert_eq!(decision.model_id, "gpt-4o");
+    assert!(!decision.why.contains(&"unproven".to_owned()));
+
+    // A pool with only an unproven model still serves; it just says so.
+    catalog.endpoints.remove(0);
+    let decision =
+        choose(&router, &live, &catalog, "best", None, &tiny_body()).expect("unproven is eligible");
+    assert_eq!(decision.model_id, "claude-3-5-sonnet");
+    assert!(decision.why.contains(&"unproven".to_owned()));
+}
+
+#[test]
+fn a_fresh_catalog_with_no_evidence_routes_unproven() {
+    let mut catalog = Catalog {
+        endpoints: vec![endpoint(
+            "acme",
+            "gpt-4o",
+            128_000,
+            Some(price(2.5, 10.0)),
+            caps(true, false, true),
+            true,
+        )],
+        providers: vec![provider("acme", true, 1)],
+    };
+    lanemux::catalog::apply_evidence(&mut catalog, &Evidence::default(), true);
+    assert!(matches!(
+        catalog.endpoints[0].admission,
+        AdmissionStatus::Unproven(_)
+    ));
+    let router = standard_router();
+    let decision = choose(
+        &router,
+        &TestLive::default(),
+        &catalog,
+        "best",
+        None,
+        &tiny_body(),
+    )
+    .expect("cold install must serve");
+    assert_eq!(decision.model_id, "gpt-4o");
+}
+
+#[test]
+fn unknown_family_warnings_are_once_per_family_and_skip_meta_routers() {
+    let router = standard_router();
+    router.warn_unknown_family("acme", "liquid/lfm-3-1.7b:free", None);
+    router.warn_unknown_family("acme", "liquid/lfm-9b:free", None);
+    assert_eq!(router.warned_family_count(), 1);
+    router.warn_unknown_family("openrouter", "openrouter/auto", None);
+    router.warn_unknown_family("openrouter", "openrouter/pareto-code", None);
+    assert_eq!(router.warned_family_count(), 1);
+}
+
+#[test]
+fn meta_routers_are_not_models() {
+    assert!(lanemux::catalog::is_meta_router("openrouter", "auto"));
+    assert!(lanemux::catalog::is_meta_router("openrouter", "free"));
+    assert!(lanemux::catalog::is_meta_router(
+        "openrouter",
+        "pareto-fast"
+    ));
+    assert!(!lanemux::catalog::is_meta_router(
+        "openrouter",
+        "gemini-2-pro"
+    ));
+    assert!(!lanemux::catalog::is_meta_router("acme", "auto"));
+
+    let catalog = Catalog {
+        endpoints: vec![endpoint(
+            "openrouter",
+            "auto",
+            128_000,
+            Some(price(1.0, 1.0)),
+            caps(true, false, true),
+            true,
+        )],
+        providers: vec![provider("openrouter", true, 1)],
+    };
+    let error = choose(
+        &standard_router(),
+        &TestLive::default(),
+        &catalog,
+        "free",
+        None,
+        &tiny_body(),
+    )
+    .expect_err("meta-router must not be routed");
+    match error {
+        lanemux::router::RouteError::NoEligible { excluded, .. } => assert!(
+            excluded
+                .iter()
+                .any(|entry| entry.reason.contains("meta-router")),
+            "{excluded:?}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
 }
 
 #[test]
