@@ -164,6 +164,7 @@ Per endpoint, sliding window of the last 20 outcomes.
 | `429` | `Retry-After`, min 30 s |
 | `402` | 15 min — out of credit, and retrying spends nothing but annoys everyone |
 | `401 / 403` | 10 min — credential or entitlement, never transient |
+| monthly allowance (`quota_snapshots.chat`) | until `quota_reset_date`, learned as a `monthly` window — Copilot Free is not a rate limit |
 | repeated malformed tool arguments | open 5 min for `tools` requests only (M3b: detection needs the admission tool probes) |
 | half-open trial succeeds | close, reset window |
 

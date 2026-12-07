@@ -89,14 +89,19 @@ pub const PRESETS: &[Preset] = &[
         name: "copilot",
         base_url: "https://api.githubcopilot.com",
         auth: PresetAuth::GitHubCopilot,
-        free: PresetFree::Allow(&["gpt-4.1", "gpt-4o", "claude-sonnet-4"]),
+        // The account's monthly allowance covers every model the exchange
+        // leaves enabled; disabled policy entries never reach the catalog.
+        free: PresetFree::All,
         pricing: PricePreference::Provider,
         limits: PresetLimits {
             rpm: None,
             rpd: None,
-            monthly: Some(50),
+            monthly: None,
         },
-        notes: "monthly allowance; token lifetime ~30 min; token exchange lands in M2",
+        // Verified 2026-12-07: /user reports the account host; individual
+        // accounts use api.individual.githubcopilot.com and answer /models
+        // with `Authorization: Bearer <github oauth token>`.
+        notes: "monthly allowance, not a rate limit; token refresh 5 min before expiry",
     },
     Preset {
         name: "apple",

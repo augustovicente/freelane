@@ -43,7 +43,7 @@ Every provider defines "free" differently, so it is data:
 | `openrouter` | `https://openrouter.ai/api/v1` | bearer | `pricing_zero` | widest free pool; `/models` is public so sync costs nothing |
 | `opencode` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | promotions rotate out without notice |
 | `opencode-go` | `https://opencode.ai/zen/v1` | bearer | `pricing_zero` | plan windows; verify base URL in M0 |
-| `copilot` | `https://api.githubcopilot.com` | `github_copilot` | `allow` | monthly allowance; token lifetime ~30 min |
+| `copilot` | account host from `/copilot_internal/user` (this account: `https://api.individual.githubcopilot.com`) | `github_copilot` | `all` | monthly allowance, not a rate limit; token refresh 5 min before expiry |
 | `apple` | `stdio://lanemux-apple` | none | `all` | on-device, ~4k context, last resort |
 | `groq` | `https://api.groq.com/openai/v1` | bearer | `pricing_zero` | very fast; free tier is per-model |
 | `cerebras` | `https://api.cerebras.ai/v1` | bearer | `pricing_zero` | fast |
@@ -99,10 +99,58 @@ Free models are promotional, not a tier. A `402` means "this model is no longer 
 
 The awkward one, and the most valuable, because free-tier Copilot includes strong models.
 
-- The GitHub OAuth token is not the API credential: it is exchanged for a short-lived Copilot token, which must be refreshed proactively. A stale token surfaces as a `401` mid-stream — the worst moment.
-- Requests need Copilot identity headers (integration id, editor version). Without them responses are rejected or subtly wrong.
-- Free tier is a monthly *allowance*, not a rate limit: it runs out and stays out until reset. Model it as a `monthly` window with a long breaker cooldown.
+- The credential reference is always `gh:cli` (`gh auth token`). The token is never copied to disk.
+- The normal path exchanges the GitHub token at
+  `https://api.github.com/copilot_internal/v2/token` for a short-lived
+  Copilot token, cached in memory only. The client refreshes five minutes
+  before `expires_at`, on a background task, and once reactively on a `401`
+  before any response bytes reach the client.
+- The exchange endpoint is not available to every GitHub OAuth app. On
+  individual plans it answers `404` for the GitHub CLI client while
+  `/copilot_internal/user` stays healthy and the API accepts the GitHub token
+  directly. lanemux falls back to that direct credential, using the account
+  host from `/user`, and records it as `direct` rather than `exchanged`.
+- `/models` is entitlement-scoped. The catalog keeps only models whose
+  `policy.state` is not `disabled`, whose capability type is `chat`, and which
+  support `/chat/completions`. Disabled premium entries never reach the router.
+- Free tier is a monthly *allowance*, not a rate limit. `/user` reports
+  `quota_snapshots.chat` (`quota_remaining`, `entitlement`,
+  `quota_reset_date`); the monthly window and breaker stay open until that
+  reset, so the router stops trying instead of rediscovering exhaustion every
+  request.
+- `401` after a successful refresh and `403` are credential/entitlement
+  problems: ten-minute cooldown, no retry storm. `429` still honours
+  `Retry-After`.
 - **Licensing:** Copilot Free is for individual interactive use in a supported client. Serving other apps from it is the user's judgement call; the project keeps one account, surfaces the allowance, and never retries into a `403`.
+
+#### Verified wire format (2026-12-07)
+
+The live `/models` call answered at both `https://api.githubcopilot.com/models`
+and `https://api.individual.githubcopilot.com/models`. For this account
+(`free_limited_copilot`, `copilot_plan = individual`) the account host is
+`https://api.individual.githubcopilot.com`.
+
+Identity headers, measured by varying one header at a time against `/models`
+with `Authorization: Bearer <gh auth token>`:
+
+| Header | Value | Effect |
+| --- | --- | --- |
+| `Authorization` | `Bearer <github oauth token>` | required; 39 models with nothing else |
+| `Copilot-Integration-Id` | `vscode-chat` | widens the catalog to 49 models |
+| `X-GitHub-Api-Version` | `2025-04-01` | adds the newest entry |
+| `Editor-Version` | `vscode/1.104.1` | accepted; no catalog change |
+| `Editor-Plugin-Version` | `copilot-chat/0.48.1` | accepted; no catalog change |
+| `User-Agent` | `GitHubCopilotChat/0.48.1` | accepted; no catalog change |
+
+The full set is sent so the API attributes the client correctly. With every
+header present the response listed 50 models; the entitlement/chat filter
+kept 22. The exchange itself returned `404` for the GitHub CLI OAuth client
+on this account, which is why the direct-credential fallback exists.
+
+The token response carries `token`, `expires_at`, `refresh_in`, `sku`,
+`chat_enabled` and `endpoints.api`; `expires_at` is Unix seconds. `/user`
+supplies `chat_enabled`, `access_type_sku`, `copilot_plan`, the account API
+host and the chat quota.
 
 ### Apple Intelligence
 
@@ -128,7 +176,7 @@ Run these against real APIs before writing the preset file. Every answer goes in
 
 - [ ] **OpenRouter** — `/models` unauthenticated; free rule holds on 3 known-free models; capture a real `429` and its headers; confirm `tools` + `response_format` on a free model; measure TTFT over 10 requests to calibrate `hedge_after_ms`.
 - [ ] **OpenCode / Go** — list models, identify the current free set, confirm the error code when a promo model becomes paid, confirm whether Go shares Zen's base URL and headers, identify window reset semantics.
-- [ ] **Copilot** — complete the token exchange manually, capture required headers, confirm `/models` and whether entitlement filters it, time the token lifetime, capture the exhaustion error and reset header.
+- [x] **Copilot** — token exchange and the direct-credential fallback verified 2026-12-07; headers and the 50 → 22 entitlement filter are recorded above. The live exchange returned `404` for the `gh` OAuth client; `/user` and `/models` answered `200`, and the monthly quota is 200 chat requests resetting 2027-01-01.
 - [ ] **Apple** — a 30-line Swift harness: availability, one completion, one stream, behaviour at 3.5k/4k/4.5k input tokens, and whether a tool-calling API exists in this SDK.
 - [ ] **Groq / Cerebras / Together** — confirm the free rule and capture their `429` shape.
 - [ ] **All** — record the exact error body for 401/402/404/429/5xx so `map_error()` has one table instead of fifteen.

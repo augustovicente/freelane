@@ -43,7 +43,7 @@ use crate::provider::{
 };
 use crate::router::{Decision, Excluded, RouteError, Router};
 use crate::secret::Secret;
-use crate::spec::{AuthStrategy, ProviderSpec};
+use crate::spec::ProviderSpec;
 use crate::state::{FailureKind, RuntimeState};
 use crate::store::{self, EndpointRecord, RequestRecord};
 use crate::sync::Scheduler;
@@ -203,6 +203,13 @@ pub async fn bootstrap_with(
     catalog::apply_evidence(&mut catalog, &evidence, options.admission.enforce());
     let now = runtime.now_ms();
     runtime.persist_endpoints(endpoint_records(&catalog, now));
+    // A provider that exchanged a credential during catalog discovery can
+    // report its real monthly allowance; adopt it before the first route.
+    for provider in &providers {
+        if let Some(quota) = provider.monthly_quota() {
+            runtime.seed_monthly_quota(provider.id(), quota.limit, quota.used, quota.reset_at);
+        }
+    }
 
     let state = AppState {
         config: Arc::new(config),
@@ -222,15 +229,7 @@ pub async fn bootstrap_with(
     Ok(state)
 }
 
-fn build_provider(spec: ProviderSpec, client: reqwest::Client) -> Arc<dyn Provider> {
-    if matches!(&spec.auth, AuthStrategy::GitHubCopilot { .. }) {
-        return Arc::new(UnavailableProvider::new(
-            spec,
-            "GitHub Copilot token exchange is not implemented yet (M1); \
-             provider reports unavailable instead of silently falling back",
-        ));
-    }
-
+pub fn build_provider(spec: ProviderSpec, client: reqwest::Client) -> Arc<dyn Provider> {
     if spec.is_local_transport() {
         let reason = if spec.id == "apple" {
             "Apple Intelligence bridge is not available yet (M4); provider reports unavailable"
@@ -1789,6 +1788,9 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
 
     if state.admission_mode.enforce() {
         ensure_admission(&state).await;
+    }
+    for provider in state.providers.iter() {
+        provider.start_background_tasks();
     }
 
     let bind = state.config.server.bind.clone();

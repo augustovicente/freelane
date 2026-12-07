@@ -190,7 +190,14 @@ impl Breaker {
             return true;
         }
         if let Some(kind) = outcome.kind {
-            if let Some(seconds) = kind.cooldown_secs() {
+            if let Some(default_seconds) = kind.cooldown_secs() {
+                // A monthly allowance reports its reset in `Retry-After`; that
+                // must win over the ordinary quota cooldown, otherwise the
+                // router rediscovers exhaustion every fifteen minutes.
+                let seconds = outcome
+                    .retry_after_secs
+                    .unwrap_or(default_seconds)
+                    .max(default_seconds);
                 self.push(outcome.clone());
                 self.open(
                     now,
@@ -653,6 +660,36 @@ impl RuntimeState {
                 .max(COOLDOWN_RATE_LIMIT_SECS);
             self.exhaust_quota(provider, now + seconds * 1_000);
         }
+        if kind == FailureKind::Quota {
+            // A short quota signal is a breaker problem; a monthly allowance
+            // reported with a reset time also exhausts the monthly window so
+            // eligibility stays false until then.
+            if let Some(duration) = retry_after {
+                let seconds = duration.as_secs() as i64;
+                if seconds >= 60 * 60 {
+                    self.exhaust_quota_kind(provider, QuotaKind::Monthly, now + seconds * 1_000);
+                }
+            }
+        }
+    }
+
+    /// Adopt a monthly allowance reported by the provider's own control plane.
+    pub fn seed_monthly_quota(&self, provider: &str, limit: u64, used: u64, reset_at: i64) {
+        let now = self.now_ms();
+        let mut changed = Vec::new();
+        {
+            let mut quotas = self.quotas.write().expect("quotas lock");
+            let quota = quotas.entry(provider.to_owned()).or_default();
+            let window = quota.window(QuotaKind::Monthly, Some(limit), now);
+            window.limit = Some(limit);
+            window.used = used;
+            window.reset_at = reset_at;
+            window.confidence = 1.0;
+            changed.push((QuotaKind::Monthly, window.clone()));
+        }
+        for (kind, window) in changed {
+            self.persist_quota(provider, kind, &window);
+        }
     }
 
     /// Learn the prompt-token ratio from reported usage. The normalizer's
@@ -829,14 +866,18 @@ impl RuntimeState {
     }
 
     pub fn exhaust_quota(&self, provider: &str, until: i64) {
+        self.exhaust_quota_kind(provider, QuotaKind::Rpm, until);
+    }
+
+    pub fn exhaust_quota_kind(&self, provider: &str, kind: QuotaKind, until: i64) {
         let now = self.now_ms();
         let mut changed = Vec::new();
         {
             let mut quotas = self.quotas.write().expect("quotas lock");
             let quota = quotas.entry(provider.to_owned()).or_default();
-            let window = quota.window(QuotaKind::Rpm, None, now);
+            let window = quota.window(kind, None, now);
             window.exhausted_until = Some(window.exhausted_until.unwrap_or(0).max(until));
-            changed.push((QuotaKind::Rpm, window.clone()));
+            changed.push((kind, window.clone()));
         }
         for (kind, window) in changed {
             self.persist_quota(provider, kind, &window);

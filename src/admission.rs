@@ -791,7 +791,7 @@ fn classify_probe_error(error: crate::provider::UpstreamError) -> ProbeResult {
                 .unwrap_or_default();
             inconclusive(format!("upstream rate-limited{suffix}"), retry_after)
         }
-        UpstreamError::Quota { message } => {
+        UpstreamError::Quota { message, .. } => {
             inconclusive(format!("upstream quota/entitlement (402): {message}"), None)
         }
         UpstreamError::Auth { message } => {

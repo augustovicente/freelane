@@ -9,6 +9,7 @@ pub mod admission;
 pub mod catalog;
 pub mod clock;
 pub mod config;
+pub mod copilot;
 pub mod mode;
 pub mod model;
 pub mod presets;

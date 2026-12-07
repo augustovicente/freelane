@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -15,6 +16,8 @@ use axum::http::{HeaderMap, StatusCode};
 use futures_util::{Stream, TryStreamExt};
 use serde_json::Value;
 
+use crate::clock::SystemClock;
+use crate::copilot::{CopilotAuth, CopilotError, filter_entitled_models};
 use crate::model::{UpstreamModel, parse_model_list};
 use crate::spec::{AuthStrategy, ProviderSpec};
 
@@ -70,7 +73,11 @@ pub enum UpstreamError {
     Auth { message: String },
 
     #[error("upstream quota or entitlement exhausted: {message}")]
-    Quota { message: String },
+    Quota {
+        message: String,
+        /// A monthly reset is much longer than a normal `402` cooldown.
+        retry_after: Option<Duration>,
+    },
 
     #[error("upstream rejected the request: {message}")]
     BadRequest { message: String },
@@ -91,7 +98,7 @@ pub enum UpstreamError {
 impl UpstreamError {
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::RateLimit { retry_after } => *retry_after,
+            Self::RateLimit { retry_after } | Self::Quota { retry_after, .. } => *retry_after,
             _ => None,
         }
     }
@@ -110,6 +117,14 @@ impl UpstreamError {
     }
 }
 
+/// A provider's own monthly allowance, learned from its credential exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonthlyQuota {
+    pub limit: u64,
+    pub used: u64,
+    pub reset_at: i64,
+}
+
 /// The provider seam M3 grows into. Methods return boxed futures so the trait
 /// stays object-safe without pulling in an async-trait crate.
 pub trait Provider: Send + Sync {
@@ -118,6 +133,27 @@ pub trait Provider: Send + Sync {
     fn list_models(&self) -> ProviderFuture<'_, Result<Vec<UpstreamModel>, UpstreamError>>;
     fn chat(&self, request: ChatRequest)
     -> ProviderFuture<'_, Result<ChatResponse, UpstreamError>>;
+
+    /// False only for a configured provider that deliberately cannot serve
+    /// traffic yet. A token-exchange provider is available; it simply needs a
+    /// credential at request time.
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    /// A short, secret-free description of the credential state for `init` and
+    /// `doctor` (for example the Copilot token expiry).
+    fn auth_note(&self) -> Option<String> {
+        None
+    }
+
+    /// A monthly allowance learned from the provider's own control plane.
+    fn monthly_quota(&self) -> Option<MonthlyQuota> {
+        None
+    }
+
+    /// Long-lived work, such as proactive token refresh. Tests never start it.
+    fn start_background_tasks(&self) {}
 
     /// One table for every vendor.
     fn map_error(
@@ -141,22 +177,55 @@ pub fn build_client() -> Result<reqwest::Client, reqwest::Error> {
 pub struct HttpProvider {
     spec: ProviderSpec,
     client: reqwest::Client,
+    copilot: Option<Arc<CopilotAuth>>,
 }
 
 impl HttpProvider {
     pub fn new(spec: ProviderSpec, client: reqwest::Client) -> Self {
-        Self { spec, client }
+        let copilot = match &spec.auth {
+            AuthStrategy::GitHubCopilot { token } => Some(Arc::new(CopilotAuth::new(
+                crate::secret::Secret::new(token.expose()),
+                client.clone(),
+                Arc::new(SystemClock),
+            ))),
+            _ => None,
+        };
+        Self {
+            spec,
+            client,
+            copilot,
+        }
     }
 
-    fn endpoint(&self, path: &str) -> String {
-        format!("{}/{}", self.spec.base_url.trim_end_matches('/'), path)
+    /// Test seam: a fixture exchange and a manual clock.
+    pub fn with_copilot(
+        spec: ProviderSpec,
+        client: reqwest::Client,
+        copilot: Arc<CopilotAuth>,
+    ) -> Self {
+        Self {
+            spec,
+            client,
+            copilot: Some(copilot),
+        }
     }
 
-    fn request(
+    pub fn copilot(&self) -> Option<&Arc<CopilotAuth>> {
+        self.copilot.as_ref()
+    }
+
+    fn endpoint(&self, path: &str, copilot: Option<&crate::copilot::CopilotToken>) -> String {
+        let base = copilot
+            .and_then(|token| token.api_base())
+            .unwrap_or(&self.spec.base_url);
+        format!("{}/{}", base.trim_end_matches('/'), path)
+    }
+
+    async fn authorize(
         &self,
         mut builder: reqwest::RequestBuilder,
     ) -> Result<reqwest::RequestBuilder, UpstreamError> {
-        let mut builder = match &self.spec.auth {
+        builder = match &self.spec.auth {
             AuthStrategy::None => builder,
             AuthStrategy::Bearer(secret) => builder.bearer_auth(secret.expose()),
             AuthStrategy::Resolved(secret) => builder.bearer_auth(secret.expose()),
@@ -167,11 +236,18 @@ impl HttpProvider {
                 builder
             }
             AuthStrategy::GitHubCopilot { .. } => {
-                return Err(UpstreamError::Unimplemented(
-                    "GitHub Copilot token exchange is not implemented yet (M1); \
-                     configure a normal bearer provider for now"
-                        .to_owned(),
-                ));
+                let token = self
+                    .copilot
+                    .as_ref()
+                    .expect("copilot auth is present for the copilot strategy")
+                    .token()
+                    .await
+                    .map_err(CopilotError::into_upstream)?;
+                builder = builder.bearer_auth(token.expose());
+                for (name, value) in crate::copilot::identity_headers() {
+                    builder = builder.header(name, value);
+                }
+                builder
             }
         };
 
@@ -181,53 +257,117 @@ impl HttpProvider {
         Ok(builder)
     }
 
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+    ) -> Result<
+        (
+            reqwest::RequestBuilder,
+            String,
+            Option<Arc<crate::copilot::CopilotToken>>,
+        ),
+        UpstreamError,
+    > {
+        let token = match &self.copilot {
+            Some(copilot) => Some(copilot.token().await.map_err(CopilotError::into_upstream)?),
+            None => None,
+        };
+        let url = self.endpoint(path, token.as_deref());
+        let builder = self.client.request(method, &url);
+        let builder = self.authorize(builder).await?;
+        Ok((builder, url, token))
+    }
+
     async fn list_models_inner(&self) -> Result<Vec<UpstreamModel>, UpstreamError> {
-        let url = self.endpoint("models");
-        let builder = self.request(self.client.get(&url))?;
+        let mut retried = false;
+        loop {
+            let (builder, url, _) = self.request(reqwest::Method::GET, "models").await?;
 
-        let response = tokio::time::timeout(MODEL_LIST_TIMEOUT, builder.send())
-            .await
-            .map_err(|_| UpstreamError::Network {
-                message: format!(
-                    "GET {url} timed out after {}s",
-                    MODEL_LIST_TIMEOUT.as_secs()
-                ),
-            })?
-            .map_err(|error| UpstreamError::Network {
-                message: format!("GET {url}: {error}"),
-            })?;
+            let response = tokio::time::timeout(MODEL_LIST_TIMEOUT, builder.send())
+                .await
+                .map_err(|_| UpstreamError::Network {
+                    message: format!(
+                        "GET {url} timed out after {}s",
+                        MODEL_LIST_TIMEOUT.as_secs()
+                    ),
+                })?
+                .map_err(|error| UpstreamError::Network {
+                    message: format!("GET {url}: {error}"),
+                })?;
 
-        let status = response.status();
-        let retry_after = retry_after(response.headers());
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| UpstreamError::Network {
-                message: format!("GET {url}: could not read body: {error}"),
-            })?;
-        let body = String::from_utf8_lossy(&body);
+            let status = response.status();
+            let retry_after = retry_after(response.headers());
+            let body = response
+                .bytes()
+                .await
+                .map_err(|error| UpstreamError::Network {
+                    message: format!("GET {url}: could not read body: {error}"),
+                })?;
+            let body = String::from_utf8_lossy(&body);
 
-        if !status.is_success() {
-            return Err(map_upstream_error(status, retry_after, &body));
+            if status == StatusCode::UNAUTHORIZED && !retried {
+                if let Some(copilot) = &self.copilot {
+                    retried = true;
+                    copilot
+                        .force_refresh()
+                        .await
+                        .map_err(CopilotError::into_upstream)?;
+                    continue;
+                }
+            }
+
+            if !status.is_success() {
+                if let Some(copilot) = &self.copilot {
+                    if let Some(error) = copilot.classify_error(status, &body) {
+                        return Err(error);
+                    }
+                }
+                return Err(map_upstream_error(status, retry_after, &body));
+            }
+
+            let models = if self.copilot.is_some() {
+                filter_entitled_models(&body).map_err(|message| UpstreamError::Server {
+                    message: format!("GET {url} returned an unexpected catalog: {message}"),
+                })?
+            } else {
+                parse_model_list(&body).map_err(|message| UpstreamError::Server {
+                    message: format!("GET {url} returned an unexpected catalog: {message}"),
+                })?
+            };
+            return Ok(models);
         }
-
-        parse_model_list(&body).map_err(|message| UpstreamError::Server {
-            message: format!("GET {url} returned an unexpected catalog: {message}"),
-        })
     }
 
     async fn chat_inner(&self, request: ChatRequest) -> Result<ChatResponse, UpstreamError> {
-        let url = self.endpoint("chat/completions");
-        let builder = self.request(self.client.post(&url))?.json(&request.body);
+        let mut retried = false;
+        let (response, url) = loop {
+            let (builder, url, _) = self
+                .request(reqwest::Method::POST, "chat/completions")
+                .await?;
+            let builder = builder.json(&request.body);
 
-        let response = tokio::time::timeout(HEADERS_TIMEOUT, builder.send())
-            .await
-            .map_err(|_| UpstreamError::Network {
-                message: format!("POST {url} timed out waiting for response headers"),
-            })?
-            .map_err(|error| UpstreamError::Network {
-                message: format!("POST {url}: {error}"),
-            })?;
+            let response = tokio::time::timeout(HEADERS_TIMEOUT, builder.send())
+                .await
+                .map_err(|_| UpstreamError::Network {
+                    message: format!("POST {url} timed out waiting for response headers"),
+                })?
+                .map_err(|error| UpstreamError::Network {
+                    message: format!("POST {url}: {error}"),
+                })?;
+
+            if response.status() == StatusCode::UNAUTHORIZED && !retried {
+                if let Some(copilot) = &self.copilot {
+                    retried = true;
+                    copilot
+                        .force_refresh()
+                        .await
+                        .map_err(CopilotError::into_upstream)?;
+                    continue;
+                }
+            }
+            break (response, url);
+        };
 
         let status = response.status();
         let content_type = response
@@ -246,6 +386,11 @@ impl HttpProvider {
                     message: format!("POST {url}: could not read error body: {error}"),
                 })?;
             let body = String::from_utf8_lossy(&body);
+            if let Some(copilot) = &self.copilot {
+                if let Some(error) = copilot.classify_error(status, &body) {
+                    return Err(error);
+                }
+            }
             return Err(map_upstream_error(status, retry_after, &body));
         }
 
@@ -300,6 +445,22 @@ impl Provider for HttpProvider {
     ) -> ProviderFuture<'_, Result<ChatResponse, UpstreamError>> {
         Box::pin(self.chat_inner(request))
     }
+
+    fn auth_note(&self) -> Option<String> {
+        self.copilot.as_ref().and_then(|copilot| copilot.note())
+    }
+
+    fn monthly_quota(&self) -> Option<MonthlyQuota> {
+        self.copilot
+            .as_ref()
+            .and_then(|copilot| copilot.monthly_quota())
+    }
+
+    fn start_background_tasks(&self) {
+        if let Some(copilot) = self.copilot.as_ref() {
+            copilot.start_background_refresh();
+        }
+    }
 }
 
 /// A configured provider that exists in the config but cannot serve M1 traffic
@@ -327,6 +488,10 @@ impl Provider for UnavailableProvider {
         &self.spec
     }
 
+    fn is_available(&self) -> bool {
+        false
+    }
+
     fn list_models(&self) -> ProviderFuture<'_, Result<Vec<UpstreamModel>, UpstreamError>> {
         Box::pin(async move { Err(UpstreamError::Unimplemented(self.reason.clone())) })
     }
@@ -349,7 +514,10 @@ pub fn map_upstream_error(
     let message = extract_error_message(body, status);
     match status.as_u16() {
         401 | 403 => UpstreamError::Auth { message },
-        402 => UpstreamError::Quota { message },
+        402 => UpstreamError::Quota {
+            message,
+            retry_after: None,
+        },
         400 | 422 => UpstreamError::BadRequest { message },
         404 => UpstreamError::NotFound { message },
         429 => UpstreamError::RateLimit { retry_after },
