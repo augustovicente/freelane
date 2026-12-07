@@ -18,6 +18,12 @@ No OpenSSL and no system SQLite: `reqwest` uses rustls and `rusqlite` is
 built with the bundled SQLite. The release workflow builds with the `dist`
 profile (`inherits = "release"`, thin LTO).
 
+The macOS archives also carry `lanemux-apple`, the Swift
+`FoundationModels` bridge. CI builds it with `swift build -c release` on the
+macOS runners, adds it next to `lanemux` in both darwin archives, and rewrites
+the archive checksums before the global installer step. Linux archives are
+unchanged and do not contain the helper.
+
 ## Secrets
 
 Set these in the repository settings; the workflow never asks for them:
@@ -75,9 +81,11 @@ the fake archive.
 Test the installer against a local fake release:
 
 ```sh
-mkdir -p /tmp/lanemux-release /tmp/lanemux-bin
+mkdir -p /tmp/lanemux-release /tmp/lanemux-bin /tmp/lanemux
 cp target/release/lanemux /tmp/lanemux/lanemux
-tar -cJf /tmp/lanemux-release/lanemux-aarch64-apple-darwin.tar.xz -C /tmp/lanemux lanemux
+swift build -c release --package-path apple
+cp apple/.build/out/Products/Release/lanemux-apple /tmp/lanemux/lanemux-apple
+tar -cJf /tmp/lanemux-release/lanemux-aarch64-apple-darwin.tar.xz -C /tmp/lanemux lanemux lanemux-apple
 (cd /tmp/lanemux-release && shasum -a 256 lanemux-*.tar.xz > lanemux-aarch64-apple-darwin.tar.xz.sha256)
 LANEMUX_RELEASE_BASE=/tmp/lanemux-release \
 LANEMUX_VERSION=v0.1.0 \

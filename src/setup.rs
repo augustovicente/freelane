@@ -192,6 +192,26 @@ fn default_local_urls() -> HashMap<String, String> {
 
 // ---- detection ----------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppleHealth {
+    pub available: bool,
+    pub reason: Option<String>,
+    pub message: Option<String>,
+}
+
+impl AppleHealth {
+    pub fn describe(&self) -> String {
+        if self.available {
+            return "available".to_owned();
+        }
+        let reason = self.reason.as_deref().unwrap_or("unknown");
+        match &self.message {
+            Some(message) => format!("unavailable ({reason}: {message})"),
+            None => format!("unavailable ({reason})"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectedAuth {
     Bearer,
@@ -280,7 +300,7 @@ pub async fn detect(env: &SetupEnv, filter: &[String]) -> DetectReport {
             .retain(|existing| existing.id != provider.id);
         report.providers.push(provider);
     }
-    if let Some(provider) = detect_apple(env) {
+    if let Some(provider) = detect_apple(env).await {
         report
             .providers
             .retain(|existing| existing.id != provider.id);
@@ -480,22 +500,87 @@ fn detect_copilot(env: &SetupEnv) -> Option<DetectedProvider> {
     })
 }
 
-fn detect_apple(env: &SetupEnv) -> Option<DetectedProvider> {
-    let output = env.command("lanemux-apple", &["--probe".to_owned()]).ok()?;
-    if !output.success() {
+async fn detect_apple(env: &SetupEnv) -> Option<DetectedProvider> {
+    let preset = preset_for("apple")?;
+    let base_url = env
+        .base_urls
+        .get("apple")
+        .cloned()
+        .unwrap_or_else(|| preset.base_url.to_owned());
+    let helper = helper_bin(env);
+    let health = probe_apple_health(&env.client, &base_url).await;
+
+    if helper.is_none() && health.is_none() {
         return None;
     }
-    let preset = preset_for("apple")?;
+
+    let source = match &health {
+        Some(health) => format!("lanemux-apple /health ({})", health.describe()),
+        None => "lanemux-apple (installed; not running)".to_owned(),
+    };
+
     Some(DetectedProvider {
         id: "apple".to_owned(),
-        base_url: preset.base_url.to_owned(),
-        source: "lanemux-apple --probe".to_owned(),
+        base_url,
+        source,
         auth: DetectedAuth::None,
         secret: None,
         free: free_rule(preset),
         limits: limits(preset),
         pricing: preset.pricing,
         preset: Some(preset.name.to_owned()),
+    })
+}
+
+fn helper_bin(env: &SetupEnv) -> Option<PathBuf> {
+    let candidates = [
+        env.lanemux_bin.with_file_name("lanemux-apple"),
+        env.home.join(".local/bin/lanemux-apple"),
+        PathBuf::from("/usr/local/bin/lanemux-apple"),
+    ];
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    env.env
+        .get("PATH")
+        .into_iter()
+        .flat_map(|path| path.split(':'))
+        .map(|dir| Path::new(dir).join("lanemux-apple"))
+        .find(|candidate| candidate.is_file())
+}
+
+async fn wait_for_apple_health(client: &reqwest::Client, base_url: &str, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if probe_apple_health(client, base_url).await.is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn probe_apple_health(client: &reqwest::Client, base_url: &str) -> Option<AppleHealth> {
+    let trimmed = base_url.trim_end_matches('/');
+    let origin = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    let url = format!("{origin}/health");
+    let response = timeout(LOCAL_PROBE_TIMEOUT, client.get(&url).send())
+        .await
+        .ok()?
+        .ok()?;
+    let value: Value = response.json().await.ok()?;
+    let available = value.get("status").and_then(Value::as_str) == Some("available");
+    Some(AppleHealth {
+        available,
+        reason: value
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        message: value
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     })
 }
 
@@ -577,6 +662,7 @@ pub enum VerifyFailure {
     NotFound(String),
     Network(String),
     Unsupported(String),
+    Unavailable(String),
 }
 
 impl VerifyFailure {
@@ -587,6 +673,7 @@ impl VerifyFailure {
             Self::NotFound(_) => "404 base URL",
             Self::Network(_) => "network",
             Self::Unsupported(_) => "unsupported",
+            Self::Unavailable(_) => "unavailable",
         }
     }
 
@@ -596,7 +683,8 @@ impl VerifyFailure {
             | Self::Quota(message)
             | Self::NotFound(message)
             | Self::Network(message)
-            | Self::Unsupported(message) => message,
+            | Self::Unsupported(message)
+            | Self::Unavailable(message) => message,
         }
     }
 }
@@ -648,9 +736,27 @@ async fn verify_one(detected: DetectedProvider, client: reqwest::Client) -> Veri
     };
     if detected.base_url.starts_with("stdio://") {
         verified.failure = Some(VerifyFailure::Unsupported(
-            "Apple Intelligence bridge is not available yet (M4b)".to_owned(),
+            "Apple Intelligence now speaks HTTP on loopback; update the apple preset".to_owned(),
         ));
         return verified;
+    }
+
+    if detected.id == "apple" {
+        match probe_apple_health(&client, &detected.base_url).await {
+            Some(health) if health.available => {
+                verified.auth_note = Some("available".to_owned());
+            }
+            Some(health) => {
+                verified.failure = Some(VerifyFailure::Unavailable(health.describe()));
+                return verified;
+            }
+            None => {
+                verified.failure = Some(VerifyFailure::Unavailable(
+                    "unavailable (health endpoint unreachable)".to_owned(),
+                ));
+                return verified;
+            }
+        }
     }
 
     let spec = ProviderSpec {
@@ -683,7 +789,9 @@ async fn verify_one(detected: DetectedProvider, client: reqwest::Client) -> Veri
                 .iter()
                 .filter(|model| detected.free.is_free(model))
                 .count();
-            verified.auth_note = provider.auth_note();
+            if let Some(note) = provider.auth_note() {
+                verified.auth_note = Some(note);
+            }
             if let Some(quota) = provider.monthly_quota() {
                 verified.detected.limits.monthly =
                     Some(u32::try_from(quota.limit).unwrap_or(u32::MAX));
@@ -720,6 +828,30 @@ fn classify_verify(error: UpstreamError) -> VerifyFailure {
 }
 
 // ---- config rendering and writing --------------------------------------
+
+/// Append a credential-free preset block to the config. Used by
+/// `lanemux providers add apple`; it never invents or writes a secret.
+pub fn add_provider_preset(path: &Path, preset_name: &str) -> anyhow::Result<bool> {
+    let preset = crate::presets::get(preset_name)
+        .ok_or_else(|| anyhow::anyhow!("unknown preset `{preset_name}`"))?;
+    let mut text = std::fs::read_to_string(path).unwrap_or_default();
+    let table = format!("[providers.{}]", preset.name);
+    if text.lines().any(|line| line.trim() == table) {
+        return Ok(false);
+    }
+    if text.trim().is_empty() {
+        text.push_str("[router]\ndefault_mode = \"free\"\n");
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "\n[providers.{}]\npreset = \"{}\"\n",
+        preset.name, preset.name
+    ));
+    write_private(path, &text)?;
+    Ok(true)
+}
 
 pub fn render_config(providers: &[VerifiedProvider], allow_paid: bool) -> String {
     let mut out = String::new();
@@ -1232,6 +1364,119 @@ fn render_systemd(env: &SetupEnv) -> String {
     )
 }
 
+fn apple_plist_path(env: &SetupEnv) -> PathBuf {
+    env.home
+        .join("Library/LaunchAgents/dev.lanemux.apple.plist")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn render_apple_plist(env: &SetupEnv, helper: &Path) -> String {
+    let log_dir = env.home.join("Library/Logs/lanemux");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.lanemux.apple</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{}</string>
+  <key>StandardErrorPath</key><string>{}</string>
+</dict>
+</plist>
+"#,
+        helper.display(),
+        log_dir.join("apple.log").display(),
+        log_dir.join("apple.err.log").display()
+    )
+}
+
+pub fn install_apple_service(env: &SetupEnv, no_service: bool, dry_run: bool) -> ServiceOutcome {
+    if no_service {
+        return ServiceOutcome {
+            path: None,
+            changed: false,
+            started: false,
+            note: "service skipped (--no-service)".to_owned(),
+        };
+    }
+    if !cfg!(target_os = "macos") {
+        return ServiceOutcome {
+            path: None,
+            changed: false,
+            started: false,
+            note: "apple bridge is macOS-only".to_owned(),
+        };
+    }
+    let Some(helper) = helper_bin(env) else {
+        return ServiceOutcome {
+            path: None,
+            changed: false,
+            started: false,
+            note: "lanemux-apple is not installed".to_owned(),
+        };
+    };
+
+    if dry_run {
+        return ServiceOutcome {
+            path: Some(apple_plist_path(env)),
+            changed: false,
+            started: false,
+            note: "would install (dry run)".to_owned(),
+        };
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::fs::create_dir_all(env.home.join("Library/Logs/lanemux"));
+        let path = apple_plist_path(env);
+        let contents = render_apple_plist(env, &helper);
+        let changed = std::fs::read_to_string(&path)
+            .map(|existing| existing != contents)
+            .unwrap_or(true);
+        if changed {
+            if let Err(error) = write_plain(&path, &contents) {
+                return ServiceOutcome {
+                    path: Some(path),
+                    changed: false,
+                    started: false,
+                    note: format!("could not write plist: {error}"),
+                };
+            }
+        }
+        let mut started = false;
+        if changed && env.commands_enabled {
+            let args = vec![
+                "bootstrap".to_owned(),
+                format!("gui/{}", uid()),
+                path.display().to_string(),
+            ];
+            started = env
+                .command("launchctl", &args)
+                .map(|output| output.success())
+                .unwrap_or(false);
+        }
+        ServiceOutcome {
+            path: Some(path),
+            changed,
+            started,
+            note: if changed {
+                "launchd agent written".to_owned()
+            } else {
+                "launchd agent unchanged".to_owned()
+            },
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        unreachable!("the platform check above returns before this block")
+    }
+}
+
 pub fn install_service(env: &SetupEnv, no_service: bool, dry_run: bool) -> ServiceOutcome {
     if no_service {
         return ServiceOutcome {
@@ -1402,6 +1647,23 @@ pub fn uninstall_service(env: &SetupEnv) -> anyhow::Result<Option<PathBuf>> {
             );
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let apple = apple_plist_path(env);
+        if apple.exists() {
+            let _ = std::fs::remove_file(&apple);
+            if env.commands_enabled {
+                let _ = env.command(
+                    "launchctl",
+                    &[
+                        "bootout".to_owned(),
+                        format!("gui/{}", uid()),
+                        apple.display().to_string(),
+                    ],
+                );
+            }
+        }
+    }
     Ok(existed.then_some(path))
 }
 
@@ -1455,6 +1717,27 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
         println!("  · {note}");
     }
     notes.extend(detection.notes);
+
+    // The bridge is its own LaunchAgent. If the helper is installed but not
+    // running yet, start it before verification so this first `init` can see
+    // its real availability instead of asking the user to run init twice.
+    let apple_base = detection
+        .providers
+        .iter()
+        .find(|provider| provider.id == "apple")
+        .map(|provider| provider.base_url.clone());
+    let apple_service = if options.print_config {
+        None
+    } else {
+        apple_base
+            .as_ref()
+            .map(|_| install_apple_service(env, options.no_service, options.dry_run))
+    };
+    if let Some(base) = &apple_base {
+        if !options.print_config && !options.no_service && !options.dry_run {
+            wait_for_apple_health(&env.client, base, Duration::from_secs(4)).await;
+        }
+    }
 
     if detection.providers.is_empty() {
         println!("  no credentials detected");
@@ -1769,6 +2052,13 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
         println!(
             "  service: not installed (--no-service); run `lanemux init --yes` to install it non-interactively"
         );
+    }
+    if let Some(apple) = &apple_service {
+        if let Some(path) = &apple.path {
+            println!("  apple service: {} ({})", path.display(), apple.note);
+        } else {
+            println!("  apple service: {}", apple.note);
+        }
     }
     for note in &notes {
         println!("  · {note}");
@@ -2222,7 +2512,7 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
     for spec in &config.providers {
         let mut auth_note = None;
         let mut auth_error = None;
-        let auth = if spec.is_local_transport() {
+        let mut auth = if spec.is_local_transport() {
             "none".to_owned()
         } else {
             let provider = HttpProvider::new(spec.clone(), env.client.clone());
@@ -2242,6 +2532,23 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
                 }
             }
         };
+        if spec.id == "apple" {
+            match probe_apple_health(&env.client, &spec.base_url).await {
+                Some(health) if health.available => {
+                    auth_note = Some("available".to_owned());
+                }
+                Some(health) => {
+                    provider_ok = false;
+                    auth = "unavailable".to_owned();
+                    auth_error = Some(health.describe());
+                }
+                None => {
+                    provider_ok = false;
+                    auth = "unavailable".to_owned();
+                    auth_error = Some("unavailable (health endpoint unreachable)".to_owned());
+                }
+            }
+        }
         let (total, errors) = db_rows.get(&spec.id).copied().unwrap_or_default();
         let health = if total == 0 {
             "no requests".to_owned()

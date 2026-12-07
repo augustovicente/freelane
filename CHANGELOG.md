@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Apple Intelligence: an HTTP `FoundationModels` bridge (`lanemux-apple`) on
+  loopback, dispatched as the on-device degradation floor, with its own
+  LaunchAgent and macOS-only packaging.
 - GitHub Copilot: token exchange with a five-minute proactive refresh, a
   `401` retry before the first byte, entitlement-filtered `/models`, and a
   monthly allowance window. The direct-credential fallback is opt-in via

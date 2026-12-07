@@ -17,7 +17,7 @@ lanemux init
   ✓ openrouter        from ~/.local/share/opencode/auth.json
   ✓ opencode-go       from ~/.local/share/opencode/auth.json
   ✓ ollama            running on 127.0.0.1:11434
-  ✓ apple             helper installed, model available
+  ✓ apple             lanemux-apple /health: available
   · copilot           gh installed, not signed in — skip? [Y/n]
   · groq              paste a key, or leave blank to skip: ****
 
@@ -31,7 +31,7 @@ lanemux init
 
   writing ~/.config/lanemux/lanemux.toml           (0600)
   writing ~/.config/opencode/opencode.jsonc          (backup: .bak)
-  installing launchd service                          lanemux.serve
+  installing launchd service                          lanemux.serve, lanemux.apple
 
   ready → http://127.0.0.1:8787/v1   (key in LANEMUX_KEY)
   first request: auto → openrouter/glm-4.6:free (tier 3, 1.2s)
@@ -53,7 +53,7 @@ Nothing is written in this phase. Every source is read-only.
 | | `127.0.0.1:1234/v1` | LM Studio |
 | | `127.0.0.1:8000/v1` | vLLM |
 | | `127.0.0.1:8080/v1` | llama.cpp |
-| Apple helper | `lanemux-apple --probe` | on-device availability |
+| Apple helper | `GET http://127.0.0.1:8790/health` | on-device availability |
 
 Reading another app's auth store is only ever a *proposal*. The key is displayed masked, and nothing is imported without a yes. A key is copied into the Keychain; the original file is never modified.
 
@@ -99,7 +99,7 @@ Nothing is patched without a yes, and the exact block is shown first.
 
 | Platform | Mechanism |
 | --- | --- |
-| macOS | `~/Library/LaunchAgents/dev.lanemux.serve.plist`, `KeepAlive`, logs in `~/Library/Logs/lanemux/` |
+| macOS | `~/Library/LaunchAgents/dev.lanemux.serve.plist` and `dev.lanemux.apple.plist`, `KeepAlive`, logs in `~/Library/Logs/lanemux/` |
 | Linux | `~/.config/systemd/user/lanemux.service`, `Restart=always` |
 | other | `lanemux serve` output, and a printed warning that nothing supervises it |
 

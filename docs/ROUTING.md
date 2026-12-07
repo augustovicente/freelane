@@ -150,7 +150,7 @@ When the ideal is unavailable, relax in order, and say so:
 
 Step 3 is conditional on purpose. Dropping tools mid-loop produces a model that *talks about* calling a function instead of calling it — the worst failure mode, because it looks like success. The same rule applies to step 5: an on-device model is skipped when the history contains tool calls or tool results.
 
-An already-exhausted mode budget is detected before scoring and jumps to step 4. Otherwise `low` would happily serve a zero-priced endpoint under the exhausted `low` policy and never emit `degraded=budget`, hiding the fact that the budget is gone. On-device is skipped entirely when no `apple` provider is configured; it is never faked.
+An already-exhausted mode budget is detected before scoring and jumps to step 4. Otherwise `low` would happily serve a zero-priced endpoint under the exhausted `low` policy and never emit `degraded=budget`, hiding the fact that the budget is gone. On-device is skipped entirely when no `apple` provider is configured or its bridge `/health` is unavailable; it is never faked. Step 5 now dispatches to the HTTP bridge at `http://127.0.0.1:8790/v1`, not a `503`.
 
 Step 4 is the reason modes are worth having: a script on `low` in the last week of the month gets slower and cheaper instead of failing, and the header tells it why.
 

@@ -54,6 +54,11 @@ on_budget_end = "fail"
 [providers.ollama]
 preset = "ollama"
 
+# On a Mac with the lanemux-apple bridge installed, the on-device floor needs
+# no credentials either. `lanemux providers add apple` writes this block.
+# [providers.apple]
+# preset = "apple"
+
 # A preset fills base_url, auth, free and limits. This one reads
 # env:OPENROUTER_API_KEY (or override with key = "keychain:..." on macOS).
 # [providers.openrouter]
