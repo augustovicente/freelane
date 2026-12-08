@@ -19,7 +19,7 @@ use anyhow::Context as _;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -34,7 +34,7 @@ use tracing::{info, warn};
 use crate::catalog::{self, Catalog};
 use crate::clock::{self, Clock, SystemClock};
 use crate::compression::{self, CompressionReport};
-use crate::config::Config;
+use crate::config::{AuthMode, Config};
 use crate::mode::Class;
 use crate::model::Capabilities;
 use crate::pricing::{ModelsDev, PriceBook};
@@ -263,6 +263,7 @@ pub fn build_provider(spec: ProviderSpec, client: reqwest::Client) -> Arc<dyn Pr
 }
 
 pub fn build_router(state: AppState) -> AxumRouter {
+    let origin_guard = axum::middleware::from_fn_with_state(state.clone(), reject_browser_origin);
     AxumRouter::new()
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
@@ -271,7 +272,22 @@ pub fn build_router(state: AppState) -> AxumRouter {
         .route("/_system/decisions", get(decisions))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(origin_guard)
         .with_state(state)
+}
+
+/// Loopback trust mode must never be reachable from a browser page. A page
+/// always sends `Origin`; command-line clients do not. Refusing here, before
+/// routing, covers every route including the fallback and preflight requests.
+async fn reject_browser_origin(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state.config.server.auth == AuthMode::None && request.headers().contains_key(ORIGIN) {
+        return ApiError::origin_refused().into_response();
+    }
+    next.run(request).await
 }
 
 async fn list_models(
@@ -1531,6 +1547,16 @@ impl Drop for UsageTap {
 }
 
 fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if state.config.server.auth == AuthMode::None {
+        // A browser context is the one caller loopback trust must never serve:
+        // any page could otherwise reach a keyless local gateway. Refuse every
+        // request that carries an Origin header, whatever its value.
+        if headers.contains_key(ORIGIN) {
+            return Err(ApiError::origin_refused());
+        }
+        return Ok(());
+    }
+
     let provided = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -1610,6 +1636,17 @@ impl ApiError {
             "invalid_api_key",
             "missing or invalid Authorization header; send `Authorization: Bearer $LANEMUX_KEY`",
             "none/none why=unauthorized",
+        )
+    }
+
+    fn origin_refused() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "origin_not_allowed",
+            "requests carrying an Origin header are refused: this gateway runs in loopback \
+             trust mode and must not be reachable from a browser page",
+            "none/none why=origin-not-allowed",
         )
     }
 
@@ -1919,7 +1956,19 @@ pub async fn serve(config_path: PathBuf, no_compression: bool) -> anyhow::Result
     if no_compression {
         config.compression.enabled = false;
     }
-    let key = client_key_from_env()?;
+    if config.server.auth == AuthMode::None {
+        warn!(
+            bind = %config.server.bind,
+            "server.auth = \"none\" is loopback trust mode: any process running as this \
+             user can now use the gateway without a key"
+        );
+    }
+    let key = match config.server.auth {
+        // Trust mode needs no client key. Keep an empty placeholder so the
+        // state type is unchanged; nothing compares it on the request path.
+        AuthMode::None => client_key_from_env().unwrap_or_else(|_| Secret::new(String::new())),
+        AuthMode::Bearer => client_key_from_env()?,
+    };
     // Tests and air-gapped hosts can turn the models.dev fetch off; it is the
     // only network call startup makes beyond the providers themselves.
     let options = BootstrapOptions {

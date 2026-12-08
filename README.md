@@ -181,6 +181,8 @@ Stable, and they never change when the catalog does.
 }
 ```
 
+`lanemux init` writes that block into an existing `opencode.jsonc`, and because OpenCode cannot send a credential for a custom provider it also writes `[server] auth = "none"`. That is loopback trust mode: it is refused unless the gateway binds a loopback address, requests with an `Origin` header get `403`, and any process running as your user can use the gateway without a key. A fresh install with no OpenCode stays on `bearer`.
+
 ## Routing, in one paragraph
 
 Eligibility is a hard filter: the endpoint must be up, within the mode's cost ceiling, within budget, support the capabilities the request needs, and fit the context. Then a mode-specific objective ranks what is left — `quality` maximises quality, `cost` takes the cheapest above the floor, `value` maximises quality per dollar. Reliability, latency and remaining headroom break ties, and a session sticks to its model so tool loops do not hop mid-conversation. If the top two are close and both have room, they race to the first token. Full detail in [`docs/ROUTING.md`](docs/ROUTING.md).

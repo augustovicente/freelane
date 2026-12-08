@@ -98,6 +98,16 @@ Detected clients are offered a patch, with a backup and a diff:
 
 Nothing is patched without a yes, and the exact block is shown first.
 
+OpenCode cannot send a credential for a custom provider id, so when `init` finds an
+OpenCode config it writes `[server] auth = "none"` and says so in its summary. That
+is a loopback trust mode: any process running as this user can use the gateway
+without a key. It is refused unless `bind` is a loopback address, and every request
+carrying an `Origin` header is refused with `403` so a browser page cannot reach it.
+A fresh install with no OpenCode stays on `bearer`, and an explicit
+`[server] auth = "bearer"` written by the owner is never overwritten. To switch back,
+set `auth = "bearer"` and restart the service; the trade-off is that OpenCode will
+then fail again, because it does not send the `Authorization` header.
+
 ### 7. Install
 
 | Platform | Mechanism |
