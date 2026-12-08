@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Compression is one global `[compression]` setting for every mode, and the
+  built-in `caveman` mode is gone. Requests for `caveman` or `caveman-*` return
+  a `400` naming the valid modes; a stale `default_mode = "caveman"` loads with
+  one WARN and serves as `free`; a per-mode `compression` field is ignored with
+  one WARN. The guardrails, before/after reporting and the one-line
+  `enabled = false` switch are unchanged, and the on-device ladder reuses the
+  one compression pass instead of compressing twice.
 - Reachable low mode: `low`'s quality floor now applies only to models with
   quality evidence. A reported parameter count derives a score (`550b` and
   `1.7b` no longer both score 0.55), a context window is a weak seed, and a

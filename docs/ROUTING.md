@@ -18,7 +18,6 @@ Four facts shape the design:
 ```
 model "low"            → mode=low,  class=auto
 model "free-smart"     → mode=free, class=smart
-model "caveman-fast"   → mode=caveman, class=fast
 model "auto"           → mode=<default>, class=auto
 model "groq/llama-3.3" → pin: no mode, no routing
 header X-Lanemux-Mode  → overrides the mode, keeps the class
@@ -42,18 +41,21 @@ on_budget_end    = "degrade"                          # degrade | fail
 
 ### Compression
 
-Compression is not a mode; it is a lever a mode pulls:
+Compression is one global setting that applies to every mode — `free`, `low`, `best` and any custom mode. No mode opts in or out, and `caveman` is no longer a mode:
 
 ```toml
-compression = "none"          # default
-compression = "caveman"       # rewrite prose in the request
-compression = "terse"         # append a brevity directive, do not rewrite
-compression = "caveman+terse"
+[compression]
+enabled = true            # default true
+mode = "caveman"          # none | caveman | terse | caveman+terse
+min_saving = 0.15
+compress_system = false
 ```
 
-The built-in `caveman` mode is `free` with `compression = "caveman"`, so `default_mode = "caveman"` and `caveman-fast` work like any other mode and class. Any mode can opt in with one line.
+`mode = "caveman"` rewrites prose in the request. `terse` appends a brevity directive to the system prompt instead. `caveman+terse` does both. `none` sends every prompt unchanged while leaving the master switch on.
 
-`[compression] enabled = false` is the master kill switch. It is checked before any mode policy, and when it is off every mode behaves as `compression = "none"` — `caveman` still resolves, it simply stops compressing. The decision header says `compression=off` when the switch suppressed a request that would otherwise have compressed. Default is on so the switch can turn the feature off; turning it on is still an explicit per-mode choice. `lanemux serve --no-compression` is the same switch for one run. There is no environment variable, so an inherited shell cannot silently change it.
+`[compression] enabled = false` is the master kill switch. It is checked before the policy, and when it is off every mode stops compressing and a request that would have compressed says `compression=off`. `lanemux serve --no-compression` is the same switch for one run. There is no environment variable, so an inherited shell cannot silently change it.
+
+A stale `[modes.*] compression = "..."` field is ignored with one WARN that says it moved to `[compression]`; the config still loads. The removed `caveman` and `caveman-*` ids return a `400` naming the valid modes, and a stale `default_mode = "caveman"` loads with one WARN and serves as `free` rather than leaving a dead gateway.
 
 The caveman rewrite is deterministic, in-process and free: no model call, no network, no tokens spent to save tokens. It applies to prose in `user` and `assistant` content only.
 
@@ -73,13 +75,13 @@ The caveman rewrite is deterministic, in-process and free: no model call, no net
 | visibility | `X-Lanemux-Compression: caveman before=1240 after=780 saved=37%` |
 | ledger | the same before/after/saved numbers in the request log |
 
-Compression runs before the estimate, so admission, the ledger and the decision all see the compressed prompt.
+Compression runs once, before the estimate, so admission, the ledger and the decision all see the compressed prompt.
 
 `terse` does not rewrite anything: it appends exactly one directive to the effective system prompt (default wording in `[compression]`, overridable), leaves every other message alone and is idempotent. It is logged as `compression=terse`.
 
-**Apple ladder synergy.** The on-device bridge is capped at ~3.8k tokens. Before returning `503`, if an `apple` provider is configured and available and the request is over the cap, the gateway gets one caveman attempt. If it now fits, the request is served with `degraded=on-device,compressed`. This is the one case where compression is not a preference but the difference between an answer and an error.
+**Apple ladder synergy.** The on-device bridge is capped at ~3.8k tokens. The global pass runs before routing, so an over-cap request that still fits after the rewrite is served on-device with `degraded=on-device,compressed` and the same before/after numbers. The ladder reuses that compressed prompt; it never compresses a second time, and an already-compressed prompt that still does not fit returns the usual `503` rather than being rewritten again. With the master switch off there is no compression here either.
 
-**Prior art and the caveat.** The mechanic follows [`wilpel/caveman-compression`](https://github.com/wilpel/caveman-compression) — remove predictable grammar while preserving the unpredictable, factual content. The warning comes from [`danielle34/cavewoman`](https://github.com/danielle34/cavewoman) (EMNLP 2026), which measured 9 models, 5 benchmarks and 10 languages and concluded "compress the output, not the prompt": input compression saves tokens but can change reasoning and accuracy. This implementation therefore ships both levers, keeps a quality floor and a never-longer guardrail, and says what it did in the header. The owner can choose with the evidence rather than on vibes.
+**Prior art and the caveat.** The mechanic follows [`wilpel/caveman-compression`](https://github.com/wilpel/caveman-compression) — remove predictable grammar while preserving the unpredictable, factual content. The warning comes from [`danielle34/cavewoman`](https://github.com/danielle34/cavewoman) (EMNLP 2026), which measured 9 models, 5 benchmarks and 10 languages and concluded "compress the output, not the prompt": input compression saves tokens but can change reasoning and accuracy. This implementation therefore keeps both levers, keeps a quality floor and a never-longer guardrail, and says what it did in the header. The owner can choose with the evidence rather than on vibes.
 
 ### Class bias
 
@@ -303,7 +305,7 @@ When the ideal is unavailable, relax in order, and say so:
 | 3 | drop `tools` — **only if** the request did not ask for them and no `tool_calls`/`tool` messages are in history | `degraded=tools` |
 | 4 | mode budget exhausted → next cheaper mode | `mode=low->free degraded=budget` |
 | 5 | on-device, if text-only and it fits ~3.8k | `degraded=on-device` |
-| 5a | on-device after one caveman attempt, if it was over the cap | `degraded=on-device,compressed` |
+| 5a | on-device after the one global compression pass brought it inside the cap | `degraded=on-device,compressed` |
 | 6 | `503` + `Retry-After` = soonest quota reset, body listing every excluded endpoint and why | — |
 
 Step 3 is conditional on purpose. Dropping tools mid-loop produces a model that *talks about* calling a function instead of calling it — the worst failure mode, because it looks like success. The same rule applies to step 5: an on-device model is skipped when the history contains tool calls or tool results.

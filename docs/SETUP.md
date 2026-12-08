@@ -156,7 +156,7 @@ lanemux doctor
 
   service     running, pid 4821, up 3d 02h
   bind        127.0.0.1:8787
-  compression enabled (min_saving 15%, system prompts off)
+  compression enabled, mode caveman (all modes; min_saving 15%, system prompts off)
   config      ~/.config/lanemux/lanemux.toml (ok)
   database    ok, 1.2 MB, wal
 

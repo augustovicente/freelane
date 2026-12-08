@@ -33,7 +33,7 @@ use tracing::{info, warn};
 
 use crate::catalog::{self, Catalog};
 use crate::clock::{self, Clock, SystemClock};
-use crate::compression::{self, Compression, CompressionReport};
+use crate::compression::{self, CompressionReport};
 use crate::config::Config;
 use crate::mode::Class;
 use crate::model::Capabilities;
@@ -380,46 +380,51 @@ async fn chat_completions(
         .router
         .request_with_session(model, header_mode, session_header, &payload)
         .map_err(ApiError::from_route)?;
-    let mode_policy = route_request
-        .mode_id()
-        .and_then(|mode| state.config.mode(mode))
-        .map(|mode| mode.compression)
-        .unwrap_or(Compression::None);
+    // Compression is one global setting, not a per-mode lever. Pinned
+    // `<provider>/<model>` requests are not a mode and keep their body.
+    let compress_this = route_request.mode_id().is_some();
+    let policy = state.config.compression.mode;
+    // Snapshot the pre-compression estimate: an over-cap request that later
+    // fits on-device must report `degraded=compressed`.
+    let was_over_cap = compress_this
+        && route_request.estimate.input_tokens.saturating_add(
+            route_request
+                .estimate
+                .max_tokens
+                .min(crate::router::ON_DEVICE_CONTEXT),
+        ) > crate::router::ON_DEVICE_CONTEXT;
     // Requirement detection happened inside `request_with_session`; the
     // rewrite runs here so the estimate below, and therefore admission and the
     // ledger, see the compressed prompt.
-    let (compressed, compression) =
-        compression::apply(mode_policy, &payload, &state.config.compression);
+    let (compressed, compression) = if compress_this {
+        compression::apply(policy, &payload, &state.config.compression)
+    } else {
+        (payload.clone(), CompressionReport::none())
+    };
     let mut route_request = route_request;
-    if !mode_policy.is_none() {
+    if compress_this {
         payload = compressed;
         route_request.estimate = crate::router::RequestEstimate::from_body(&payload);
     }
 
     let catalog = state.catalog();
-    let mut decision =
-        match state
-            .router
-            .choose_with(&route_request, &catalog, state.runtime.as_ref())
-        {
-            Ok(decision) => decision,
-            Err(error) => {
-                match apple_compression_fallback(&state, &route_request, &payload, &catalog, &error)
-                {
-                    Some((body, request, decision)) => {
-                        payload = body;
-                        route_request = request;
-                        decision
-                    }
-                    None => return Err(ApiError::from_route(error)),
-                }
-            }
-        };
-    let compression = decision
-        .compression
-        .clone()
-        .or_else(|| (!mode_policy.is_none()).then_some(compression));
+    // The global pass above already gave an over-cap request its one caveman
+    // rewrite. If that still does not fit the on-device window, the ladder
+    // gives up; it never compresses the same prompt a second time.
+    let mut decision = state
+        .router
+        .choose_with(&route_request, &catalog, state.runtime.as_ref())
+        .map_err(ApiError::from_route)?;
+    let compression = decision.compression.clone().or_else(|| {
+        (compress_this && (compression.suppressed || !policy.is_none())).then_some(compression)
+    });
+    let on_device_compressed = was_over_cap
+        && decision.degraded.iter().any(|step| step == "on-device")
+        && compression.as_ref().is_some_and(|report| report.applied);
     state.router.mark_compression(&mut decision, compression);
+    if on_device_compressed {
+        state.router.mark_degraded(&mut decision, "compressed");
+    }
 
     let provider = state
         .providers
@@ -557,69 +562,6 @@ async fn chat_completions(
     Ok(settle_arm(
         &state, &decision, estimate, upstream, None, started, reserved,
     ))
-}
-
-/// The one case where compression is not a preference but the difference
-/// between an answer and a `503`: an Apple bridge caps at ~3.8k tokens, so an
-/// over-cap request gets one caveman attempt before the ladder gives up.
-fn apple_compression_fallback(
-    state: &AppState,
-    request: &crate::router::RouteRequest,
-    payload: &Value,
-    catalog: &Catalog,
-    error: &RouteError,
-) -> Option<(Value, crate::router::RouteRequest, Decision)> {
-    if !matches!(error, RouteError::NoEligible { .. }) {
-        return None;
-    }
-    if !state.config.compression.enabled {
-        return None;
-    }
-    if request.normalized.vision
-        || request.normalized.tools
-        || request.normalized.tool_history
-        || request.normalized.json_schema
-    {
-        return None;
-    }
-    if !catalog
-        .endpoints
-        .iter()
-        .any(|endpoint| endpoint.provider_id == "apple" && endpoint.model.text_output)
-    {
-        return None;
-    }
-
-    let cap = crate::router::ON_DEVICE_CONTEXT;
-    let max_for_device = request.estimate.max_tokens.min(cap);
-    if request.estimate.input_tokens.saturating_add(max_for_device) <= cap {
-        return None;
-    }
-
-    let (body, report) =
-        compression::apply(Compression::Caveman, payload, &state.config.compression);
-    if !report.applied {
-        return None;
-    }
-
-    let mut compressed = request.clone();
-    compressed.estimate = crate::router::RequestEstimate::from_body(&body);
-    if compressed
-        .estimate
-        .input_tokens
-        .saturating_add(compressed.estimate.max_tokens.min(cap))
-        > cap
-    {
-        return None;
-    }
-
-    let mode_id = request.mode_id()?;
-    let mut decision =
-        state
-            .router
-            .on_device_compressed(mode_id, &compressed, catalog, state.runtime.as_ref())?;
-    decision.compression = Some(report);
-    Some((body, compressed, decision))
 }
 
 // ---- dispatch -----------------------------------------------------------
