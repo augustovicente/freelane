@@ -307,9 +307,10 @@ key = "keychain:lanemux/openrouter"
 | `GET /_system/health` | breaker state, headroom, last error per endpoint |
 | `GET /_system/catalog` | pool with observed caps and tier |
 | `GET /_system/decisions?limit=50` | recent decisions with scores |
+| `GET /_system/stats` | per-provider and per-mode aggregates for the dashboard: quota, rpm, error rate, last error, spend, compression and latency percentiles |
 | `GET /metrics` | Prometheus: requests, fallbacks, hedge wins, 429s, TTFT |
 
-Plus a one-page dashboard at `/`, no build step: pool, breakers, quota bars, live decision feed.
+Plus a one-page dashboard at `/`, no build step: pool, breakers, quota bars, live decision feed. The terminal view is `lanemux dashboard`: it polls `/_system/stats` and `/_system/decisions` and never opens the database, so it can run alongside the serving process without fighting WAL.
 
 ## Performance budget
 

@@ -30,6 +30,24 @@ enum Command {
     },
 
     ///
+    /// Show a realtime terminal view of the running gateway.
+    Dashboard {
+        /// Path to lanemux.toml (defaults to ./lanemux.toml, then ~/.config).
+        #[arg(long, short, value_name = "PATH")]
+        config: Option<PathBuf>,
+
+        /// Refresh interval in milliseconds (defaults to `[dashboard]
+        /// interval_ms`, 500).
+        #[arg(long, value_name = "MS")]
+        interval: Option<u64>,
+
+        /// Decision rows kept in the feed (defaults to `[dashboard] history`,
+        /// 50).
+        #[arg(long, value_name = "N")]
+        history: Option<usize>,
+    },
+
+    ///
     /// Show this month's spend per mode and provider, and how much is estimated.
     Spend {
         /// State database (defaults to the platform state directory).
@@ -292,6 +310,18 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         },
+        Command::Dashboard {
+            config,
+            interval,
+            history,
+        } => {
+            lanemux::dashboard::run(lanemux::dashboard::DashboardOptions {
+                config_path: config,
+                interval: interval.map(std::time::Duration::from_millis),
+                history,
+            })
+            .await?;
+        }
         Command::Spend { db, month, json } => {
             let path = db.unwrap_or_else(lanemux::store::default_db_path);
             let period = month.unwrap_or_else(|| {

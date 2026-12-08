@@ -205,6 +205,20 @@ Eligibility is a hard filter: the endpoint must be up, within the mode's cost ce
 
 `free` mode cannot spend. Modes with a ceiling can, and they are bounded three ways: per-model price, per-request worst case, and a monthly budget that is reconciled from real `usage`. Exceeding any of them degrades the mode rather than overspending. `lanemux spend` shows where the money went.
 
+## Dashboard
+
+While the gateway is serving, `lanemux dashboard` opens a local terminal view and stays there: provider state, quota, requests per minute, error rate and last error; per-mode requests, spend, compression share, saved tokens and average latency; and the last few routing decisions. It is a client of the gateway, not a second reader of the database, so it works while the gateway owns the live state.
+
+The view refreshes every 500 ms (`--interval` or `[dashboard] interval_ms` overrides it). `space` pauses the feed while the aggregates keep ingesting, `f` and `m` filter the feed by provider or mode, and `?` shows the bindings. Below 90 columns the compression and latency columns are dropped instead of wrapped. When the gateway is not answering, the screen says `not serving (<reason>)` with the URL it tried and the last successful sample, and retries quietly every few seconds.
+
+```toml
+[dashboard]
+interval_ms = 500
+history = 50
+```
+
+Both keys are optional. The data comes from `GET /_system/stats` and `GET /_system/decisions`, authenticated with the same client key as every other local request.
+
 ## Docs
 
 - [`docs/DESIGN.md`](docs/DESIGN.md) — components, lifecycle, failure semantics, cost model
