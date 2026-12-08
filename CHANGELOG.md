@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `lanemux dashboard` now renders under a pty that reports a zero-size window
+  (`script` and other automation harnesses do), and paints `not serving` on the
+  first frame instead of waiting for a successful fetch. A zero window size
+  uses a fixed 120x40 fallback viewport; a real terminal keeps the normal
+  fullscreen viewport and resize behaviour. `lanemux dashboard --once`
+  (alias `--snapshot`) fetches once, prints one frame to stdout and exits 0
+  without raw mode, the alternate screen or key handling; `--width` picks the
+  width when there is no tty (default 120) and the frame is sized to its
+  content. It shares the interactive `App::render` path, so a snapshot cannot
+  drift from the live view.
 - `lanemux dashboard` is a realtime terminal view of the serving gateway:
   provider state, quota, rpm, error rate and last error; per-mode requests,
   spend, compression share, saved tokens and average latency; and the last

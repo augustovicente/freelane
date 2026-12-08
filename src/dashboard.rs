@@ -12,6 +12,7 @@
 //! no test ever opens a socket.
 
 use std::io;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,12 +22,12 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, Paragraph};
-use ratatui::{Frame, Terminal};
+use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use serde::Deserialize;
 
 use crate::clock::{iso_utc, parse_iso_utc};
@@ -45,6 +46,16 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 /// The quiet retry cadence while the gateway is down.
 const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
+/// A pty created by `script` (or another non-interactive harness) can report
+/// a 0x0 window. Rendering into that would emit an empty frame and nothing
+/// else, so a zero size falls back to a full, readable viewport.
+pub const FALLBACK_WIDTH: u16 = 120;
+pub const FALLBACK_HEIGHT: u16 = 40;
+
+/// The width `--once` uses when stdout is not a terminal and `--width` is
+/// absent.
+const ONCE_WIDTH: u16 = 120;
+
 /// Options for [`run`]. Every field defaults, so the command works with no
 /// config and no flags.
 #[derive(Debug, Clone, Default)]
@@ -52,6 +63,10 @@ pub struct DashboardOptions {
     pub config_path: Option<PathBuf>,
     pub interval: Option<Duration>,
     pub history: Option<usize>,
+    /// Fetch once, render one frame to stdout and exit; no raw mode.
+    pub once: bool,
+    /// Width for `--once`; `None` detects the terminal, then falls back to 120.
+    pub width: Option<u16>,
 }
 
 /// One decision row from `/_system/decisions`, decoded for the feed.
@@ -114,9 +129,10 @@ pub struct App {
 impl App {
     pub fn new(origin: impl Into<String>, interval: Duration, history: usize) -> Self {
         let origin = origin.into();
+        let stats_url = format!("{origin}/_system/stats");
         Self {
-            stats_url: format!("{origin}/_system/stats"),
             decisions_url: format!("{origin}/_system/decisions"),
+            stats_url: stats_url.clone(),
             origin,
             interval,
             history: history.max(1),
@@ -126,7 +142,13 @@ impl App {
             mode_filter: None,
             stats: None,
             feed: Vec::new(),
-            failure: None,
+            // A fresh dashboard has no sample yet. Paint that honestly on the
+            // first frame instead of an empty screen while the first fetch is
+            // still in flight; a successful sample clears it immediately.
+            failure: Some(Failure {
+                reason: "waiting for the first sample".to_owned(),
+                url: stats_url,
+            }),
             last_success_ms: None,
         }
     }
@@ -803,11 +825,21 @@ pub async fn run(options: DashboardOptions) -> anyhow::Result<()> {
         .build()
         .context("building the dashboard HTTP client")?;
 
+    if options.once {
+        return run_once(&mut app, &client, key, missing_key, options.width).await;
+    }
+
     enable_raw_mode().context("putting the terminal in raw mode")?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen).context("entering the alternate screen")?;
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend).context("creating the dashboard terminal")?;
+    // A pty without a window size reports 0x0. Fullscreen would then draw an
+    // empty frame forever; a fixed fallback viewport keeps the screen visible
+    // and capturable. Real terminals keep the fullscreen viewport so resizes
+    // continue to work normally.
+    let viewport = interactive_viewport(crossterm::terminal::size().ok());
+    let mut terminal = Terminal::with_options(backend, TerminalOptions { viewport })
+        .context("creating the dashboard terminal")?;
     terminal.clear().ok();
 
     let result = event_loop(&mut terminal, &mut app, &client, key, missing_key).await;
@@ -816,6 +848,98 @@ pub async fn run(options: DashboardOptions) -> anyhow::Result<()> {
     execute!(terminal.backend_mut(), LeaveAlternateScreen).ok();
     terminal.show_cursor().ok();
     result
+}
+
+/// Pick the viewport for the live screen. A terminal that reports a real
+/// window uses `Fullscreen` (so resizes work); anything else, including the
+/// 0x0 pty that `script` creates, uses a fixed readable area. Without this a
+/// zero-size pty accepts raw mode and draws nothing at all.
+fn interactive_viewport(size: Option<(u16, u16)>) -> Viewport {
+    match size {
+        Some((width, height)) if width > 0 && height > 0 => Viewport::Fullscreen,
+        _ => Viewport::Fixed(Rect::new(0, 0, FALLBACK_WIDTH, FALLBACK_HEIGHT)),
+    }
+}
+
+/// `--once`: one fetch, one frame, no terminal state. The same [`App`] and
+/// the same [`App::render`] as the interactive view, so a captured frame
+/// cannot drift from what the live dashboard shows.
+async fn run_once(
+    app: &mut App,
+    client: &reqwest::Client,
+    key: Option<String>,
+    missing_key: bool,
+    width: Option<u16>,
+) -> anyhow::Result<()> {
+    if !missing_key {
+        match fetch(client, app, key.as_deref()).await {
+            Ok((stats, decisions)) => app.ingest_sample(stats, decisions, now_ms()),
+            Err(reason) => app.ingest_failure(reason),
+        }
+    }
+    let width = once_width(width);
+    let height = once_height(app);
+    let text = render_to_string(app, width, height)?;
+    let mut stdout = io::stdout();
+    stdout.write_all(text.as_bytes())?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+/// `--once` width: an explicit width wins, then the terminal, then 120.
+fn once_width(width: Option<u16>) -> u16 {
+    width
+        .or_else(|| {
+            crossterm::terminal::size()
+                .ok()
+                .filter(|(width, height)| *width > 0 && *height > 0)
+                .map(|(width, _)| width)
+        })
+        .unwrap_or(ONCE_WIDTH)
+        .max(1)
+}
+
+/// Fit the report to its content: header, both tables, the feed and the
+/// keybinding line, with no dead rows. The live view stretches to the
+/// terminal; a snapshot in a log should not.
+fn once_height(app: &App) -> u16 {
+    let provider_rows = app
+        .stats()
+        .map(|stats| stats.providers.len())
+        .unwrap_or(0)
+        .max(1);
+    let mode_rows = app
+        .stats()
+        .map(|stats| stats.modes.len())
+        .unwrap_or(0)
+        .max(1);
+    let feed_rows = app.visible_feed().len().max(1);
+    let height = 1 + 1 + provider_rows + 1 + 1 + mode_rows + 1 + feed_rows + 1;
+    height.max(8) as u16
+}
+
+/// Render one frame in memory using the interactive renderer and return it as
+/// plain text. Trailing blank rows and columns are removed so the output is a
+/// tidy log line set; the glyphs and column layout are unchanged.
+fn render_to_string(app: &App, width: u16, height: u16) -> io::Result<String> {
+    let backend = TestBackend::new(width.max(1), height.max(1));
+    let mut terminal = Terminal::new(backend)?;
+    terminal.draw(|frame| app.render(frame))?;
+    let buffer = terminal.backend().buffer();
+    let mut lines = Vec::with_capacity(buffer.area.height as usize);
+    for y in 0..buffer.area.height {
+        let mut line = String::new();
+        for x in 0..buffer.area.width {
+            let index = y as usize * buffer.area.width as usize + x as usize;
+            line.push_str(buffer.content[index].symbol());
+        }
+        lines.push(line.trim_end().to_owned());
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    Ok(lines.join("\n"))
 }
 
 async fn event_loop(
@@ -877,8 +1001,6 @@ mod tests {
     use crate::stats::{
         LastErrorView, LatencyView, ProviderStatsView, StatsResponse, TodayView, TotalsView,
     };
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
 
     fn stats(bind: &str) -> StatsResponse {
         StatsResponse {
@@ -987,21 +1109,52 @@ mod tests {
     }
 
     fn render_text(app: &App, width: u16, height: u16) -> String {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        terminal
-            .draw(|frame| app.render(frame))
-            .expect("draw dashboard");
-        let buffer = terminal.backend().buffer();
-        let mut text = String::new();
-        for y in 0..buffer.area.height {
-            for x in 0..buffer.area.width {
-                let index = (y as usize) * (buffer.area.width as usize) + x as usize;
-                text.push_str(buffer.content[index].symbol());
-            }
-            text.push('\n');
-        }
-        text
+        render_to_string(app, width, height).expect("render dashboard")
+    }
+
+    #[test]
+    fn fresh_dashboard_paints_not_serving_immediately() {
+        let app = App::new("http://127.0.0.1:8787", Duration::from_millis(500), 50);
+        let text = render_text(&app, 100, 24);
+        assert!(text.contains("not serving"), "{text}");
+        assert!(text.contains("waiting for the first sample"), "{text}");
+        assert!(text.contains("never"), "{text}");
+    }
+
+    #[test]
+    fn once_size_honours_the_width_override() {
+        let width = once_width(Some(72));
+        assert_eq!(width, 72);
+        let width = once_width(Some(1));
+        assert_eq!(width, 1, "an explicit width is honoured, even a tiny one");
+    }
+
+    #[test]
+    fn zero_size_pty_gets_a_fixed_viewport_instead_of_an_empty_one() {
+        assert_eq!(
+            interactive_viewport(None),
+            Viewport::Fixed(Rect::new(0, 0, FALLBACK_WIDTH, FALLBACK_HEIGHT))
+        );
+        assert_eq!(
+            interactive_viewport(Some((0, 0))),
+            Viewport::Fixed(Rect::new(0, 0, FALLBACK_WIDTH, FALLBACK_HEIGHT))
+        );
+        assert_eq!(interactive_viewport(Some((100, 30))), Viewport::Fullscreen);
+    }
+
+    #[test]
+    fn once_height_fits_the_content_instead_of_padding_to_the_terminal() {
+        let app = app_with_data();
+        // header + provider title/rows + rule + mode title/rows + rule +
+        // feed rows + footer.
+        let expected = 1 + 1 + 2 + 1 + 1 + 2 + 1 + 1 + 1;
+        assert_eq!(once_height(&app), expected);
+        let text = render_to_string(&app, 120, once_height(&app)).expect("render");
+        assert!(text.contains("q quit"), "{text}");
+        assert!(
+            !text.ends_with("\n\n"),
+            "no trailing dead rows in a snapshot"
+        );
     }
 
     #[test]

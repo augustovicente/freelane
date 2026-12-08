@@ -219,6 +219,8 @@ history = 50
 
 Both keys are optional. The data comes from `GET /_system/stats` and `GET /_system/decisions`, authenticated with the same client key as every other local request.
 
+`lanemux dashboard --once` (alias `--snapshot`) is the same renderer without a terminal loop: it fetches once, prints one frame and exits 0, so it fits in a log, a CI job or a cron health line. `--width` overrides the detected width when there is no tty (the default is 120), and a gateway that is down still prints the `not serving` frame.
+
 ## Docs
 
 - [`docs/DESIGN.md`](docs/DESIGN.md) — components, lifecycle, failure semantics, cost model
