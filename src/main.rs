@@ -45,6 +45,15 @@ enum Command {
         /// 50).
         #[arg(long, value_name = "N")]
         history: Option<usize>,
+
+        /// Fetch once, render one frame to stdout and exit; no raw mode and
+        /// no alternate screen. Useful for logs, CI and reports.
+        #[arg(long, visible_alias = "snapshot")]
+        once: bool,
+
+        /// Width for `--once` (defaults to the terminal width, then 120).
+        #[arg(long, value_name = "COLS")]
+        width: Option<u16>,
     },
 
     ///
@@ -314,11 +323,15 @@ async fn main() -> anyhow::Result<()> {
             config,
             interval,
             history,
+            once,
+            width,
         } => {
             lanemux::dashboard::run(lanemux::dashboard::DashboardOptions {
                 config_path: config,
                 interval: interval.map(std::time::Duration::from_millis),
                 history,
+                once,
+                width,
             })
             .await?;
         }
