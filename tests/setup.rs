@@ -533,7 +533,7 @@ fn jsonc_patching_is_surgical_and_the_block_is_v2() {
     assert!(patched.find("\"zeta\"").expect("zeta") < patched.find("\"alpha\"").expect("alpha"));
     assert!(patched.contains("\"package\": \"@opencode/ai/providers/openai-compatible\""));
     assert!(patched.contains("\"settings\": {"));
-    assert!(patched.contains("\"env\": ["));
+    assert!(!patched.contains("\"env\""));
     assert!(!patched.contains("\"npm\""));
 
     // Everything outside the inserted block is byte-identical.
@@ -586,8 +586,8 @@ fn opencode_patch_is_surgical_and_v2() {
     assert!(patched.contains("\"model\": \"openrouter/auto\""));
     assert!(patched.contains("\"theme\": \"dark\""));
     assert!(patched.contains("\"name\": \"Lanemux\""));
-    assert!(patched.contains("\"env\": ["));
-    assert!(patched.contains("\"LANEMUX_KEY\""));
+    assert!(!patched.contains("\"env\""));
+    assert!(!patched.contains("\"LANEMUX_KEY\""));
     assert!(patched.contains("\"package\": \"@opencode/ai/providers/openai-compatible\""));
     assert!(patched.contains("\"settings\""));
     assert!(patched.contains("http://127.0.0.1:8787/v1"));
@@ -686,8 +686,8 @@ async fn init_writes_private_config_and_is_idempotent() {
         "{first_client}"
     );
     assert!(first_client.contains("\"settings\": {"), "{first_client}");
-    assert!(first_client.contains("\"env\": ["), "{first_client}");
-    assert!(first_client.contains("\"LANEMUX_KEY\""), "{first_client}");
+    assert!(!first_client.contains("\"env\""), "{first_client}");
+    assert!(!first_client.contains("\"LANEMUX_KEY\""), "{first_client}");
     assert!(!first_client.contains("\"npm\""), "{first_client}");
     let first_config = config.clone();
 

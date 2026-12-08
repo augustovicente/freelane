@@ -367,6 +367,9 @@ pub struct RouteRequest {
     pub target: RouteTarget,
     pub estimate: RequestEstimate,
     pub normalized: Normalized,
+    /// True when the public model id ended in `-raw`. Compression is off for
+    /// this request only; routing, spend and classes are unchanged.
+    pub raw: bool,
 }
 
 impl RouteRequest {
@@ -826,6 +829,7 @@ impl Router {
                     },
                     estimate: RequestEstimate::from_body(body),
                     normalized,
+                    raw: false,
                 });
             }
         }
@@ -845,19 +849,33 @@ impl Router {
             });
         }
 
+        // `-raw` is an override, not a mode: strip it before the ordinary id
+        // resolution. An exact mode id wins, so a mode literally named
+        // `client-raw` remains addressable.
+        let (model_id, raw_compression) = if self.mode(normalized_model).is_some() {
+            (normalized_model, false)
+        } else if let Some(base) = normalized_model.strip_suffix("-raw") {
+            if base.is_empty() {
+                return Err(RouteError::UnknownModel(raw.to_owned()));
+            }
+            (base, true)
+        } else {
+            (normalized_model, false)
+        };
+
         // Exact mode ids win over the `<mode>-<class>` derivation, so a mode
         // literally called `client-fast` remains addressable.
-        let (mode, class) = if normalized_model == "auto" {
+        let (mode, class) = if model_id == "auto" {
             (
                 header_mode.unwrap_or_else(|| self.default_mode.clone()),
                 Class::Auto,
             )
-        } else if self.mode(normalized_model).is_some() {
+        } else if self.mode(model_id).is_some() {
             (
-                header_mode.unwrap_or_else(|| normalized_model.to_owned()),
+                header_mode.unwrap_or_else(|| model_id.to_owned()),
                 Class::Auto,
             )
-        } else if let Some((base, class)) = split_class(normalized_model) {
+        } else if let Some((base, class)) = split_class(model_id) {
             let mode = if base == "auto" {
                 self.default_mode.clone()
             } else {
@@ -883,6 +901,7 @@ impl Router {
             target: RouteTarget::Mode { mode, class },
             estimate: RequestEstimate::from_body(body),
             normalized,
+            raw: raw_compression,
         })
     }
 

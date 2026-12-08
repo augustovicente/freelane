@@ -92,7 +92,7 @@ Detected clients are offered a patch, with a backup and a diff:
 
 | Client | Action |
 | --- | --- |
-| OpenCode / Orca | add `providers.lanemux` to `opencode.jsonc`; it reads `{env:LANEMUX_KEY}` |
+| OpenCode / Orca | add `providers.lanemux` to `opencode.jsonc` with no credential plumbing; loopback trust mode serves it |
 | shell | `export LANEMUX_KEY="$(lanemux key)"` and a `curl` example |
 | dotfiles | `init --print-config` emits a config with no secrets for committing |
 
@@ -193,7 +193,8 @@ These are deliberate bounds on the spec above:
 - **Admission is bounded per run** to 64 models per provider and is skipped for a provider whose ledger headroom is below 25%. `init` probes free models; the running gateway queues every model without complete evidence, including models that appear during catalog sync.
 - **Evidence is keyed by a model fingerprint** (id, context, output limit, price, declared capabilities, supported parameters), so a price or context change invalidates it automatically. It is stored as `provider/model/version/probe` rows in `model_evidence`.
 - **Copilot and Apple are detected, then skipped** with an explicit reason until the Copilot token exchange and the Apple bridge land (M4b/M4c). Detection is still read-only and still shows the masked source.
-- **OpenCode wiring** emits the V2 provider block (`name`, `env`, `package`, `settings`, `models`), patches it into `opencode.jsonc` as text so comments and key order survive, backs the file up to `opencode.jsonc.bak`, and prints the block and diff before writing. If the file cannot be parsed safely it refuses and prints the block for manual pasting. `--yes` is the explicit yes; without it the file is untouched.
+- **OpenCode wiring** emits the V2 provider block (`name`, `package`, `settings`, `models`), patches it into `opencode.jsonc` as text so comments and key order survive, backs the file up to `opencode.jsonc.bak`, and prints the block and diff before writing. It writes the compressed ids only and prints the `-raw` twins without patching them, because OpenCode V2.4.5 ignores provider-level headers for a custom `openai-compatible` provider and the model id is the only reliable control. If the file cannot be parsed safely it refuses and prints the block for manual pasting. `--yes` is the explicit yes; without it the file is untouched.
+- **`init --compression inherit|off|caveman|terse`** chooses the install-time default in `[compression]` (`inherit` keeps the built-in `caveman`; `off` writes `enabled = false`). Per-request overrides still come from `X-Lanemux-Compression` or a `-raw` model id.
 - **`--dry-run` still verifies, admits and smokes**, because those are reads. It writes no config, no client patch, no service unit and no evidence.
 - **Linux credentials** use `secret-tool` (Secret Service) with the same `keychain:` references. macOS uses `security add-generic-password -s lanemux/<provider>`.
 - **`--no-probe`** skips admission during `init`. A gateway started later probes the missing models; until they are admitted they are `unproven` and still eligible with the confidence penalty. The probe cost is moved to startup instead of the first request.

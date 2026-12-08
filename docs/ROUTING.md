@@ -18,9 +18,12 @@ Four facts shape the design:
 ```
 model "low"            → mode=low,  class=auto
 model "free-smart"     → mode=free, class=smart
+model "free-raw"       → mode=free, class=auto, compression off
+model "low-smart-raw"  → mode=low,  class=smart, compression off
 model "auto"           → mode=<default>, class=auto
-model "groq/llama-3.3" → pin: no mode, no routing
+model "groq/llama-3.3" → pin: no mode, no routing, no compression
 header X-Lanemux-Mode  → overrides the mode, keeps the class
+header X-Lanemux-Compression → overrides the global compression policy
 ```
 
 A mode is a policy:
@@ -80,6 +83,29 @@ Compression runs once, before the estimate, so admission, the ledger and the dec
 `terse` does not rewrite anything: it appends exactly one directive to the effective system prompt (default wording in `[compression]`, overridable), leaves every other message alone and is idempotent. It is logged as `compression=terse`.
 
 **Apple ladder synergy.** The on-device bridge is capped at ~3.8k tokens. The global pass runs before routing, so an over-cap request that still fits after the rewrite is served on-device with `degraded=on-device,compressed` and the same before/after numbers. The ladder reuses that compressed prompt; it never compresses a second time, and an already-compressed prompt that still does not fit returns the usual `503` rather than being rewritten again. With the master switch off there is no compression here either.
+
+### Per-request compression choice
+
+The global block is the default. A request may override it with the same header family as `X-Lanemux-Mode`:
+
+```
+X-Lanemux-Compression: inherit | off | caveman | terse | caveman+terse
+```
+
+`inherit` and an absent header use `[compression]`. `off` sends the raw prompt even when compression is globally on. An explicit policy replaces the global `mode` for that request only. Anything else, including a repeated header or a comma-joined pair of values, is a `400` that lists the valid values; there is no silent fallback.
+
+Precedence is header, then model id, then global. The decision header always names the winner:
+
+```
+compression=caveman source=header before=1240 after=780 saved=37%
+compression=off source=header before=1240 after=1240 saved=0%
+compression=off source=model-id before=1240 after=1240 saved=0%
+compression=caveman source=global before=1240 after=780 saved=37%
+```
+
+`X-Lanemux-Compression` is still emitted only when compression ran (or was explicitly switched off). The decision header is the place to look when the result is surprising.
+
+**`-raw` model ids.** OpenCode V2.4.5 ignores provider-level `headers`, `settings.apiKey` and `auth.json` for a custom `openai-compatible` provider, so the header is not reachable from it. Every public mode id therefore has a `-raw` twin: `free-raw`, `low-raw`, `best-raw`, and the same for classes (`low-smart-raw`). These are an override, not a mode: the same routing policy, no separate config, no separate spend line. The default ids stay compressed. `-raw` is only a public-id suffix; a configured mode literally named `client-raw` still wins.
 
 **Prior art and the caveat.** The mechanic follows [`wilpel/caveman-compression`](https://github.com/wilpel/caveman-compression) — remove predictable grammar while preserving the unpredictable, factual content. The warning comes from [`danielle34/cavewoman`](https://github.com/danielle34/cavewoman) (EMNLP 2026), which measured 9 models, 5 benchmarks and 10 languages and concluded "compress the output, not the prompt": input compression saves tokens but can change reasoning and accuracy. This implementation therefore keeps both levers, keeps a quality floor and a never-longer guardrail, and says what it did in the header. The owner can choose with the evidence rather than on vibes.
 

@@ -153,9 +153,15 @@ Stable, and they never change when the catalog does.
 | `<mode>-smart` | hard reasoning, coding, long tool loops |
 | `<mode>-long` | context ≥ 400k |
 | `<mode>-vision` | image input |
+| `<mode>-raw` | that mode with compression off for this request |
+| `<mode>-<class>-raw` | e.g. `low-smart-raw`: class bias, raw prompt |
 | `<provider>/<model>` | pin one upstream model, for debugging |
 
 `X-Lanemux-Mode: low` overrides the mode without changing the model ID, for clients that set headers per provider.
+
+`X-Lanemux-Compression: inherit | off | caveman | terse | caveman+terse` overrides the global `[compression]` policy for one request. `inherit` (and an absent header) uses the global setting; `off` sends the raw prompt even when compression is on; an unknown or repeated value is a `400`. `X-Lanemux-Decision` always names the source that won, for example `compression=caveman source=header before=1240 after=780 saved=37%` or `compression=off source=header before=1240 after=1240 saved=0%`.
+
+OpenCode cannot send headers for a custom provider, so the `-raw` model ids are there for its `/model` picker. They are the same routing policy with compression forced off and report `compression=off source=model-id`. The default ids stay compressed.
 
 ## Using it from Orca
 
@@ -166,22 +172,22 @@ Stable, and they never change when the catalog does.
   "providers": {
     "lanemux": {
       "name": "Lanemux",
-      "env": ["LANEMUX_KEY"],
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": { "baseURL": "http://127.0.0.1:8787/v1" },
       "models": {
-        "auto":        { "name": "Lanemux · Auto" },
-        "free":        { "name": "Lanemux · Free" },
-        "low":         { "name": "Lanemux · Low cost" },
-        "free-fast":   { "name": "Lanemux · Free fast" },
-        "low-smart":   { "name": "Lanemux · Low smart" }
+        "free":     { "name": "Free (compressed)" },
+        "free-raw": { "name": "Free (raw prompt)" },
+        "low":      { "name": "Low cost (compressed)" },
+        "low-raw":  { "name": "Low cost (raw prompt)" },
+        "best":     { "name": "Best (compressed)" },
+        "best-raw": { "name": "Best (raw prompt)" }
       }
     }
   }
 }
 ```
 
-`lanemux init` writes that block into an existing `opencode.jsonc`, and because OpenCode cannot send a credential for a custom provider it also writes `[server] auth = "none"`. That is loopback trust mode: it is refused unless the gateway binds a loopback address, requests with an `Origin` header get `403`, and any process running as your user can use the gateway without a key. A fresh install with no OpenCode stays on `bearer`.
+No `env` and no headers: with `[server] auth = "none"` on loopback the gateway needs no credential, and OpenCode V2.4.5 ignores provider-level headers for a custom `openai-compatible` package anyway. `lanemux init` patches the compressed ids (`auto`, `free`, `low`, `best`) into an existing `opencode.jsonc` and prints the `-raw` twins for you to add; it never patches the raw aliases automatically. Because OpenCode cannot send a credential for a custom provider, `init` also writes `[server] auth = "none"`. That is loopback trust mode: it is refused unless the gateway binds a loopback address, requests with an `Origin` header get `403`, and any process running as your user can use the gateway without a key. A fresh install with no OpenCode stays on `bearer`.
 
 ## Routing, in one paragraph
 
