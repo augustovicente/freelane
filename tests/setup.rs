@@ -619,6 +619,50 @@ fn opencode_patch_is_surgical_and_v2() {
     );
 }
 
+/// M15b: init reconciles the old four-model block in place, adding the raw
+/// twins and dropping the stale env reference, without re-serializing the file.
+#[test]
+fn an_existing_lanemux_block_is_upgraded_in_place() {
+    let fixture = r#"{
+  // top comment, keep it
+  "model": "lanemux/low",
+  "providers": {
+    "zeta": { "package": "@zeta/provider" },
+    "lanemux": {
+      "env": ["LANEMUX_KEY"],
+      "models": { "auto": {}, "best": {}, "free": {}, "low": {} },
+      "name": "Lanemux",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8787/v1" }
+    }
+  },
+  "theme": "dark"
+}
+"#;
+    let patched = patch_opencode_client_text(fixture)
+        .expect("patch")
+        .expect("changed");
+    assert!(patched.contains("// top comment, keep it"), "{patched}");
+    assert!(patched.contains("\"zeta\""), "{patched}");
+    assert!(patched.contains("\"theme\": \"dark\""), "{patched}");
+    assert!(!patched.contains("\"env\""), "{patched}");
+    for id in [
+        "auto", "free", "free-raw", "low", "low-raw", "best", "best-raw",
+    ] {
+        assert!(
+            patched.contains(&format!("\"{id}\"")),
+            "{id} missing from {patched}"
+        );
+    }
+    assert!(!patched.contains("auto-raw"), "{patched}");
+    assert!(
+        patch_opencode_client_text(&patched)
+            .expect("second patch")
+            .is_none(),
+        "the upgraded block must be stable"
+    );
+}
+
 /// A machine with only a local runtime is a valid setup.
 #[tokio::test]
 async fn only_ollama_is_a_valid_setup() {
@@ -689,6 +733,14 @@ async fn init_writes_private_config_and_is_idempotent() {
     assert!(!first_client.contains("\"env\""), "{first_client}");
     assert!(!first_client.contains("\"LANEMUX_KEY\""), "{first_client}");
     assert!(!first_client.contains("\"npm\""), "{first_client}");
+    for id in [
+        "auto", "free", "free-raw", "low", "low-raw", "best", "best-raw",
+    ] {
+        assert!(
+            first_client.contains(&format!("\"{id}\"")),
+            "{id} missing from {first_client}"
+        );
+    }
     let first_config = config.clone();
 
     let second = run_init(&env, &options).await.expect("second init");
@@ -808,6 +860,13 @@ async fn init_preserves_an_explicit_bearer_auth() {
         "{:?}",
         outcome.notes
     );
+
+    // Bearer auth keeps the env reference in the client block.
+    let client = std::fs::read_to_string(home.join(".config/opencode/opencode.jsonc"))
+        .expect("client config");
+    assert!(client.contains("\"env\""), "{client}");
+    assert!(client.contains("LANEMUX_KEY"), "{client}");
+    assert!(client.contains("\"free-raw\""), "{client}");
 }
 
 /// 3. A literal key is rejected with the documented message.

@@ -431,9 +431,10 @@ async fn an_explicit_header_wins_over_a_raw_model_id() {
 /// 9. `init` can choose the install-time default.
 #[test]
 fn init_renders_the_chosen_compression_default() {
+    use lanemux::config::AuthMode;
     use lanemux::setup::{
-        CompressionDefault, lanemux_client_block, lanemux_client_block_with_raw,
-        render_config_with_compression,
+        CompressionDefault, lanemux_client_block, lanemux_client_block_for,
+        lanemux_client_block_with_raw, render_config_with_compression,
     };
 
     let inherit =
@@ -449,28 +450,32 @@ fn init_renders_the_chosen_compression_default() {
     assert!(terse.contains("enabled = true"), "{terse}");
     assert!(terse.contains("mode = \"terse\""), "{terse}");
 
-    // The block that init writes has no credential plumbing, and it keeps the
-    // compressed ids; the raw twins are printed for manual use only.
+    // The block init writes carries the seven selectable ids, including the
+    // raw twins, and no credential plumbing in trust mode.
     let written = lanemux_client_block();
     let text = serde_json::to_string(&written).expect("block JSON");
     assert!(!text.contains("\"env\""), "{text}");
     assert!(!text.contains("LANEMUX_KEY"), "{text}");
-    assert!(!text.contains("-raw"), "{text}");
     let models = written["models"].as_object().expect("models");
-    for id in ["auto", "free", "low", "best"] {
+    assert_eq!(models.len(), 7, "{models:?}");
+    for id in [
+        "auto", "free", "free-raw", "low", "low-raw", "best", "best-raw",
+    ] {
         assert!(models.contains_key(id), "{id} missing from {models:?}");
     }
+    assert!(!models.contains_key("auto-raw"), "{models:?}");
+    assert_eq!(models["free"]["name"], "Free (compressed)");
+    assert_eq!(models["free-raw"]["name"], "Free (raw prompt)");
 
+    // With bearer auth the block keeps the env reference.
+    let bearer = lanemux_client_block_for(AuthMode::Bearer);
+    let text = serde_json::to_string(&bearer).expect("bearer block JSON");
+    assert!(text.contains("\"env\""), "{text}");
+    assert!(text.contains("LANEMUX_KEY"), "{text}");
+
+    // The documented block is now the same seven-entry object, not a fragment.
     let documented = lanemux_client_block_with_raw();
-    let text = serde_json::to_string(&documented).expect("block JSON");
-    assert!(!text.contains("\"env\""), "{text}");
-    for id in ["free", "free-raw", "low", "low-raw", "best", "best-raw"] {
-        assert!(
-            text.contains(&format!("\"{id}\"")),
-            "{id} missing from {text}"
-        );
-    }
-    // The documented block is a real JSON config object, not a fragment.
+    assert_eq!(documented, written);
     let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
     assert_eq!(parsed["name"], "Lanemux");
     assert_eq!(
