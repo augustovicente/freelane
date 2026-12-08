@@ -134,6 +134,26 @@ pub fn iso_utc(now_ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+/// Parse the exact shape [`iso_utc`] emits, back to milliseconds since the
+/// epoch. The dashboard uses it to age a last-error timestamp without a date
+/// library; a malformed value is `None`, never a panic.
+pub fn parse_iso_utc(text: &str) -> Option<i64> {
+    let text = text.trim().strip_suffix('Z')?;
+    let (date, time) = text.split_once('T')?;
+    let mut date = date.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: i64 = date.next()?.parse().ok()?;
+    let day: i64 = date.next()?.parse().ok()?;
+    let mut time = time.split(':');
+    let hour: i64 = time.next()?.parse().ok()?;
+    let minute: i64 = time.next()?.parse().ok()?;
+    let second: i64 = time.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +176,7 @@ mod tests {
         assert_eq!(month_start_ms(now), epoch_ms(2026, 12, 1));
         assert_eq!(next_month_start_ms(now), epoch_ms(2027, 1, 1));
         assert_eq!(iso_utc(now), "2026-12-07T13:00:00Z");
+        assert_eq!(parse_iso_utc(&iso_utc(now)), Some(now));
     }
 
     #[test]

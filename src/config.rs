@@ -42,6 +42,8 @@ pub struct Config {
     /// `[notify]`: whether a provider credential rejection raises a desktop
     /// notification. The WARN is unconditional.
     pub notify: NotifyConfig,
+    /// `[dashboard]`: refresh interval and feed depth for `lanemux dashboard`.
+    pub dashboard: DashboardConfig,
     /// Global `[pricing.override]`, keyed by model id or `provider/model`.
     /// Values are USD per token by the time they reach this map.
     pub pricing_overrides: HashMap<String, Pricing>,
@@ -134,6 +136,26 @@ impl Default for NotifyConfig {
     }
 }
 
+/// `[dashboard]`: the terminal view's refresh cadence and feed depth. The
+/// defaults make `lanemux dashboard` usable with no config at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DashboardConfig {
+    pub interval_ms: u64,
+    pub history: usize,
+}
+
+pub const DEFAULT_DASHBOARD_INTERVAL_MS: u64 = 500;
+pub const DEFAULT_DASHBOARD_HISTORY: usize = 50;
+
+impl Default for DashboardConfig {
+    fn default() -> Self {
+        Self {
+            interval_ms: DEFAULT_DASHBOARD_INTERVAL_MS,
+            history: DEFAULT_DASHBOARD_HISTORY,
+        }
+    }
+}
+
 impl Config {
     /// Load a file and apply `LANEMUX_*` overrides.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
@@ -213,6 +235,7 @@ impl Config {
         let pricing_overrides = parse_pricing_overrides(document.get("pricing"))?;
         let compression = parse_compression(document.get("compression"))?;
         let notify = parse_notify(document.get("notify"))?;
+        let dashboard = parse_dashboard(document.get("dashboard"))?;
 
         let scarcity = match router.scarcity.as_deref() {
             None => true,
@@ -249,6 +272,7 @@ impl Config {
             response_wrappers,
             compression,
             notify,
+            dashboard,
             pricing_overrides,
         })
     }
@@ -1004,6 +1028,37 @@ fn parse_notify(value: Option<&toml::Value>) -> Result<NotifyConfig, ConfigError
         if let Some(enabled) = raw.provider_rejected {
             config.provider_rejected = enabled;
         }
+    }
+    Ok(config)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawDashboard {
+    interval_ms: Option<u64>,
+    history: Option<usize>,
+}
+
+fn parse_dashboard(value: Option<&toml::Value>) -> Result<DashboardConfig, ConfigError> {
+    let mut config = DashboardConfig::default();
+    let Some(value) = value else {
+        return Ok(config);
+    };
+    let raw: RawDashboard = value
+        .clone()
+        .try_into()
+        .map_err(|err| ConfigError::Invalid(format!("invalid `[dashboard]` table: {err}")))?;
+    if let Some(interval_ms) = raw.interval_ms {
+        if interval_ms < 100 {
+            return Err(ConfigError::Invalid(format!(
+                "dashboard.interval_ms must be at least 100 (got {interval_ms}); a faster poll \
+                 would spend more time polling than serving"
+            )));
+        }
+        config.interval_ms = interval_ms;
+    }
+    if let Some(history) = raw.history {
+        config.history = history.clamp(1, 1_000);
     }
     Ok(config)
 }

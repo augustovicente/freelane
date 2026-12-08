@@ -46,6 +46,10 @@ use crate::router::{Decision, Excluded, RouteError, Router};
 use crate::secret::Secret;
 use crate::spec::ProviderSpec;
 use crate::state::{FailureKind, RuntimeState};
+use crate::stats::{
+    LastErrorView, ModeStatsView, ProviderStatsView, QuotaView, RPM_WINDOW_SECONDS, StatsResponse,
+    TodayView, TotalsView,
+};
 use crate::store::{self, EndpointRecord, RequestRecord};
 use crate::sync::Scheduler;
 
@@ -271,6 +275,7 @@ pub fn build_router(state: AppState) -> AxumRouter {
         .route("/_system/health", get(health))
         .route("/_system/catalog", get(catalog))
         .route("/_system/decisions", get(decisions))
+        .route("/_system/stats", get(stats))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(origin_guard)
@@ -1296,6 +1301,125 @@ async fn catalog(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
         Json(json!({"models": models})).into_response(),
         "none/none why=catalog",
     ))
+}
+
+/// Aggregates for the terminal dashboard (and any later web view). One
+/// endpoint so the client polls once instead of four times and does no
+/// arithmetic of its own. Every number comes from the runtime's incremental
+/// counters; nothing here scans the request table.
+async fn stats(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authorize(&state, &headers)?;
+    let now = state.runtime.now_ms();
+    let snapshot = state.runtime.stats_snapshot();
+    let catalog = state.catalog();
+
+    let mut quotas: HashMap<String, Vec<QuotaView>> = HashMap::new();
+    for (provider, kind, window) in state.runtime.quota_snapshot() {
+        quotas.entry(provider).or_default().push(QuotaView {
+            kind: kind.as_str().to_owned(),
+            used: window.used,
+            limit: window.limit,
+            remaining: window.remaining(),
+            reset_at: clock::iso_utc(window.reset_at),
+        });
+    }
+    // Longest configured window first, so a small table can show the window
+    // that actually runs out: monthly, then daily, then per-minute.
+    for windows in quotas.values_mut() {
+        windows.sort_by_key(|window| (window.limit.is_none(), quota_rank(&window.kind)));
+    }
+
+    let providers = catalog
+        .providers
+        .iter()
+        .map(|provider| {
+            let counters = snapshot.provider(&provider.id);
+            let quota_windows = quotas.remove(&provider.id).unwrap_or_default();
+            let quota = quota_windows.first().cloned();
+            let last_error = counters
+                .and_then(|counters| counters.last_error.as_ref())
+                .map(|error| LastErrorView {
+                    at: clock::iso_utc(error.at),
+                    message: error.message.clone(),
+                })
+                .or_else(|| {
+                    // A provider that never answered during discovery has no
+                    // request error; the catalog's reason is the honest one.
+                    (!provider.reachable).then(|| LastErrorView {
+                        at: clock::iso_utc(now),
+                        message: provider
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "unreachable".to_owned()),
+                    })
+                });
+            let totals = counters.map(|counters| &counters.totals);
+            ProviderStatsView {
+                id: provider.id.clone(),
+                state: if provider.reachable { "ok" } else { "down" }.to_owned(),
+                quota,
+                quotas: quota_windows,
+                rpm: counters.map(|counters| counters.rpm).unwrap_or(0.0),
+                requests: totals.map(|totals| totals.requests).unwrap_or(0),
+                errors: totals.map(|totals| totals.errors).unwrap_or(0),
+                error_rate: totals.map(|totals| totals.error_rate()).unwrap_or(0.0),
+                last_error,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    // Every configured mode gets a row, even with no traffic in this window.
+    let modes = state
+        .config
+        .modes
+        .iter()
+        .map(|mode| {
+            snapshot
+                .mode(&mode.id)
+                .map(ModeStatsView::from)
+                .unwrap_or_else(|| ModeStatsView {
+                    id: mode.id.clone(),
+                    ..ModeStatsView::default()
+                })
+        })
+        .collect::<Vec<_>>();
+
+    let totals = TotalsView::from(&snapshot.totals);
+    let today = TodayView {
+        requests: totals.requests,
+        errors: totals.errors,
+        spend_usd: totals.spend_usd,
+    };
+    let healthy = catalog.providers.iter().any(|provider| provider.reachable);
+    let response = StatsResponse {
+        status: if healthy { "ok" } else { "degraded" }.to_owned(),
+        bind: format!("{}:{}", state.config.server.bind, state.config.server.port),
+        started_at: clock::iso_utc(snapshot.started_at),
+        uptime_seconds: snapshot.uptime_seconds(now),
+        window_seconds: RPM_WINDOW_SECONDS as u64,
+        rpm: snapshot.rpm,
+        latency: crate::stats::LatencyView {
+            p50_ms: snapshot.latency.p50_ms,
+            p95_ms: snapshot.latency.p95_ms,
+        },
+        totals,
+        today,
+        providers,
+        modes,
+    };
+
+    Ok(respond(
+        Json(response).into_response(),
+        "none/none why=stats",
+    ))
+}
+
+fn quota_rank(kind: &str) -> u8 {
+    match kind {
+        "monthly" => 0,
+        "rpd" => 1,
+        _ => 2,
+    }
 }
 
 async fn decisions(

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `lanemux dashboard` is a realtime terminal view of the serving gateway:
+  provider state, quota, rpm, error rate and last error; per-mode requests,
+  spend, compression share, saved tokens and average latency; and the last
+  decisions. It talks to the gateway over a new `GET /_system/stats` endpoint
+  (plus the existing `/_system/decisions`) rather than opening SQLite, so it
+  never fights the serving process for WAL. Counters are incremental and
+  percentiles come from a fixed histogram, so a poll cannot scan the request
+  table. The screen refreshes every 500 ms (`--interval` or `[dashboard]
+  interval_ms`), `space` pauses the feed while aggregates keep ingesting, `f`
+  and `m` filter the feed, `?` shows help, narrow terminals drop the
+  compression and latency columns, and a gateway that is down renders one
+  `not serving (<reason>)` screen with a quiet retry.
 - `init` writes the `-raw` twins into the OpenCode client block, so
   `opencode models` and `/model` actually offer `free-raw`, `low-raw` and
   `best-raw` alongside the compressed ids. An existing four-model block is

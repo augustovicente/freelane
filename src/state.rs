@@ -16,6 +16,7 @@ use crate::clock::{Clock, month_period, month_start_ms, next_month_start_ms};
 use crate::config::Config;
 use crate::mode::Mode;
 use crate::provider::UpstreamError;
+use crate::stats::{RequestStat, Stats, StatsSnapshot};
 use crate::store::{
     Database, EndpointRecord, OutcomeRecord, QuotaRecord, RejectionRecord, RequestRecord,
     SpendRecord, WriteOp, Writer,
@@ -412,6 +413,8 @@ pub struct RuntimeState {
     notified: Mutex<HashSet<String>>,
     notify_enabled: bool,
     notifier: Arc<dyn Notifier>,
+    /// Incremental counters for `/_system/stats`; never scans the log.
+    stats: Stats,
 }
 
 /// One credential rejection, exactly as `doctor` and `/_system/health` show it.
@@ -679,6 +682,7 @@ impl RuntimeState {
             notified: Mutex::new(HashSet::new()),
             notify_enabled: config.notify.provider_rejected,
             notifier,
+            stats: Stats::new(now),
         };
 
         // Persist rolling windows so a restart never hands back spent quota.
@@ -1335,7 +1339,37 @@ impl RuntimeState {
     // ---- request log ---------------------------------------------------
 
     pub fn record_request(&self, record: RequestRecord) {
+        // A hedge arm that lost the race is not a user request: the winning
+        // arm already counted it.
+        if record.outcome != "hedge_lost" {
+            let (compressed, saved_tokens) =
+                crate::stats::compression_from_log(record.compression.as_deref());
+            let ok = !record.outcome.starts_with("error");
+            let error = (!ok).then(|| {
+                record
+                    .outcome
+                    .split_once(':')
+                    .map(|(_, kind)| kind.to_owned())
+                    .unwrap_or_else(|| record.outcome.clone())
+            });
+            self.stats.observe(RequestStat {
+                at: record.at,
+                provider: record.provider.clone(),
+                mode: record.mode.clone(),
+                latency_ms: record.latency_ms,
+                cost_usd: record.cost_usd.unwrap_or(0.0),
+                compressed,
+                saved_tokens,
+                ok,
+                error,
+            });
+        }
         self.writer.send(WriteOp::Request(record));
+    }
+
+    /// A consistent copy of the incremental counters for `/_system/stats`.
+    pub fn stats_snapshot(&self) -> StatsSnapshot {
+        self.stats.snapshot(self.now_ms())
     }
 
     pub fn record_evidence(&self, record: crate::store::EvidenceRecord) {
