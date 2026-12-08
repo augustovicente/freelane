@@ -12,6 +12,9 @@
 [server]
 port = 8787
 bind = "127.0.0.1"
+# bearer (default) requires `Authorization: Bearer $LANEMUX_KEY`.
+# none trusts loopback: no header, loopback bind only, Origin requests get 403.
+# auth = "none"
 
 [router]
 hedge_after_ms = 900

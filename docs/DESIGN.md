@@ -255,6 +255,7 @@ Prompts and completions are **not** stored by default. Body logging is opt-in an
 [server]
 port = 8787
 bind = "127.0.0.1"
+auth = "bearer"          # bearer (default) | none (loopback trust, see Security)
 
 [router]
 hedge_after_ms = 900
@@ -292,7 +293,9 @@ key = "keychain:lanemux/openrouter"
 ## Security
 
 - Binds `127.0.0.1`; `0.0.0.0` requires an explicit flag and prints a warning.
-- One bearer key for local clients, constant-time compared.
+- One bearer key for local clients, constant-time compared. This is the default (`auth = "bearer"`).
+- `auth = "none"` is a loopback trust mode for clients that cannot send a header (OpenCode's custom providers). It is legal only with a loopback `bind`; anything else is a hard startup error. Any process running as this user can use the gateway without a key, so it logs one startup WARN.
+- Under `auth = "none"`, any request carrying an `Origin` header is refused with `403`. A browser page must never be able to reach a keyless local gateway; a non-browser client does not send `Origin`.
 - Provider credentials from the macOS Keychain (`keychain:` refs) or env. Literal keys in config are a hard error.
 - No prompt or completion logging by default; `X-Lanemux-Log: body` is per-request and still redacted.
 - `/_system/*` requires the client key and is never proxied upstream.

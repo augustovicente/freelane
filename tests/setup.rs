@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use lanemux::admission::Evidence;
 use lanemux::catalog::{self, AdmissionStatus};
 use lanemux::clock::{Clock, ManualClock};
-use lanemux::config::Config;
+use lanemux::config::{AuthMode, Config};
 use lanemux::model::{Capabilities, UpstreamModel};
 use lanemux::pricing::PriceBook;
 use lanemux::provider::{HttpProvider, Provider, build_client};
@@ -714,6 +714,104 @@ fn write_opencode(home: &Path, contents: &str) {
     std::fs::write(path, contents).expect("opencode write");
 }
 
+/// M17.5. An OpenCode client selects loopback trust and the warning is part of
+/// the init summary.
+#[tokio::test]
+async fn init_selects_loopback_trust_when_opencode_is_present() {
+    let home = unique_home("m17-opencode");
+    let (upstream, _upstream) = fake_upstream(false).await;
+    write_auth_store(&home, &[("openrouter", "sk-or-v1-m17-secret-1234")]);
+    let (mut env, _runner) = setup_env(&home);
+    env.base_urls
+        .insert("openrouter".to_owned(), format!("{upstream}/v1"));
+    write_opencode(&home, r#"{"providers": {}}"#);
+
+    let options = InitOptions {
+        yes: true,
+        no_service: true,
+        no_probe: true,
+        ..InitOptions::default()
+    };
+    let outcome = run_init(&env, &options).await.expect("init");
+    assert!(outcome.healthy, "{:?}", outcome.notes);
+
+    let text = std::fs::read_to_string(&env.config_path).expect("config");
+    assert!(text.contains("auth = \"none\""), "{text}");
+    let config = Config::parse(&text).expect("parsed config");
+    assert_eq!(config.server.auth, AuthMode::None);
+
+    let notes = outcome.notes.join("\n");
+    assert!(notes.contains("server.auth = \"none\""), "{notes}");
+    assert!(notes.contains("without a key"), "{notes}");
+    assert!(notes.contains("switch back"), "{notes}");
+    assert!(notes.contains("trade-off"), "{notes}");
+}
+
+/// M17.5. With no OpenCode config the fresh install keeps the secure default.
+#[tokio::test]
+async fn init_leaves_bearer_when_no_opencode_config_exists() {
+    let home = unique_home("m17-noopencode");
+    let (upstream, _upstream) = fake_upstream(false).await;
+    write_auth_store(&home, &[("openrouter", "sk-or-v1-m17-secret-5678")]);
+    let (mut env, _runner) = setup_env(&home);
+    env.base_urls
+        .insert("openrouter".to_owned(), format!("{upstream}/v1"));
+
+    let options = InitOptions {
+        yes: true,
+        no_service: true,
+        no_probe: true,
+        ..InitOptions::default()
+    };
+    run_init(&env, &options).await.expect("init");
+
+    let text = std::fs::read_to_string(&env.config_path).expect("config");
+    assert!(!text.contains("auth = \"none\""), "{text}");
+    let config = Config::parse(&text).expect("parsed config");
+    assert_eq!(config.server.auth, AuthMode::Bearer);
+}
+
+/// M17.6. A mode the owner wrote explicitly is never silently replaced.
+#[tokio::test]
+async fn init_preserves_an_explicit_bearer_auth() {
+    let home = unique_home("m17-explicit-bearer");
+    let (upstream, _upstream) = fake_upstream(false).await;
+    write_auth_store(&home, &[("openrouter", "sk-or-v1-m17-secret-9012")]);
+    let (mut env, _runner) = setup_env(&home);
+    env.base_urls
+        .insert("openrouter".to_owned(), format!("{upstream}/v1"));
+    write_opencode(&home, r#"{"providers": {}}"#);
+    std::fs::create_dir_all(env.config_path.parent().expect("parent")).expect("config dir");
+    std::fs::write(
+        &env.config_path,
+        "[server]\nport = 8787\nbind = \"127.0.0.1\"\nauth = \"bearer\"\n",
+    )
+    .expect("existing config");
+
+    let options = InitOptions {
+        yes: true,
+        no_service: true,
+        no_probe: true,
+        ..InitOptions::default()
+    };
+    let outcome = run_init(&env, &options).await.expect("init");
+    assert!(outcome.healthy, "{:?}", outcome.notes);
+
+    let text = std::fs::read_to_string(&env.config_path).expect("config");
+    assert!(text.contains("auth = \"bearer\""), "{text}");
+    assert!(!text.contains("auth = \"none\""), "{text}");
+    let config = Config::parse(&text).expect("parsed config");
+    assert_eq!(config.server.auth, AuthMode::Bearer);
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .any(|note| note.contains("kept because the existing config")),
+        "{:?}",
+        outcome.notes
+    );
+}
+
 /// 3. A literal key is rejected with the documented message.
 #[test]
 fn a_literal_key_is_rejected() {
@@ -1083,7 +1181,7 @@ async fn init_and_doctor_report_an_available_apple_bridge_without_credentials() 
     assert_eq!(verified.auth_note.as_deref(), Some("available"));
     assert_eq!(verified.models, 1);
 
-    let config = lanemux::setup::render_config(&outcome.verified, false, false);
+    let config = lanemux::setup::render_config(&outcome.verified, false, false, None);
     assert!(config.contains("[providers.apple]"), "{config}");
     assert!(
         config.contains(&format!("base_url = \"{apple}\"")),

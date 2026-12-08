@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Loopback trust mode (`[server] auth = "none"`) so OpenCode can use the
+  gateway. OpenCode lists custom-provider models but never sends the bearer
+  header, so `/model` offered four choices that all failed. When `init` finds
+  an OpenCode config it now selects trust mode and explains the trade-off;
+  fresh installs and an explicit `auth = "bearer"` stay on the default. Trust
+  mode is a hard error beyond a loopback bind, refuses any request carrying an
+  `Origin` header with `403`, and logs one startup WARN that any process
+  running as this user no longer needs a key.
 - Compression is one global `[compression]` setting for every mode, and the
   built-in `caveman` mode is gone. Requests for `caveman` or `caveman-*` return
   a `400` naming the valid modes; a stale `default_mode = "caveman"` loads with

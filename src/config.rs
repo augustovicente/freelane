@@ -47,10 +47,64 @@ pub struct Config {
     pub pricing_overrides: HashMap<String, Pricing>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthMode {
+    /// Every request must carry `Authorization: Bearer $LANEMUX_KEY`.
+    #[default]
+    Bearer,
+    /// Loopback trust mode: no credential required. Only legal with a
+    /// loopback bind, and requests carrying an `Origin` header are refused.
+    None,
+}
+
+impl AuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub port: u16,
     pub bind: String,
+    pub auth: AuthMode,
+}
+
+impl ServerConfig {
+    /// `auth = "none"` is only safe on a loopback address. This is a hard
+    /// error, not a warning: a keyless gateway reachable from another host is
+    /// an open proxy.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.auth == AuthMode::None && !is_loopback_bind(&self.bind) {
+            return Err(ConfigError::Invalid(format!(
+                "server.auth = \"none\" requires a loopback server.bind (got `{}`); \
+                 auth = \"none\" must never listen beyond this machine — use bind = \
+                 \"127.0.0.1\", \"::1\" or \"localhost\", or set server.auth = \"bearer\"",
+                self.bind
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Whether `bind` names a loopback address only. Host names other than
+/// `localhost` are deliberately not trusted here: they could resolve
+/// elsewhere at bind time.
+pub fn is_loopback_bind(bind: &str) -> bool {
+    let trimmed = bind.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let without_brackets = trimmed
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    without_brackets
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +157,22 @@ impl Config {
                 .map_err(|err| ConfigError::Invalid(format!("invalid `[server]` table: {err}")))?,
             None => RawServer::default(),
         };
+        let auth = match server.auth.as_deref() {
+            None => AuthMode::Bearer,
+            Some("bearer") => AuthMode::Bearer,
+            Some("none") => AuthMode::None,
+            Some(other) => {
+                return Err(ConfigError::Invalid(format!(
+                    "server.auth must be \"bearer\" or \"none\" (got `{other}`)"
+                )));
+            }
+        };
+        let server_config = ServerConfig {
+            port: server.port,
+            bind: server.bind,
+            auth,
+        };
+        server_config.validate()?;
 
         let mut router = match document.get("router") {
             Some(value) => value
@@ -162,10 +232,7 @@ impl Config {
         }
 
         Ok(Self {
-            server: ServerConfig {
-                port: server.port,
-                bind: server.bind,
-            },
+            server: server_config,
             router: RouterConfig {
                 hedge_after_ms: router.hedge_after_ms,
                 max_attempts: router.max_attempts,
@@ -194,6 +261,7 @@ impl Config {
         }
         if let Some(value) = env_optional("LANEMUX_BIND")? {
             self.server.bind = value;
+            self.server.validate()?;
         }
         if let Some(value) = env_optional("LANEMUX_DEFAULT_MODE")? {
             if is_legacy_caveman_mode(&value) {
@@ -564,6 +632,7 @@ fn validate_base_url(id: &str, value: &str) -> Result<(), ConfigError> {
 struct RawServer {
     port: u16,
     bind: String,
+    auth: Option<String>,
 }
 
 impl Default for RawServer {
@@ -571,6 +640,7 @@ impl Default for RawServer {
         Self {
             port: DEFAULT_PORT,
             bind: DEFAULT_BIND.to_owned(),
+            auth: None,
         }
     }
 }
@@ -1427,10 +1497,61 @@ mod tests {
     }
 
     #[test]
+    fn server_auth_none_is_loopback_only() {
+        let none = Config::parse(
+            r#"
+            [server]
+            bind = "127.0.0.1"
+            auth = "none"
+            "#,
+        )
+        .expect("none on loopback");
+        assert_eq!(none.server.auth, AuthMode::None);
+
+        for loopback in ["localhost", "::1", "[::1]", "127.0.0.2"] {
+            Config::parse(&format!(
+                "[server]\nbind = \"{loopback}\"\nauth = \"none\"\n"
+            ))
+            .unwrap_or_else(|error| panic!("{loopback} must be accepted: {error}"));
+        }
+
+        let error = Config::parse(
+            r#"
+            [server]
+            bind = "0.0.0.0"
+            auth = "none"
+            "#,
+        )
+        .expect_err("none beyond loopback must be refused");
+        let message = error.to_string();
+        assert!(message.contains("loopback"), "{message}");
+        assert!(message.contains("0.0.0.0"), "{message}");
+    }
+
+    #[test]
+    fn server_auth_rejects_unknown_values() {
+        let error = Config::parse(
+            r#"
+            [server]
+            auth = "public"
+            "#,
+        )
+        .expect_err("unknown auth must be refused");
+        assert!(error.to_string().contains("server.auth"), "{error}");
+    }
+
+    #[test]
+    fn server_auth_bearer_remains_default_and_allows_any_bind() {
+        let config = Config::parse("[server]\nbind = \"0.0.0.0\"\n").expect("bearer may bind wide");
+        assert_eq!(config.server.auth, AuthMode::Bearer);
+    }
+
+    #[test]
     fn defaults_match_the_documented_values() {
         let config = Config::parse("").expect("empty config");
         assert_eq!(config.server.port, 8787);
         assert_eq!(config.server.bind, "127.0.0.1");
+        assert_eq!(config.server.auth, AuthMode::Bearer);
         assert_eq!(config.router.hedge_after_ms, 900);
         assert_eq!(config.router.max_attempts, 3);
         assert_eq!(config.router.sticky_ttl_minutes, 30);

@@ -286,7 +286,7 @@ async fn a_per_mode_compression_field_loads_with_a_warning_and_has_no_effect() {
 
 #[test]
 fn init_renders_the_global_compression_block() {
-    let config = lanemux::setup::render_config(&[], false, false);
+    let config = lanemux::setup::render_config(&[], false, false, None);
     assert!(config.contains("[compression]"), "{config}");
     assert!(config.contains("enabled = true"), "{config}");
     assert!(config.contains("mode = \"caveman\""), "{config}");
