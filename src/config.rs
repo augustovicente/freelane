@@ -104,13 +104,25 @@ impl Config {
             None => RawServer::default(),
         };
 
-        let router = match document.get("router") {
+        let mut router = match document.get("router") {
             Some(value) => value
                 .clone()
                 .try_into::<RawRouter>()
                 .map_err(|err| ConfigError::Invalid(format!("invalid `[router]` table: {err}")))?,
             None => RawRouter::default(),
         };
+
+        // `caveman` is no longer a mode. A stale config must keep working, so
+        // fall back to `free` with one WARN instead of refusing to start.
+        if is_legacy_caveman_mode(&router.default_mode) {
+            let name = router.default_mode.clone();
+            tracing::warn!(
+                default_mode = %name,
+                "router.default_mode = \"{name}\" is no longer a mode; compression moved to \
+                 the global `[compression]` table and the default mode falls back to \"free\""
+            );
+            router.default_mode = "free".to_owned();
+        }
 
         let modes = parse_modes(document.get("modes"))?;
         if !modes.iter().any(|mode| mode.id == router.default_mode) {
@@ -184,18 +196,27 @@ impl Config {
             self.server.bind = value;
         }
         if let Some(value) = env_optional("LANEMUX_DEFAULT_MODE")? {
-            if !self.modes.iter().any(|mode| mode.id == value) {
-                return Err(ConfigError::UnknownDefaultMode {
-                    name: value,
-                    available: self
-                        .modes
-                        .iter()
-                        .map(|mode| mode.id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                });
+            if is_legacy_caveman_mode(&value) {
+                tracing::warn!(
+                    default_mode = %value,
+                    "LANEMUX_DEFAULT_MODE = \"{value}\" is no longer a mode; compression moved \
+                     to the global `[compression]` table and the default mode falls back to \"free\""
+                );
+                self.router.default_mode = "free".to_owned();
+            } else {
+                if !self.modes.iter().any(|mode| mode.id == value) {
+                    return Err(ConfigError::UnknownDefaultMode {
+                        name: value,
+                        available: self
+                            .modes
+                            .iter()
+                            .map(|mode| mode.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    });
+                }
+                self.router.default_mode = value;
             }
-            self.router.default_mode = value;
         }
         Ok(())
     }
@@ -591,6 +612,8 @@ struct RawMode {
     unknown_quality: Option<String>,
     objective: Option<String>,
     on_budget_end: Option<String>,
+    /// Removed in M14. Kept in the raw schema only so a stale mode block still
+    /// loads; the value is ignored and warned about once per config.
     compression: Option<String>,
 }
 
@@ -665,16 +688,6 @@ impl RawMode {
             None => base.on_budget_end,
         };
 
-        let compression = match self.compression {
-            Some(value) => Compression::parse(&value).ok_or_else(|| {
-                ConfigError::Invalid(format!(
-                    "mode `{id}`: unknown compression `{value}`; use none, caveman, terse or \
-                     caveman+terse"
-                ))
-            })?,
-            None => base.compression,
-        };
-
         let label = match self.label {
             Some(label) if !label.trim().is_empty() => label,
             Some(_) => {
@@ -695,13 +708,12 @@ impl RawMode {
             unknown_quality,
             objective,
             on_budget_end,
-            compression,
         })
     }
 }
 
 fn parse_modes(value: Option<&toml::Value>) -> Result<Vec<Mode>, ConfigError> {
-    let mut modes = vec![Mode::free(), Mode::low(), Mode::best(), Mode::caveman()];
+    let mut modes = vec![Mode::free(), Mode::low(), Mode::best()];
     let Some(value) = value else {
         return Ok(modes);
     };
@@ -710,11 +722,27 @@ fn parse_modes(value: Option<&toml::Value>) -> Result<Vec<Mode>, ConfigError> {
         ConfigError::Invalid("`modes` must be a table of `[modes.<id>]` blocks".to_owned())
     })?;
 
+    let mut legacy_compression = false;
     for (id, block) in table {
         let raw = block
             .clone()
             .try_into::<RawMode>()
             .map_err(|err| ConfigError::Invalid(format!("invalid mode `{id}`: {err}")))?;
+
+        // `caveman` was a built-in mode; a stale block for it must not make
+        // the gateway refuse to start or resurrect the id.
+        if is_legacy_caveman_mode(id) {
+            tracing::warn!(
+                mode = %id,
+                "`[modes.{id}]` is no longer a mode; ignoring the block and using the \
+                 global `[compression]` table instead"
+            );
+            continue;
+        }
+
+        if raw.compression.is_some() {
+            legacy_compression = true;
+        }
 
         if let Some(index) = modes.iter().position(|mode| mode.id == *id) {
             let base = modes[index].clone();
@@ -724,6 +752,13 @@ fn parse_modes(value: Option<&toml::Value>) -> Result<Vec<Mode>, ConfigError> {
         }
     }
 
+    if legacy_compression {
+        tracing::warn!(
+            "a `[modes.*]` block sets `compression`; that field moved to the global \
+             `[compression]` table and is ignored"
+        );
+    }
+
     Ok(modes)
 }
 
@@ -731,6 +766,7 @@ fn parse_modes(value: Option<&toml::Value>) -> Result<Vec<Mode>, ConfigError> {
 #[serde(default, deny_unknown_fields)]
 struct RawCompression {
     enabled: Option<bool>,
+    mode: Option<String>,
     min_saving: Option<f64>,
     compress_system: Option<bool>,
     terse_directive: Option<String>,
@@ -846,6 +882,13 @@ fn parse_compression(value: Option<&toml::Value>) -> Result<CompressionConfig, C
         if let Some(enabled) = raw.enabled {
             config.enabled = enabled;
         }
+        if let Some(mode) = raw.mode {
+            config.mode = Compression::parse(&mode).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "compression.mode must be none, caveman, terse or caveman+terse (got `{mode}`)"
+                ))
+            })?;
+        }
         if let Some(min_saving) = raw.min_saving {
             if !min_saving.is_finite() || !(0.0..=1.0).contains(&min_saving) {
                 return Err(ConfigError::Invalid(format!(
@@ -869,7 +912,7 @@ fn parse_compression(value: Option<&toml::Value>) -> Result<CompressionConfig, C
     if config.compress_system {
         tracing::warn!(
             "compression.compress_system = true: rewriting system prompts can remove the \
-             force of an instruction; prefer per-mode compression"
+             force of an instruction"
         );
     }
     Ok(config)
@@ -893,6 +936,12 @@ fn parse_notify(value: Option<&toml::Value>) -> Result<NotifyConfig, ConfigError
         }
     }
     Ok(config)
+}
+
+/// `caveman` (and its class-derived ids) used to be a built-in mode.
+fn is_legacy_caveman_mode(id: &str) -> bool {
+    let id = id.trim();
+    id == "caveman" || id.starts_with("caveman-")
 }
 
 fn validate_mode_id(id: &str) -> Result<(), ConfigError> {
@@ -1699,35 +1748,28 @@ pricing = { source = "carrier-pigeon" }
     }
 
     #[test]
-    fn caveman_is_a_built_in_mode_and_default_mode_works() {
+    fn a_stale_caveman_default_mode_falls_back_to_free() {
         let config = Config::parse(
             r#"
             [router]
             default_mode = "caveman"
             "#,
         )
-        .expect("caveman default");
-        let mode = config.mode("caveman").expect("built-in caveman");
-        assert_eq!(mode.label, "Caveman");
-        assert_eq!(mode.compression, Compression::Caveman);
-        assert_eq!(mode.max_request_cost, Some(0.0));
-        assert_eq!(mode.objective, Objective::Quality);
-        assert_eq!(config.router.default_mode, "caveman");
+        .expect("stale caveman default still loads");
+        assert!(config.mode("caveman").is_none());
+        assert_eq!(config.router.default_mode, "free");
     }
 
     #[test]
-    fn compression_is_a_mode_lever_and_the_master_switch_defaults_on() {
+    fn compression_is_global_and_the_master_switch_defaults_on() {
         let config = Config::parse(
             r#"
-            [modes.low]
-            compression = "caveman+terse"
+            [compression]
+            mode = "caveman+terse"
             "#,
         )
-        .expect("mode compression");
-        assert_eq!(
-            config.mode("low").expect("low").compression,
-            Compression::CavemanTerse
-        );
+        .expect("global compression");
+        assert_eq!(config.compression.mode, Compression::CavemanTerse);
         assert!(config.compression.enabled);
         assert!(!config.compression.compress_system);
 
@@ -1747,11 +1789,23 @@ pricing = { source = "carrier-pigeon" }
 
         let error = Config::parse(
             r#"
-            [modes.low]
-            compression = "shrink"
+            [compression]
+            mode = "shrink"
             "#,
         )
-        .expect_err("unknown compression");
+        .expect_err("unknown compression mode");
         assert!(error.to_string().contains("shrink"), "{error}");
+    }
+
+    #[test]
+    fn a_per_mode_compression_field_is_ignored_without_failing_the_load() {
+        let config = Config::parse(
+            r#"
+            [modes.low]
+            compression = "caveman"
+            "#,
+        )
+        .expect("legacy per-mode compression still loads");
+        assert_eq!(config.compression.mode, Compression::Caveman);
     }
 }

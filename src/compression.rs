@@ -8,8 +8,9 @@
 //! The mechanic follows `wilpel/caveman-compression`: remove predictable
 //! grammar while preserving the unpredictable, factual content that defines
 //! meaning. The measurement caveat comes from `danielle34/cavewoman`: input
-//! compression saves tokens but can change reasoning, so this is a mode the
-//! owner chooses, never a silent global default.
+//! compression saves tokens but can change reasoning, so the policy is one
+//! explicit `[compression]` setting that applies to every mode; `enabled =
+//! false` is the one-line off switch.
 
 use serde_json::{Value, json};
 
@@ -64,11 +65,14 @@ impl Compression {
     }
 }
 
-/// The `[compression]` table: one master switch and the guardrail knobs.
+/// The `[compression]` table: one policy and one master switch for every mode.
 #[derive(Debug, Clone)]
 pub struct CompressionConfig {
-    /// Master kill switch. Checked before any mode's policy is read.
+    /// Master kill switch. Checked before the policy is read.
     pub enabled: bool,
+    /// The one policy every mode uses. `none` keeps the master switch on but
+    /// sends every prompt unchanged.
+    pub mode: Compression,
     pub min_saving: f64,
     /// Default off. Turning it on logs a warning: compressing a system prompt
     /// can quietly remove an instruction's force.
@@ -80,6 +84,7 @@ impl Default for CompressionConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            mode: Compression::Caveman,
             min_saving: DEFAULT_MIN_SAVING,
             compress_system: false,
             terse_directive: DEFAULT_TERSE_DIRECTIVE.to_owned(),
@@ -136,16 +141,14 @@ impl CompressionReport {
 
     fn caveman_term(&self) -> String {
         if self.policy.caveman() {
-            let mut term = format!(
-                "caveman before={} after={} saved={}%",
+            format!(
+                "{} before={} after={} saved={}% applied={}",
+                self.policy.as_str(),
                 self.before,
                 self.after,
-                self.saved_percent()
-            );
-            if !self.applied {
-                term.push_str(" applied=false");
-            }
-            term
+                self.saved_percent(),
+                self.applied
+            )
         } else {
             self.policy.as_str().to_owned()
         }
@@ -173,18 +176,19 @@ impl CompressionReport {
     }
 }
 
-/// Apply the mode's policy. The caller is responsible for having checked the
-/// master switch first; this function re-checks it so no path can bypass it.
+/// Apply the global compression policy. The caller is responsible for having
+/// checked the master switch first; this function re-checks it so no path can
+/// bypass it, and reports `off` when the switch suppressed the policy.
 pub fn apply(
     policy: Compression,
     body: &Value,
     config: &CompressionConfig,
 ) -> (Value, CompressionReport) {
-    if policy.is_none() {
-        return (body.clone(), CompressionReport::none());
-    }
     if !config.enabled {
         return (body.clone(), CompressionReport::suppressed(policy));
+    }
+    if policy.is_none() {
+        return (body.clone(), CompressionReport::none());
     }
 
     let original_before = estimate_tokens(body);

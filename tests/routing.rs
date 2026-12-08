@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use lanemux::admission::Evidence;
 use lanemux::catalog::{AdmissionStatus, Catalog, Endpoint, ProviderStatus};
 use lanemux::clock::{Clock, ManualClock};
-use lanemux::mode::{Class, Mode, Objective, OnBudgetEnd, PriceCeiling};
+use lanemux::mode::{Mode, Objective, OnBudgetEnd, PriceCeiling};
 use lanemux::model::{Capabilities, Pricing, UpstreamModel};
 use lanemux::pricing::{PriceSource, ResolvedPrice};
 use lanemux::quality::QualityTable;
@@ -1426,7 +1426,6 @@ fn objectives_match_the_documented_formulas() {
         unknown_quality: lanemux::mode::UnknownQuality::Allow,
         objective: Objective::Value,
         on_budget_end: OnBudgetEnd::Fail,
-        compression: lanemux::compression::Compression::None,
     };
     let value_router = make_router(
         vec![value_mode],
@@ -1689,37 +1688,20 @@ fn class_suffixes_bias_the_ordering_without_emptying_the_pool() {
 }
 
 #[test]
-fn caveman_and_its_class_suffix_route() {
-    let mut modes = modes();
-    modes.push(Mode::caveman());
-    let router = make_router(
-        modes,
-        QualityTable::default(),
-        Arc::new(ManualClock::new(NOW)),
-    );
-    let live = TestLive::default();
-    let catalog = standard_catalog();
-
-    let request = router
-        .request("caveman", None, &tiny_body())
-        .expect("caveman resolves");
-    assert_eq!(request.mode_id(), Some("caveman"));
-    assert_eq!(request.class(), Some(Class::Auto));
-    let decision = router
-        .choose_with(&request, &catalog, &live)
-        .expect("caveman routes");
-    assert_eq!(decision.mode.as_deref(), Some("caveman"));
-
-    let request = router
-        .request("caveman-fast", None, &tiny_body())
-        .expect("caveman-fast resolves");
-    assert_eq!(request.mode_id(), Some("caveman"));
-    assert_eq!(request.class(), Some(Class::Fast));
-    let decision = router
-        .choose_with(&request, &catalog, &live)
-        .expect("caveman-fast routes");
-    assert_eq!(decision.mode.as_deref(), Some("caveman"));
-    assert!(decision.why.contains(&"class-fast".to_owned()));
+fn the_removed_caveman_ids_are_unknown_modes_not_unknown_models() {
+    let router = standard_router();
+    for model in ["caveman", "caveman-fast", "caveman-long"] {
+        let error = router
+            .request(model, None, &tiny_body())
+            .expect_err("caveman ids are gone");
+        match error {
+            lanemux::router::RouteError::UnknownMode { name, available } => {
+                assert_eq!(name, model);
+                assert!(available.contains("free"), "{available}");
+            }
+            other => panic!("expected UnknownMode for {model}, got {other:?}"),
+        }
+    }
 }
 
 // ---- M11: scoring discrimination, scarcity and numeric routing ----------

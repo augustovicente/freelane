@@ -925,6 +925,12 @@ pub fn render_config(
         "default_mode = \"{}\"\n",
         if allow_paid { "low" } else { "free" }
     ));
+    // One global compression policy for every mode. `mode = "none"` or
+    // `enabled = false` are the two off switches.
+    out.push_str(
+        "\n[compression]\nenabled = true\nmode = \"caveman\"\n\
+         min_saving = 0.15\ncompress_system = false\n",
+    );
     let mut sorted = providers
         .iter()
         .filter(|provider| provider.usable(allow_paid))
@@ -2448,6 +2454,17 @@ pub async fn run_init(env: &SetupEnv, options: &InitOptions) -> anyhow::Result<I
     };
 
     let healthy = usable > 0 && smoked.is_some();
+    let compression = crate::compression::CompressionConfig::default();
+    println!(
+        "  compression: {} (all modes), min_saving {}%, system prompts {}",
+        compression.mode.as_str(),
+        compression.min_saving_percent(),
+        if compression.compress_system {
+            "on"
+        } else {
+            "off"
+        }
+    );
     if let Some(path) = &service.path {
         println!("  service: {} ({})", path.display(), service.note);
     } else if options.no_service {
@@ -2965,7 +2982,8 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
     ));
     let compression = if config.compression.enabled {
         format!(
-            "enabled (min_saving {}%, system prompts {})",
+            "enabled, mode {} (all modes; min_saving {}%, system prompts {})",
+            config.compression.mode.as_str(),
             config.compression.min_saving_percent(),
             if config.compression.compress_system {
                 "on"

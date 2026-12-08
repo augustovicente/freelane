@@ -45,6 +45,7 @@ Design constraints that matter:
 - **Only downward degradation.** `low` may fall to `free`; `free` may never rise to `low`. Cost surprises are the one failure this product cannot have.
 - **Model IDs are derived, not enumerated.** `[modes.X]` plus the class list yields `X`, `X-fast`, `X-smart`, `X-long`, `X-vision`, all served from `/v1/models`.
 - **`free` is a mode, not a special case.** `max_request_cost = 0` makes `cost_score` constant, so the `quality` objective naturally means "best free model". One code path, not two.
+- **Compression is global.** One `[compression]` block applies to every mode; no mode carries its own compression field. The guardrails and the header are in [`ROUTING.md`](ROUTING.md) § Compression.
 
 See [`ROUTING.md`](ROUTING.md) § Objectives for how each mode ranks its eligible set.
 
@@ -260,6 +261,12 @@ hedge_after_ms = 900
 max_attempts = 3
 sticky_ttl_minutes = 30
 default_mode = "low"
+
+[compression]
+enabled = true
+mode = "caveman"          # none | caveman | terse | caveman+terse
+min_saving = 0.15
+compress_system = false
 
 [modes.free]
 max_price = { input = 0.0, output = 0.0 }

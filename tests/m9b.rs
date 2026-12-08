@@ -79,7 +79,7 @@ fn options(tag: &str, store: &std::path::Path) -> BootstrapOptions {
 }
 
 #[tokio::test]
-async fn caveman_compresses_routes_and_reports_before_after_saved() {
+async fn free_compresses_with_the_global_setting_and_reports_before_after_saved() {
     let (upstream, capture) = spawn_capture().await;
     let store = common::unique_store_path("m9b-caveman");
     let (proxy, _handle, state) = common::start_proxy_with(
@@ -93,7 +93,7 @@ async fn caveman_compresses_routes_and_reports_before_after_saved() {
         .post(format!("{proxy}/chat/completions"))
         .bearer_auth(common::KEY)
         .json(&json!({
-            "model": "caveman",
+            "model": "free",
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 64
         }))
@@ -119,7 +119,7 @@ async fn caveman_compresses_routes_and_reports_before_after_saved() {
         .and_then(|value| value.to_str().ok())
         .expect("decision header")
         .to_owned();
-    assert!(decision.contains("mode=caveman"), "{decision}");
+    assert!(decision.contains("mode=free"), "{decision}");
     assert!(decision.contains("compression=caveman"), "{decision}");
 
     let sent = capture.bodies.lock().expect("capture lock")[0].clone();
@@ -150,7 +150,7 @@ async fn the_master_switch_suppresses_every_mode_and_says_off() {
     let (upstream, capture) = spawn_capture().await;
     let store = common::unique_store_path("m9b-off");
     let (proxy, _handle, state) = common::start_proxy_with(
-        &config(&upstream, "caveman", "[compression]\nenabled = false"),
+        &config(&upstream, "free", "[compression]\nenabled = false"),
         options("m9b-off", &store),
     )
     .await;
@@ -160,7 +160,7 @@ async fn the_master_switch_suppresses_every_mode_and_says_off() {
         .post(format!("{proxy}/chat/completions"))
         .bearer_auth(common::KEY)
         .json(&json!({
-            "model": "caveman",
+            "model": "free",
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 64
         }))
@@ -201,11 +201,7 @@ async fn terse_appends_one_directive_and_is_visible_in_the_decision() {
     let (upstream, capture) = spawn_capture().await;
     let store = common::unique_store_path("m9b-terse");
     let (proxy, _handle, _state) = common::start_proxy_with(
-        &config(
-            &upstream,
-            "free",
-            "[modes.terse-test]\ncompression = \"terse\"",
-        ),
+        &config(&upstream, "free", "[compression]\nmode = \"terse\""),
         options("m9b-terse", &store),
     )
     .await;
@@ -214,7 +210,7 @@ async fn terse_appends_one_directive_and_is_visible_in_the_decision() {
         .post(format!("{proxy}/chat/completions"))
         .bearer_auth(common::KEY)
         .json(&json!({
-            "model": "terse-test",
+            "model": "free",
             "messages": [{"role": "user", "content": "hello"}],
             "max_tokens": 64
         }))

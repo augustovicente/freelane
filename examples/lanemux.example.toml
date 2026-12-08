@@ -26,10 +26,13 @@ scarcity_weight = 0.90
 # keep search-tuned variants away from them.
 numeric_heuristic = true
 
-# One switch that disables every mode's compression policy. `lanemux serve
-# --no-compression` is the same switch for a single run.
+# One global compression setting for every mode. `caveman` rewrites prose in
+# the request, `terse` appends a brevity directive, `caveman+terse` does both,
+# and `none` leaves every prompt unchanged. `enabled = false` is the one-line
+# master switch; `lanemux serve --no-compression` is the same for a single run.
 [compression]
 enabled = true
+mode = "caveman"
 min_saving = 0.15
 compress_system = false
 # terse_directive = "Answer telegraphically: ..."

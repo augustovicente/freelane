@@ -836,6 +836,15 @@ impl Router {
             .map(|mode| self.resolve_mode_name(mode))
             .transpose()?;
 
+        // `caveman` used to be a built-in mode. A client still asking for it
+        // gets a 400 that names the current modes, never a silent fallback.
+        if is_legacy_caveman_model(normalized_model) {
+            return Err(RouteError::UnknownMode {
+                name: normalized_model.to_owned(),
+                available: self.available_modes(),
+            });
+        }
+
         // Exact mode ids win over the `<mode>-<class>` derivation, so a mode
         // literally called `client-fast` remains addressable.
         let (mode, class) = if normalized_model == "auto" {
@@ -1698,10 +1707,6 @@ impl Router {
         cheaper.sort_by(|left, right| {
             cost_rank(left)
                 .total_cmp(&cost_rank(right))
-                // Among equally cheap modes, degrade to the one that does not
-                // rewrite anything. `caveman` is a free-mode variant, not a
-                // further step down the ladder.
-                .then((!left.compression.is_none()).cmp(&(!right.compression.is_none())))
                 .then(left.id.cmp(&right.id))
         });
         cheaper
@@ -1838,21 +1843,16 @@ impl Router {
         }
     }
 
-    /// The Apple ladder step: serve on-device after a compression attempt that
-    /// brought an over-cap request back inside the bridge's window. Only the
-    /// caller knows whether compression actually ran and fit.
-    pub fn on_device_compressed(
-        &self,
-        mode_id: &str,
-        request: &RouteRequest,
-        catalog: &Catalog,
-        live: &dyn AdmissionState,
-    ) -> Option<Decision> {
-        let mode = self.mode(mode_id)?;
-        let mut decision = self.on_device(mode, request, catalog, live, &[])?;
-        decision.degraded.push("compressed".to_owned());
-        self.record_decision(&decision, request);
-        Some(decision)
+    /// Append a degradation term to a decision and its log record, so the
+    /// response header and `/_system/decisions` never disagree. Idempotent.
+    pub fn mark_degraded(&self, decision: &mut Decision, term: &str) {
+        if !decision.degraded.iter().any(|step| step == term) {
+            decision.degraded.push(term.to_owned());
+        }
+        let mut log = self.decisions.lock().expect("decisions lock");
+        if let Some(record) = log.iter_mut().find(|record| record.id == decision.id) {
+            record.degraded = decision.degraded.clone();
+        }
     }
 
     pub fn decisions(&self, limit: usize) -> Vec<DecisionRecord> {
@@ -2116,6 +2116,11 @@ fn cheaper_than(candidate: &Mode, mode: &Mode) -> bool {
         (Some(_), None) => true,
         (None, _) => false,
     }
+}
+
+/// `caveman` and `caveman-*` were built-in mode ids before M14.
+fn is_legacy_caveman_model(model: &str) -> bool {
+    model == "caveman" || model.starts_with("caveman-")
 }
 
 fn split_class(model: &str) -> Option<(&str, Class)> {
