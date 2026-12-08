@@ -33,7 +33,7 @@ use tracing::{info, warn};
 
 use crate::catalog::{self, Catalog};
 use crate::clock::{self, Clock, SystemClock};
-use crate::compression::{self, CompressionReport};
+use crate::compression::{self, CompressionChoice, CompressionReport, CompressionSource};
 use crate::config::{AuthMode, Config};
 use crate::mode::Class;
 use crate::model::Capabilities;
@@ -52,6 +52,7 @@ use crate::sync::Scheduler;
 const DECISION_HEADER: &str = "x-lanemux-decision";
 const WARNING_HEADER: &str = "x-lanemux-warning";
 const COMPRESSION_HEADER: &str = "x-lanemux-compression";
+const COMPRESSION_REQUEST_HEADER: &str = "x-lanemux-compression";
 const MODE_HEADER: &str = "x-lanemux-mode";
 const SESSION_HEADER: &str = "x-session-id";
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(8);
@@ -298,16 +299,29 @@ async fn list_models(
     let catalog = state.catalog();
 
     let mut data = Vec::with_capacity(
-        1 + state.config.modes.len() * Class::ALL.len() + catalog.endpoints.len(),
+        2 + state.config.modes.len() * Class::ALL.len() * 2 + catalog.endpoints.len(),
     );
     data.push(virtual_model_json(
         "auto",
         &state.config.router.default_mode,
         Class::Auto,
+        false,
+    ));
+    data.push(virtual_model_json(
+        "auto-raw",
+        &state.config.router.default_mode,
+        Class::Auto,
+        true,
     ));
     for mode in &state.config.modes {
         for (model_id, class) in mode.model_ids() {
-            data.push(virtual_model_json(&model_id, &mode.id, class));
+            data.push(virtual_model_json(&model_id, &mode.id, class, false));
+            data.push(virtual_model_json(
+                &format!("{model_id}-raw"),
+                &mode.id,
+                class,
+                true,
+            ));
         }
     }
 
@@ -346,7 +360,7 @@ async fn list_models(
     ))
 }
 
-fn virtual_model_json(id: &str, mode: &str, class: Class) -> Value {
+fn virtual_model_json(id: &str, mode: &str, class: Class, raw: bool) -> Value {
     let requirements = class.requirements();
     json!({
         "id": id,
@@ -357,6 +371,7 @@ fn virtual_model_json(id: &str, mode: &str, class: Class) -> Value {
             "virtual": true,
             "mode": mode,
             "class": class.as_str(),
+            "compression": if raw { "off" } else { "inherit" },
             "requires": {
                 "tools": requirements.tools,
                 "vision": requirements.vision,
@@ -391,6 +406,7 @@ async fn chat_completions(
     let session_header = headers
         .get(SESSION_HEADER)
         .and_then(|value| value.to_str().ok());
+    let compression_choice = compression_choice(&headers)?;
 
     let route_request = state
         .router
@@ -411,9 +427,23 @@ async fn chat_completions(
         ) > crate::router::ON_DEVICE_CONTEXT;
     // Requirement detection happened inside `request_with_session`; the
     // rewrite runs here so the estimate below, and therefore admission and the
-    // ledger, see the compressed prompt.
+    // ledger, see the compressed prompt. An explicit header wins over a
+    // `-raw` model id, which wins over the global setting.
     let (compressed, compression) = if compress_this {
-        compression::apply(policy, &payload, &state.config.compression)
+        let (chosen, source, forced_off) = resolve_compression(
+            policy,
+            state.config.compression.enabled,
+            route_request.raw,
+            compression_choice,
+        );
+        if forced_off {
+            (
+                payload.clone(),
+                CompressionReport::suppressed(chosen, source, &payload),
+            )
+        } else {
+            compression::apply_with_source(chosen, &payload, &state.config.compression, source)
+        }
     } else {
         (payload.clone(), CompressionReport::none())
     };
@@ -431,9 +461,7 @@ async fn chat_completions(
         .router
         .choose_with(&route_request, &catalog, state.runtime.as_ref())
         .map_err(ApiError::from_route)?;
-    let compression = decision.compression.clone().or_else(|| {
-        (compress_this && (compression.suppressed || !policy.is_none())).then_some(compression)
-    });
+    let compression = compress_this.then_some(compression);
     let on_device_compressed = was_over_cap
         && decision.degraded.iter().any(|step| step == "on-device")
         && compression.as_ref().is_some_and(|report| report.applied);
@@ -1349,9 +1377,69 @@ fn insert_warning(headers: &mut HeaderMap, warning: Option<&str>) {
 
 fn insert_compression(headers: &mut HeaderMap, compression: Option<&CompressionReport>) {
     if let Some(compression) = compression {
-        if let Ok(value) = HeaderValue::from_str(&compression.response_header()) {
-            headers.insert(HeaderName::from_static(COMPRESSION_HEADER), value);
+        if let Some(header) = compression.response_header() {
+            if let Ok(value) = HeaderValue::from_str(&header) {
+                headers.insert(HeaderName::from_static(COMPRESSION_HEADER), value);
+            }
         }
+    }
+}
+
+/// Parse `X-Lanemux-Compression`. `Inherit` is also what an absent header
+/// means. Repeating the header is rejected rather than guessed.
+fn compression_choice(headers: &HeaderMap) -> Result<CompressionChoice, ApiError> {
+    let mut values = headers.get_all(COMPRESSION_REQUEST_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(CompressionChoice::Inherit);
+    };
+    if values.next().is_some() {
+        return Err(ApiError::invalid_compression(
+            "multiple X-Lanemux-Compression headers are not supported",
+        ));
+    }
+    let raw = first.to_str().map_err(|_| {
+        ApiError::invalid_compression("X-Lanemux-Compression is not valid header text")
+    })?;
+    if raw.contains(',') {
+        return Err(ApiError::invalid_compression(
+            "multiple X-Lanemux-Compression values are not supported",
+        ));
+    }
+    CompressionChoice::parse(raw).ok_or_else(|| {
+        ApiError::invalid_compression(&format!("unknown X-Lanemux-Compression value `{raw}`"))
+    })
+}
+
+/// Choose the effective policy and report which control won. `forced_off` is
+/// the explicit `off` / `-raw` path, which does not even read the global mode.
+fn resolve_compression(
+    global: crate::compression::Compression,
+    enabled: bool,
+    raw_model: bool,
+    choice: CompressionChoice,
+) -> (crate::compression::Compression, CompressionSource, bool) {
+    match choice {
+        CompressionChoice::Off => (
+            crate::compression::Compression::None,
+            CompressionSource::Header,
+            true,
+        ),
+        CompressionChoice::Policy(policy) => {
+            // A policy named by the header wins, but the global master switch
+            // is still absolute: `compression=off source=global`.
+            let source = if enabled {
+                CompressionSource::Header
+            } else {
+                CompressionSource::Global
+            };
+            (policy, source, false)
+        }
+        CompressionChoice::Inherit if raw_model => (
+            crate::compression::Compression::None,
+            CompressionSource::ModelId,
+            true,
+        ),
+        CompressionChoice::Inherit => (global, CompressionSource::Global, false),
     }
 }
 
@@ -1657,6 +1745,19 @@ impl ApiError {
             "internal_error",
             message,
             "none/none why=internal-error",
+        )
+    }
+
+    fn invalid_compression(message: &str) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_compression",
+            format!(
+                "{message}; valid X-Lanemux-Compression values: {}",
+                CompressionChoice::VALID_VALUES
+            ),
+            "none/none why=invalid-compression",
         )
     }
 

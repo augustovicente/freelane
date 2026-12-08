@@ -78,6 +78,10 @@ enum Command {
         /// Overwrite config instead of reporting drift.
         #[arg(long)]
         force: bool,
+        /// Compression default written to `[compression]`: inherit, off,
+        /// caveman or terse. `inherit` keeps the built-in policy.
+        #[arg(long, value_enum, value_name = "MODE")]
+        compression: Option<InitCompression>,
         /// Config path (defaults to ~/.config/lanemux/lanemux.toml).
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
@@ -132,6 +136,25 @@ enum ServiceAction {
     Uninstall,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum InitCompression {
+    Inherit,
+    Off,
+    Caveman,
+    Terse,
+}
+
+impl From<InitCompression> for lanemux::setup::CompressionDefault {
+    fn from(value: InitCompression) -> Self {
+        match value {
+            InitCompression::Inherit => Self::Inherit,
+            InitCompression::Off => Self::Off,
+            InitCompression::Caveman => Self::Caveman,
+            InitCompression::Terse => Self::Terse,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum ProvidersAction {
     /// Append a credential-free preset block to the config.
@@ -176,6 +199,7 @@ async fn main() -> anyhow::Result<()> {
             allow_paid,
             copilot_direct,
             force,
+            compression,
             config,
         } => {
             let env = lanemux::setup::SetupEnv::production();
@@ -191,7 +215,11 @@ async fn main() -> anyhow::Result<()> {
                 force,
                 config_path: config,
             };
-            let outcome = lanemux::setup::run_init(&env, &options).await?;
+            let compression = compression
+                .map(lanemux::setup::CompressionDefault::from)
+                .unwrap_or_default();
+            let outcome =
+                lanemux::setup::run_init_with_compression(&env, &options, compression).await?;
             if !outcome.healthy {
                 std::process::exit(1);
             }

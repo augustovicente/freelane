@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Compression can be chosen per request. `X-Lanemux-Compression: inherit | off |
+  caveman | terse | caveman+terse` overrides the global `[compression]` policy
+  for one request; `off` sends the raw prompt even when the default is on, and
+  an unknown or repeated value is a `400` listing the valid values. Every mode
+  id gains a `-raw` twin (`free-raw`, `low-smart-raw`, …) for OpenCode, whose
+  provider-level headers are ignored: same routing, compression forced off,
+  reported as `compression=off source=model-id`. The decision header always
+  names the source that won (`source=global|header|model-id`) with before/after
+  numbers, and `init --compression` sets the install-time default. The OpenCode
+  block drops `env`/headers, writes the compressed ids and prints the raw twins.
 - Loopback trust mode (`[server] auth = "none"`) so OpenCode can use the
   gateway. OpenCode lists custom-provider models but never sends the bearer
   header, so `/model` offered four choices that all failed. When `init` finds

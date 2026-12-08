@@ -98,6 +98,50 @@ impl CompressionConfig {
     }
 }
 
+/// Which control chose the compression policy for one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionSource {
+    Global,
+    Header,
+    ModelId,
+}
+
+impl CompressionSource {
+    pub const ALL: [Self; 3] = [Self::Global, Self::Header, Self::ModelId];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Header => "header",
+            Self::ModelId => "model-id",
+        }
+    }
+}
+
+/// The value of `X-Lanemux-Compression`. `Inherit` is the absent header and
+/// leaves the decision to the global setting (or a `-raw` model id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionChoice {
+    Inherit,
+    Off,
+    Policy(Compression),
+}
+
+impl CompressionChoice {
+    pub const VALID_VALUES: &'static str = "inherit, off, caveman, terse, caveman+terse";
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "inherit" => Some(Self::Inherit),
+            "off" => Some(Self::Off),
+            "caveman" => Some(Self::Policy(Compression::Caveman)),
+            "terse" => Some(Self::Policy(Compression::Terse)),
+            "caveman+terse" => Some(Self::Policy(Compression::CavemanTerse)),
+            _ => None,
+        }
+    }
+}
+
 /// What actually happened, carried into the decision header and request log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompressionReport {
@@ -105,12 +149,15 @@ pub struct CompressionReport {
     pub before: u64,
     pub after: u64,
     pub applied: bool,
-    /// True when `[compression] enabled = false` suppressed a request that
-    /// would otherwise have compressed.
+    /// True when the master switch or an explicit `off` suppressed a request
+    /// that would otherwise have compressed.
     pub suppressed: bool,
+    /// Which control chose the policy.
+    pub source: CompressionSource,
 }
 
 impl CompressionReport {
+    /// A pinned request, which is not a mode and therefore never compresses.
     pub fn none() -> Self {
         Self {
             policy: Compression::None,
@@ -118,16 +165,34 @@ impl CompressionReport {
             after: 0,
             applied: false,
             suppressed: false,
+            source: CompressionSource::Global,
         }
     }
 
-    pub fn suppressed(policy: Compression) -> Self {
+    /// Compression is off for this request. `before` and `after` are equal, so
+    /// the decision still explains what it would have saved.
+    pub fn suppressed(policy: Compression, source: CompressionSource, body: &Value) -> Self {
+        let tokens = estimate_tokens(body);
         Self {
             policy,
-            before: 0,
-            after: 0,
+            before: tokens,
+            after: tokens,
             applied: false,
             suppressed: true,
+            source,
+        }
+    }
+
+    /// The global policy is `none`: nothing ran, but the decision still says so.
+    pub fn unchanged(policy: Compression, source: CompressionSource, body: &Value) -> Self {
+        let tokens = estimate_tokens(body);
+        Self {
+            policy,
+            before: tokens,
+            after: tokens,
+            applied: false,
+            suppressed: false,
+            source,
         }
     }
 
@@ -155,24 +220,56 @@ impl CompressionReport {
     }
 
     /// The term appended to `X-Lanemux-Decision` as `compression=<term>`.
+    /// It always names the source, so an override is explainable.
     pub fn decision_term(&self) -> String {
-        if self.suppressed {
-            "off".to_owned()
+        if self.policy.is_none() || self.suppressed {
+            format!(
+                "off source={} before={} after={} saved={}%",
+                self.source.as_str(),
+                self.before,
+                self.after,
+                self.saved_percent()
+            )
         } else if self.policy.terse() && !self.policy.caveman() {
-            "terse".to_owned()
+            format!("terse source={}", self.source.as_str())
         } else {
-            self.caveman_term()
+            format!(
+                "{} source={} before={} after={} saved={}% applied={}",
+                self.policy.as_str(),
+                self.source.as_str(),
+                self.before,
+                self.after,
+                self.saved_percent(),
+                self.applied
+            )
         }
     }
 
-    /// The value of `X-Lanemux-Compression`.
-    pub fn response_header(&self) -> String {
-        self.decision_term()
+    /// The value of `X-Lanemux-Compression`, or `None` when compression was
+    /// never a candidate (`[compression] mode = "none"`).
+    pub fn response_header(&self) -> Option<String> {
+        if self.suppressed {
+            Some("off".to_owned())
+        } else if self.policy.is_none() {
+            None
+        } else if self.policy.terse() && !self.policy.caveman() {
+            Some("terse".to_owned())
+        } else {
+            Some(self.caveman_term())
+        }
     }
 
-    /// The value written to the request log, matching the decision header.
+    /// The value written to the request log. It keeps the long-standing shape
+    /// (`compression=caveman before=… after=… saved=…% applied=…`) so existing
+    /// logs remain readable; the decision header carries the source.
     pub fn log_value(&self) -> String {
-        format!("compression={}", self.decision_term())
+        if self.policy.is_none() || self.suppressed {
+            "compression=off".to_owned()
+        } else if self.policy.terse() && !self.policy.caveman() {
+            "compression=terse".to_owned()
+        } else {
+            format!("compression={}", self.caveman_term())
+        }
     }
 }
 
@@ -184,11 +281,28 @@ pub fn apply(
     body: &Value,
     config: &CompressionConfig,
 ) -> (Value, CompressionReport) {
+    apply_with_source(policy, body, config, CompressionSource::Global)
+}
+
+/// Apply a policy chosen by a specific source. The caller resolves the source
+/// (global config, `X-Lanemux-Compression` or a `-raw` model id) first.
+pub fn apply_with_source(
+    policy: Compression,
+    body: &Value,
+    config: &CompressionConfig,
+    source: CompressionSource,
+) -> (Value, CompressionReport) {
     if !config.enabled {
-        return (body.clone(), CompressionReport::suppressed(policy));
+        return (
+            body.clone(),
+            CompressionReport::suppressed(policy, source, body),
+        );
     }
     if policy.is_none() {
-        return (body.clone(), CompressionReport::none());
+        return (
+            body.clone(),
+            CompressionReport::unchanged(policy, source, body),
+        );
     }
 
     let original_before = estimate_tokens(body);
@@ -233,6 +347,7 @@ pub fn apply(
             after,
             applied,
             suppressed: false,
+            source,
         },
     )
 }
@@ -927,7 +1042,7 @@ mod tests {
             let (output, report) = apply(policy, &input, &config);
             assert_eq!(output, input);
             assert!(report.suppressed);
-            assert_eq!(report.decision_term(), "off");
+            assert!(report.decision_term().starts_with("off source="));
         }
     }
 }
