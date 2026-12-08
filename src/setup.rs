@@ -1187,60 +1187,55 @@ fn opencode_path(env: &SetupEnv) -> PathBuf {
     env.home.join(".config/opencode/opencode.jsonc")
 }
 
-/// The picker entries. OpenCode's only reliable control surface is the model
-/// id, so the picker is how a request chooses compression; the
-/// `X-Lanemux-Compression` header is for curl and scripts.
-fn lanemux_client_models(raw: bool) -> Value {
-    let suffix = if raw { "-raw" } else { "" };
-    let qualifier = if raw { "raw prompt" } else { "compressed" };
+/// The seven picker entries: the mode-level ids plus their `-raw` twins.
+/// Class variants stay out of the block, because a person selects a mode, not
+/// sixteen permutations. OpenCode's only reliable control surface for a
+/// custom provider is the model id, so the picker is where compression is
+/// chosen; the `X-Lanemux-Compression` header is for curl and scripts.
+fn lanemux_client_models() -> Value {
     let mut models = serde_json::Map::new();
     for (id, label) in [
-        ("auto", "Auto"),
-        ("free", "Free"),
-        ("low", "Low cost"),
-        ("best", "Best"),
+        ("auto", "Auto (compressed)"),
+        ("free", "Free (compressed)"),
+        ("free-raw", "Free (raw prompt)"),
+        ("low", "Low cost (compressed)"),
+        ("low-raw", "Low cost (raw prompt)"),
+        ("best", "Best (compressed)"),
+        ("best-raw", "Best (raw prompt)"),
     ] {
-        models.insert(
-            format!("{id}{suffix}"),
-            json!({ "name": format!("{label} ({qualifier})") }),
-        );
+        models.insert(id.to_owned(), json!({ "name": label }));
     }
     Value::Object(models)
 }
 
-/// Written into an existing `opencode.jsonc`. No `env` and no `headers`:
-/// loopback trust mode needs no credential, and OpenCode V2.4.5 ignores both
-/// for a custom `openai-compatible` provider.
+/// The default block for loopback trust mode: no credential plumbing, because
+/// the server accepts requests without a key.
 pub fn lanemux_client_block() -> Value {
-    json!({
+    lanemux_client_block_for(AuthMode::None)
+}
+
+/// The block `init` writes. `env` is kept only when the gateway really wants a
+/// bearer key; with `auth = "none"` it would tell the reader something untrue.
+/// OpenCode V2.4.5 ignores provider-level headers either way.
+pub fn lanemux_client_block_for(auth: AuthMode) -> Value {
+    let mut block = json!({
         "name": "Lanemux",
         "package": "@opencode/ai/providers/openai-compatible",
         "settings": {
             "baseURL": "http://127.0.0.1:8787/v1"
         },
-        "models": lanemux_client_models(false)
-    })
-}
-
-/// The `-raw` twins. These are printed for the owner to add by hand, never
-/// patched automatically: the default picker stays compressed.
-pub fn lanemux_raw_client_models() -> Value {
-    lanemux_client_models(true)
-}
-
-/// The documented block that shows both a compressed id and its `-raw` twin.
-/// `init` prints this shape but only patches the compressed default.
-pub fn lanemux_client_block_with_raw() -> Value {
-    let mut block = lanemux_client_block();
-    let mut models = serde_json::Map::new();
-    if let Some(Value::Object(entries)) = block.get("models").cloned() {
-        models.extend(entries);
+        "models": lanemux_client_models()
+    });
+    if auth == AuthMode::Bearer {
+        block["env"] = json!(["LANEMUX_KEY"]);
     }
-    if let Value::Object(entries) = lanemux_raw_client_models() {
-        models.extend(entries);
-    }
-    block["models"] = Value::Object(models);
     block
+}
+
+/// Backwards-compatible name for the documented block: the raw twins are now
+/// part of the block itself, so this is the same value.
+pub fn lanemux_client_block_with_raw() -> Value {
+    lanemux_client_block()
 }
 
 fn skip_jsonc_ws(text: &[u8], mut index: usize) -> usize {
@@ -2437,7 +2432,8 @@ pub async fn run_init_with_compression(
             println!("\n  dry run: would write {config_path:?}");
         }
         let client_path = opencode_path(env);
-        let _ = wire_opencode(env, &client_path, options, &mut notes)?;
+        let client_auth = auth.unwrap_or(AuthMode::Bearer);
+        let _ = wire_opencode(env, &client_path, client_auth, options, &mut notes)?;
         println!(
             "  key: would create {} (0600) and wire it in; `lanemux key` prints it",
             client_key_path(env).display()
@@ -2599,7 +2595,8 @@ pub async fn run_init_with_compression(
     );
 
     let client_config = opencode_path(env);
-    let wired = wire_opencode(env, &client_config, options, &mut notes)?;
+    let client_auth = auth.unwrap_or(AuthMode::Bearer);
+    let wired = wire_opencode(env, &client_config, client_auth, options, &mut notes)?;
 
     let mut service_env = env.clone();
     service_env.config_path = config_path.clone();
@@ -2741,6 +2738,7 @@ fn prompt_yes(env: &SetupEnv) -> bool {
 fn wire_opencode(
     env: &SetupEnv,
     path: &Path,
+    auth: AuthMode,
     options: &InitOptions,
     notes: &mut Vec<String>,
 ) -> anyhow::Result<bool> {
@@ -2748,17 +2746,10 @@ fn wire_opencode(
         Ok(text) => text,
         Err(_) => return Ok(false),
     };
-    let block = lanemux_client_block();
-    let raw_models = lanemux_raw_client_models();
+    let block = lanemux_client_block_for(auth);
     let rendered = match patch_opencode_text(&text, &block) {
         Ok(Some(rendered)) => rendered,
-        Ok(None) => {
-            println!(
-                "\n  OpenCode already has the compressed Lanemux block; raw-prompt twins (printed, not written):"
-            );
-            println!("{}", serde_json::to_string_pretty(&raw_models)?);
-            return Ok(false);
-        }
+        Ok(None) => return Ok(false),
         Err(error) => {
             notes.push(format!(
                 "client config {}: {error}; not touched, paste this block manually:",
@@ -2766,17 +2757,11 @@ fn wire_opencode(
             ));
             println!("\n  proposed client block for {}", path.display());
             println!("{}", serde_json::to_string_pretty(&block)?);
-            println!("  raw-prompt twins (printed, not written):");
-            println!("{}", serde_json::to_string_pretty(&raw_models)?);
             return Ok(false);
         }
     };
     println!("\n  proposed client block for {}", path.display());
     println!("{}", serde_json::to_string_pretty(&block)?);
-    println!(
-        "  raw-prompt twins (printed, not written; add them under `models` if you want the picker to expose them):"
-    );
-    println!("{}", serde_json::to_string_pretty(&raw_models)?);
     println!("  diff:");
     print!("{}", jsonc_diff(&text, &rendered));
     if options.dry_run || options.print_config {

@@ -175,6 +175,7 @@ OpenCode cannot send headers for a custom provider, so the `-raw` model ids are 
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": { "baseURL": "http://127.0.0.1:8787/v1" },
       "models": {
+        "auto":     { "name": "Auto (compressed)" },
         "free":     { "name": "Free (compressed)" },
         "free-raw": { "name": "Free (raw prompt)" },
         "low":      { "name": "Low cost (compressed)" },
@@ -187,7 +188,7 @@ OpenCode cannot send headers for a custom provider, so the `-raw` model ids are 
 }
 ```
 
-No `env` and no headers: with `[server] auth = "none"` on loopback the gateway needs no credential, and OpenCode V2.4.5 ignores provider-level headers for a custom `openai-compatible` package anyway. `lanemux init` patches the compressed ids (`auto`, `free`, `low`, `best`) into an existing `opencode.jsonc` and prints the `-raw` twins for you to add; it never patches the raw aliases automatically. Because OpenCode cannot send a credential for a custom provider, `init` also writes `[server] auth = "none"`. That is loopback trust mode: it is refused unless the gateway binds a loopback address, requests with an `Origin` header get `403`, and any process running as your user can use the gateway without a key. A fresh install with no OpenCode stays on `bearer`.
+No `headers`: OpenCode V2.4.5 ignores provider-level headers for a custom `openai-compatible` package. With `[server] auth = "none"` on loopback the gateway also needs no credential, so there is no `env`; if the config uses `auth = "bearer"`, `init` keeps `"env": ["LANEMUX_KEY"]`. `lanemux init` writes all seven selectable ids into an existing `opencode.jsonc` and updates an old four-model block in place, with the same backup-and-diff behaviour. Because OpenCode cannot send a credential for a custom provider, `init` also writes `[server] auth = "none"`. That is loopback trust mode: it is refused unless the gateway binds a loopback address, requests with an `Origin` header get `403`, and any process running as your user can use the gateway without a key. A fresh install with no OpenCode stays on `bearer`.
 
 ## Routing, in one paragraph
 

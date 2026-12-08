@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `init` writes the `-raw` twins into the OpenCode client block, so
+  `opencode models` and `/model` actually offer `free-raw`, `low-raw` and
+  `best-raw` alongside the compressed ids. An existing four-model block is
+  upgraded in place, the patch stays comment-preserving, and `env` is written
+  only when `auth = "bearer"` (loopback trust mode needs no key).
 - Compression can be chosen per request. `X-Lanemux-Compression: inherit | off |
   caveman | terse | caveman+terse` overrides the global `[compression]` policy
   for one request; `off` sends the raw prompt even when the default is on, and
@@ -10,8 +15,7 @@
   provider-level headers are ignored: same routing, compression forced off,
   reported as `compression=off source=model-id`. The decision header always
   names the source that won (`source=global|header|model-id`) with before/after
-  numbers, and `init --compression` sets the install-time default. The OpenCode
-  block drops `env`/headers, writes the compressed ids and prints the raw twins.
+  numbers, and `init --compression` sets the install-time default.
 - Loopback trust mode (`[server] auth = "none"`) so OpenCode can use the
   gateway. OpenCode lists custom-provider models but never sends the bearer
   header, so `/model` offered four choices that all failed. When `init` finds
