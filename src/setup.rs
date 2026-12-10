@@ -10,6 +10,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -2150,6 +2151,275 @@ pub fn uninstall_service(env: &SetupEnv) -> anyhow::Result<Option<PathBuf>> {
     Ok(existed.then_some(path))
 }
 
+// ---- cli on PATH --------------------------------------------------------
+
+/// Ask the user's shell, not this process. The owner's bug was exactly this
+/// divergence: a login shell found `lanemux`, an interactive shell did not,
+/// because `.zshrc` replaced `PATH` instead of appending to it. Inspecting
+/// `std::env::var("PATH")` here would see the caller's PATH and call it fine.
+pub const SHELL_LOOKUP_COMMAND: &str = "printf '\\n%s\\n' \"$(command -v lanemux)\"";
+/// The interactive PATH. The delimiters keep rc-file chatter on stdout from
+/// being mistaken for the answer.
+pub const SHELL_PATH_COMMAND: &str = "printf '\\n%s\\n' \"$PATH\"";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliPathStatus {
+    pub shell: String,
+    pub login: Option<PathBuf>,
+    pub interactive: Option<PathBuf>,
+    /// True only when both probes actually ran. False means "unknown", never
+    /// "absent": init must not fail on a machine where it could not look.
+    pub probed: bool,
+}
+
+impl CliPathStatus {
+    /// The failure this milestone exists for: visible to a login shell only.
+    pub fn diverges(&self) -> bool {
+        self.probed && self.login.is_some() && self.interactive.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliPathOutcome {
+    /// An interactive shell already resolves the binary; nothing was written.
+    Reachable { path: PathBuf },
+    /// A symlink was created (or already pointed at the binary).
+    Linked { link: PathBuf, target: PathBuf },
+    /// `--dry-run` found a directory; nothing was written.
+    WouldLink { link: PathBuf, target: PathBuf },
+    /// No writable directory on the interactive PATH. The CLI stays
+    /// unreachable until the printed line is added by hand.
+    Unreachable { export_line: String },
+    /// The shell probes could not run, so reachability is unknown.
+    Unknown { reason: String },
+}
+
+fn shell_program(env: &SetupEnv) -> String {
+    let fallback = if cfg!(target_os = "macos") {
+        "/bin/zsh"
+    } else {
+        "/bin/sh"
+    };
+    // fish, nu, csh and friends cannot run the POSIX probe below. Their users
+    // still get an answer: ask a login shell this code can actually parse.
+    let posix = |shell: &str| {
+        Path::new(shell)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name.trim_start_matches('-'),
+                    "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "mksh"
+                )
+            })
+    };
+    match env.env_value("SHELL") {
+        Some(shell) if shell.contains('/') => {
+            if Path::new(shell).is_file() && posix(shell) {
+                shell.to_owned()
+            } else {
+                fallback.to_owned()
+            }
+        }
+        Some(shell) if posix(shell) => shell.to_owned(),
+        _ => fallback.to_owned(),
+    }
+}
+
+fn probe_shell(
+    env: &SetupEnv,
+    shell: &str,
+    flags: &str,
+    command: &str,
+) -> Result<CommandOutput, String> {
+    env.runner
+        .run(shell, &[flags.to_owned(), command.to_owned()], None)
+}
+
+fn parse_shell_path(output: &CommandOutput) -> Option<PathBuf> {
+    // rc files may print banners; the probe's own answer is the last non-empty
+    // line.
+    let line = output
+        .stdout
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| !line.is_empty())?;
+    let path = PathBuf::from(line);
+    path.is_absolute().then_some(path)
+}
+
+pub fn detect_cli_path(env: &SetupEnv) -> CliPathStatus {
+    let mut status = CliPathStatus {
+        shell: shell_program(env),
+        ..CliPathStatus::default()
+    };
+    if !env.commands_enabled {
+        return status;
+    }
+    let login = probe_shell(env, &status.shell, "-lc", SHELL_LOOKUP_COMMAND);
+    let interactive = probe_shell(env, &status.shell, "-ic", SHELL_LOOKUP_COMMAND);
+    if let (Ok(login), Ok(interactive)) = (login, interactive) {
+        status.probed = true;
+        status.login = parse_shell_path(&login);
+        status.interactive = parse_shell_path(&interactive);
+    }
+    status
+}
+
+fn interactive_path_dirs(env: &SetupEnv, shell: &str) -> Option<Vec<PathBuf>> {
+    let output = probe_shell(env, shell, "-ic", SHELL_PATH_COMMAND).ok()?;
+    let line = output
+        .stdout
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| !line.is_empty())?;
+    let dirs = line
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .collect::<Vec<_>>();
+    (!dirs.is_empty()).then_some(dirs)
+}
+
+fn preferred_cli_dirs(env: &SetupEnv) -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        env.home.join(".local/bin"),
+    ]
+}
+
+fn cli_candidates(env: &SetupEnv, path_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for preferred in preferred_cli_dirs(env) {
+        if path_dirs.contains(&preferred) && !candidates.contains(&preferred) {
+            candidates.push(preferred);
+        }
+    }
+    for dir in path_dirs {
+        if !candidates.contains(dir) {
+            candidates.push(dir.clone());
+        }
+    }
+    candidates
+}
+
+fn directory_is_writable(dir: &Path, probe_write: bool) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if !probe_write {
+        return !std::fs::metadata(dir)
+            .map(|metadata| metadata.permissions().readonly())
+            .unwrap_or(true);
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = format!(
+        ".lanemux-write-probe-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let path = dir.join(name);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&path);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn symlink_binary(dir: &Path, target: &Path) -> Result<PathBuf, String> {
+    let link = dir.join("lanemux");
+    if let Ok(metadata) = std::fs::symlink_metadata(&link) {
+        let already_ours = metadata.file_type().is_symlink()
+            && std::fs::read_link(&link)
+                .map(|existing| existing == target)
+                .unwrap_or(false);
+        if already_ours {
+            return Ok(link);
+        }
+        return Err(format!(
+            "{} already exists and is not a link to {}",
+            link.display(),
+            target.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, &link)
+            .map_err(|error| format!("{}: {error}", link.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::copy(target, &link).map_err(|error| format!("{}: {error}", link.display()))?;
+    }
+    Ok(link)
+}
+
+fn cli_export_line(env: &SetupEnv) -> String {
+    let directory = env.lanemux_bin.parent().unwrap_or_else(|| Path::new(""));
+    let shown = if directory == env.home {
+        "$HOME".to_owned()
+    } else if let Ok(relative) = directory.strip_prefix(&env.home) {
+        format!("$HOME/{}", relative.display())
+    } else {
+        directory.display().to_string()
+    };
+    format!("export PATH=\"{shown}:$PATH\"")
+}
+
+/// Leave the machine in a state where `lanemux` resolves in an interactive
+/// shell. A symlink into a directory that shell already searches is preferred:
+/// it is one reversible file, and no dotfile is ever rewritten.
+pub fn ensure_cli_on_path(env: &SetupEnv, dry_run: bool) -> CliPathOutcome {
+    let status = detect_cli_path(env);
+    if let Some(path) = status.interactive {
+        return CliPathOutcome::Reachable { path };
+    }
+    if !status.probed {
+        return CliPathOutcome::Unknown {
+            reason: format!("could not run {} -lc / -ic", status.shell),
+        };
+    }
+    let Some(path_dirs) = interactive_path_dirs(env, &status.shell) else {
+        return CliPathOutcome::Unreachable {
+            export_line: cli_export_line(env),
+        };
+    };
+    let target = if env.lanemux_bin.is_absolute() {
+        env.lanemux_bin.clone()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&env.lanemux_bin))
+            .unwrap_or_else(|_| env.lanemux_bin.clone())
+    };
+    for dir in cli_candidates(env, &path_dirs) {
+        if !directory_is_writable(&dir, !dry_run) {
+            continue;
+        }
+        if dry_run {
+            return CliPathOutcome::WouldLink {
+                link: dir.join("lanemux"),
+                target,
+            };
+        }
+        if let Ok(link) = symlink_binary(&dir, &target) {
+            return CliPathOutcome::Linked { link, target };
+        }
+    }
+    CliPathOutcome::Unreachable {
+        export_line: cli_export_line(env),
+    }
+}
+
 // ---- init ---------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
@@ -2178,6 +2448,8 @@ pub struct InitOutcome {
     pub smoked: Option<SmokeResult>,
     pub healthy: bool,
     pub notes: Vec<String>,
+    /// What init did (or could not do) about reaching the CLI from a shell.
+    pub cli: Option<CliPathOutcome>,
 }
 
 #[derive(Debug, Clone)]
@@ -2198,6 +2470,49 @@ pub async fn run_init_with_compression(
 ) -> anyhow::Result<InitOutcome> {
     let mut notes = Vec::new();
     println!("lanemux init");
+    // Before anything can fail: an install the user cannot invoke is not an
+    // install. `--print-config` promises to write nothing, so it is exempt.
+    let cli = if options.print_config {
+        None
+    } else {
+        Some(ensure_cli_on_path(env, options.dry_run))
+    };
+    let mut cli_ok = true;
+    if let Some(outcome) = &cli {
+        match outcome {
+            CliPathOutcome::Reachable { path } => {
+                println!("  ✓ cli on PATH: {}", path.display());
+            }
+            CliPathOutcome::Linked { link, target } => {
+                println!(
+                    "  ✓ cli on PATH: linked {} → {}",
+                    link.display(),
+                    target.display()
+                );
+            }
+            CliPathOutcome::WouldLink { link, target } => {
+                println!(
+                    "  · cli: would link {} → {}",
+                    link.display(),
+                    target.display()
+                );
+            }
+            CliPathOutcome::Unreachable { export_line } => {
+                println!(
+                    "  ✗ cli not on PATH: the CLI is not reachable from an interactive shell until you add:"
+                );
+                println!("      {export_line}");
+                notes.push(format!(
+                    "cli not on PATH; add {export_line} and run `lanemux init` again — \
+                     until then the CLI is not reachable"
+                ));
+                cli_ok = false;
+            }
+            CliPathOutcome::Unknown { reason } => {
+                println!("  · cli: could not check PATH reachability ({reason})");
+            }
+        }
+    }
     let config_path = options
         .config_path
         .clone()
@@ -2269,6 +2584,7 @@ pub async fn run_init_with_compression(
             smoked: None,
             healthy: false,
             notes,
+            cli: cli.clone(),
         });
     }
 
@@ -2349,6 +2665,7 @@ pub async fn run_init_with_compression(
             smoked: None,
             healthy: usable > 0,
             notes,
+            cli: cli.clone(),
         });
     }
 
@@ -2368,6 +2685,7 @@ pub async fn run_init_with_compression(
             smoked: None,
             healthy: false,
             notes,
+            cli: cli.clone(),
         });
     }
 
@@ -2493,6 +2811,7 @@ pub async fn run_init_with_compression(
             smoked,
             healthy: usable > 0,
             notes,
+            cli: cli.clone(),
         });
     }
 
@@ -2526,6 +2845,7 @@ pub async fn run_init_with_compression(
             smoked: None,
             healthy: false,
             notes,
+            cli: cli.clone(),
         });
     }
     let config = render_config_with_compression(
@@ -2579,6 +2899,7 @@ pub async fn run_init_with_compression(
             smoked: None,
             healthy: false,
             notes,
+            cli: cli.clone(),
         });
     }
 
@@ -2624,7 +2945,7 @@ pub async fn run_init_with_compression(
         None
     };
 
-    let healthy = usable > 0 && smoked.is_some();
+    let healthy = usable > 0 && smoked.is_some() && cli_ok;
     let compression = match compression_default {
         CompressionDefault::Inherit => "caveman",
         CompressionDefault::Off => "off (master switch)",
@@ -2650,9 +2971,13 @@ pub async fn run_init_with_compression(
         println!("  · {note}");
     }
     if !healthy {
-        match &smoke_error {
-            Some(error) => println!("  setup is not finished: {error}"),
-            None => println!("  setup is not finished: no provider answered a smoke request"),
+        if !cli_ok {
+            println!("  setup is not finished: the CLI is not on the interactive PATH (see above)");
+        } else {
+            match &smoke_error {
+                Some(error) => println!("  setup is not finished: {error}"),
+                None => println!("  setup is not finished: no provider answered a smoke request"),
+            }
         }
     }
 
@@ -2665,6 +2990,7 @@ pub async fn run_init_with_compression(
         smoked,
         healthy,
         notes,
+        cli,
     })
 }
 
@@ -3112,6 +3438,33 @@ pub struct DoctorReport {
 
 pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
     let mut report = DoctorReport::default();
+    // A CLI the user's shell cannot find is a broken installation even when
+    // the service is running, so this is the first line and it can fail the
+    // report on its own.
+    let cli = detect_cli_path(env);
+    let mut cli_ok = true;
+    match &cli.interactive {
+        Some(path) => report
+            .lines
+            .push(format!("cli on PATH: {}", path.display())),
+        None if cli.probed => {
+            cli_ok = false;
+            report
+                .lines
+                .push(format!("cli not on PATH (add {})", cli_export_line(env)));
+        }
+        None => report
+            .lines
+            .push(format!("cli unknown (could not run {} -ic)", cli.shell)),
+    }
+    if cli.diverges() {
+        if let Some(login) = &cli.login {
+            report.lines.push(format!(
+                "            login shell finds {}; the interactive shell does not",
+                login.display()
+            ));
+        }
+    }
     let config_path = resolve_config_for(env, None);
     report
         .lines
@@ -3282,7 +3635,7 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
         provider_ok = false;
         report.lines.push("  no providers configured".to_owned());
     }
-    report.healthy = provider_ok;
+    report.healthy = provider_ok && cli_ok;
 
     report.lines.push(String::new());
     report.lines.push("last rejection".to_owned());

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `init` now checks the shell the user actually types into, not the caller's
+  `PATH`: it runs `$SHELL -lc` and `$SHELL -ic 'command -v lanemux'`, and when
+  the CLI is invisible in an interactive shell it symlinks the installed
+  binary into the first writable directory on that PATH (`/opt/homebrew/bin`,
+  `/usr/local/bin`, `~/.local/bin`). No dotfile is ever edited. When no
+  directory is writable it prints the one `export PATH=…` line and exits
+  non-zero instead of claiming success. `doctor` reports
+  `cli on PATH: /opt/homebrew/bin/lanemux` or `cli not on PATH (add …)` and
+  names the login/interactive divergence when that is the cause.
 - `lanemux dashboard` now renders under a pty that reports a zero-size window
   (`script` and other automation harnesses do), and paints `not serving` on the
   first frame instead of waiting for a successful fetch. A zero window size
