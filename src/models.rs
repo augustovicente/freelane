@@ -233,16 +233,18 @@ fn render(response: &RouteResponse, limit: Option<usize>) -> String {
         ));
     }
 
-    out.push_str("\nEXCLUDED\n");
+    out.push_str(&format!("\nEXCLUDED ({})\n", response.excluded.len()));
     if response.excluded.is_empty() {
         out.push_str("  (nothing excluded)\n");
     }
-    for entry in &response.excluded {
-        let id = match &entry.model {
-            Some(model) => format!("{}/{}", entry.provider, model),
-            None => entry.provider.clone(),
-        };
-        out.push_str(&format!("  {:<44}  {}\n", id, entry.reason));
+    for group in group_exclusions(&response.excluded) {
+        out.push_str(&format!("\n  {} — {}\n", group.label, group.entries.len()));
+        for entry in &group.entries {
+            match &entry.detail {
+                Some(detail) => out.push_str(&format!("    {:<40}  {}\n", entry.id, detail)),
+                None => out.push_str(&format!("    {}\n", entry.id)),
+            }
+        }
     }
 
     out.push('\n');
@@ -263,6 +265,181 @@ fn render(response: &RouteResponse, limit: Option<usize>) -> String {
         );
     }
     out
+}
+
+struct ExclusionRow {
+    id: String,
+    detail: Option<String>,
+}
+
+struct ExclusionGroup {
+    label: String,
+    entries: Vec<ExclusionRow>,
+}
+
+/// Presentation-only grouping. Every exclusion lands in exactly one bucket,
+/// so the header total and the sum of the group counts are the same number by
+/// construction. Groups run in descending count (label breaks ties), rows in
+/// alphabetical id order, and nothing is dropped.
+fn group_exclusions(excluded: &[ExcludedView]) -> Vec<ExclusionGroup> {
+    let mut buckets: std::collections::BTreeMap<String, Vec<ExclusionRow>> =
+        std::collections::BTreeMap::new();
+    for entry in excluded {
+        let (label, detail) = classify(&entry.reason);
+        let id = match &entry.model {
+            Some(model) => format!("{}/{}", entry.provider, model),
+            None => entry.provider.clone(),
+        };
+        buckets
+            .entry(label)
+            .or_default()
+            .push(ExclusionRow { id, detail });
+    }
+
+    let mut groups = buckets
+        .into_iter()
+        .map(|(label, mut entries)| {
+            entries.sort_by(|left, right| left.id.cmp(&right.id));
+            ExclusionGroup { label, entries }
+        })
+        .collect::<Vec<_>>();
+    groups.sort_by(|left, right| {
+        right
+            .entries
+            .len()
+            .cmp(&left.entries.len())
+            .then(left.label.cmp(&right.label))
+    });
+    groups
+}
+
+/// Map the router's full reason string to a short presentation bucket and an
+/// optional per-row detail. The router's wording is unchanged; this is only
+/// how the text view groups it.
+fn classify(reason: &str) -> (String, Option<String>) {
+    if let Some((mode, detail)) = price_ceiling(reason) {
+        return (format!("over {mode} ceiling"), Some(detail));
+    }
+    if reason.starts_with("price unknown") {
+        return ("no price".to_owned(), None);
+    }
+    if reason.contains("missing required capability: tool calling") {
+        return ("missing tools".to_owned(), None);
+    }
+    if reason.contains("missing required capability: image input") {
+        return ("missing vision".to_owned(), None);
+    }
+    if reason.contains("missing required capability: json_schema") {
+        return ("missing json_schema".to_owned(), None);
+    }
+    if let Some(detail) = context_detail(reason) {
+        return ("context too small".to_owned(), Some(detail));
+    }
+    if reason.contains("output modality is not text") {
+        return ("audio modality".to_owned(), None);
+    }
+    if let Some(detail) = breaker_detail(reason) {
+        return ("breaker open".to_owned(), detail);
+    }
+    if let Some(detail) = quota_detail(reason) {
+        return ("quota exhausted".to_owned(), Some(detail));
+    }
+    if let Some(detail) = quality_floor(reason) {
+        return ("below quality floor".to_owned(), Some(detail));
+    }
+    if reason.contains("unknown_quality = strict") {
+        return ("unknown quality".to_owned(), None);
+    }
+    if let Some(detail) = budget_detail(reason) {
+        return ("budget exhausted".to_owned(), Some(detail));
+    }
+    if let Some(detail) = request_cost_cap(reason) {
+        return ("over request cost cap".to_owned(), Some(detail));
+    }
+    if reason.contains("numeric heuristic excludes search-tuned model") {
+        return ("numeric heuristic".to_owned(), None);
+    }
+    if reason.contains("on-device is the last resort") {
+        return ("on-device last resort".to_owned(), None);
+    }
+    if reason.contains("meta-router is not a model") {
+        return ("meta-router".to_owned(), None);
+    }
+    if let Some(detail) = reason.strip_prefix("admission failed: ") {
+        return ("admission failed".to_owned(), Some(detail.to_owned()));
+    }
+    (reason.to_owned(), None)
+}
+
+fn price_ceiling(reason: &str) -> Option<(String, String)> {
+    let rest = reason.strip_prefix("price $")?;
+    let (input, rest) = rest.split_once("/Mtok input, $")?;
+    let (output, rest) = rest.split_once("/Mtok output exceeds mode `")?;
+    let (mode, _) = rest.split_once("` ceiling ")?;
+    Some((mode.to_owned(), format!("${input}/${output} per Mtok")))
+}
+
+fn context_detail(reason: &str) -> Option<String> {
+    if let Some(required) = reason.strip_prefix("context length unknown, required at least ") {
+        return Some(format!("unknown < {required}"));
+    }
+    let rest = reason.strip_prefix("context ")?;
+    let (context, rest) = rest.split_once(" < ")?;
+    if let Some(minimum) = rest.strip_prefix("class minimum ") {
+        return Some(format!("{context} < {minimum}"));
+    }
+    if let Some(required) = rest.strip_prefix("required ") {
+        let required = required.split_whitespace().next().unwrap_or(required);
+        return Some(format!("{context} < {required} required"));
+    }
+    None
+}
+
+fn breaker_detail(reason: &str) -> Option<Option<String>> {
+    let rest = reason.strip_prefix("breaker open")?.trim();
+    let rest = rest.strip_prefix("until ").unwrap_or(rest);
+    if rest.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(rest.to_owned()))
+    }
+}
+
+fn quota_detail(reason: &str) -> Option<String> {
+    for kind in ["monthly", "rpd", "rpm"] {
+        let prefix = format!("{kind} quota exhausted");
+        let Some(rest) = reason.strip_prefix(&prefix) else {
+            continue;
+        };
+        let rest = rest.trim();
+        let rest = rest.strip_prefix("until ").unwrap_or(rest);
+        let rest = rest
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+            .unwrap_or(rest);
+        return Some(format!("{kind} {rest}").trim_end().to_owned());
+    }
+    None
+}
+
+fn quality_floor(reason: &str) -> Option<String> {
+    let rest = reason.strip_prefix("quality ")?;
+    let (quality, rest) = rest.split_once(" below mode `")?;
+    let (mode, floor) = rest.split_once("` floor ")?;
+    Some(format!("{quality} < {floor} ({mode})"))
+}
+
+fn budget_detail(reason: &str) -> Option<String> {
+    let rest = reason.strip_prefix("mode `")?;
+    let (mode, rest) = rest.split_once("` budget exhausted: ")?;
+    Some(format!("{mode}: {rest}"))
+}
+
+fn request_cost_cap(reason: &str) -> Option<String> {
+    let rest = reason.strip_prefix("worst-case request cost $")?;
+    let (worst, rest) = rest.split_once(" exceeds mode `")?;
+    let (mode, cap) = rest.split_once("` max_request_cost $")?;
+    Some(format!("${worst} > ${cap} ({mode})"))
 }
 
 /// `low-smart` -> `smart`, `auto-raw` -> none, a mode literally named
@@ -324,8 +501,144 @@ mod tests {
             excluded: vec![ExcludedView {
                 provider: "openrouter".to_owned(),
                 model: Some("amazon/nova-lite-v1".to_owned()),
-                reason: "price $0.0600/Mtok input exceeds mode `low` ceiling".to_owned(),
+                reason: "price $0.0600/Mtok input, $0.2400/Mtok output exceeds mode `low` \
+                         ceiling $0.0500/$0.1000"
+                    .to_owned(),
             }],
+        }
+    }
+
+    fn excluded(provider: &str, model: &str, reason: &str) -> ExcludedView {
+        ExcludedView {
+            provider: provider.to_owned(),
+            model: Some(model.to_owned()),
+            reason: reason.to_owned(),
+        }
+    }
+
+    fn group_headers(text: &str) -> Vec<(String, usize)> {
+        text.lines()
+            .filter_map(|line| {
+                let line = line.strip_prefix("  ")?;
+                if line.starts_with(' ') {
+                    return None;
+                }
+                let (label, count) = line.rsplit_once(" — ")?;
+                Some((label.to_owned(), count.parse().ok()?))
+            })
+            .collect()
+    }
+
+    fn rows_after_group<'a>(text: &'a str, label: &str) -> Vec<&'a str> {
+        let marker = format!("  {label} — ");
+        let mut lines = text.lines().skip_while(|line| !line.starts_with(&marker));
+        let _ = lines.next();
+        lines
+            .take_while(|line| line.starts_with("    "))
+            .map(|line| line.split_whitespace().next().unwrap_or(""))
+            .collect()
+    }
+
+    #[test]
+    fn exclusions_are_grouped_by_count_with_alphabetical_rows() {
+        let mut response = response();
+        response.excluded = vec![
+            excluded(
+                "openrouter",
+                "b-model",
+                "price $0.0600/Mtok input, $0.2400/Mtok output exceeds mode `free` ceiling $0.0000/$0.0000",
+            ),
+            excluded(
+                "opencode",
+                "c-model",
+                "price $2.0000/Mtok input, $6.0000/Mtok output exceeds mode `free` ceiling $0.0000/$0.0000",
+            ),
+            excluded(
+                "openrouter",
+                "a-model",
+                "price $0.1000/Mtok input, $0.4000/Mtok output exceeds mode `free` ceiling $0.0000/$0.0000",
+            ),
+            excluded(
+                "copilot",
+                "unpriced",
+                "price unknown; mode `free` has a finite max_request_cost",
+            ),
+            excluded(
+                "copilot",
+                "z-no-tools",
+                "missing required capability: tool calling",
+            ),
+            excluded(
+                "openrouter",
+                "a-no-tools",
+                "missing required capability: tool calling",
+            ),
+            excluded("acme", "tiny", "context 16384 < class minimum 65536"),
+            excluded("acme", "audio", "output modality is not text"),
+            excluded(
+                "copilot",
+                "flaky",
+                "breaker open until 2026-12-10T20:00:00Z (429 opened a 41s cooldown)",
+            ),
+            excluded(
+                "opencode",
+                "spent",
+                "monthly quota exhausted until 2027-01-01T00:00:00Z (learned from upstream)",
+            ),
+        ];
+
+        let text = render(&response, None);
+        assert!(text.contains("EXCLUDED (10)"), "{text}");
+
+        let headers = group_headers(&text);
+        assert_eq!(
+            headers,
+            vec![
+                ("over free ceiling".to_owned(), 3),
+                ("missing tools".to_owned(), 2),
+                ("audio modality".to_owned(), 1),
+                ("breaker open".to_owned(), 1),
+                ("context too small".to_owned(), 1),
+                ("no price".to_owned(), 1),
+                ("quota exhausted".to_owned(), 1),
+            ],
+            "{text}"
+        );
+        assert_eq!(
+            headers.iter().map(|(_, count)| count).sum::<usize>(),
+            response.excluded.len()
+        );
+
+        // Groups descending, and alphabetical inside a group.
+        assert_eq!(
+            rows_after_group(&text, "over free ceiling"),
+            vec![
+                "opencode/c-model",
+                "openrouter/a-model",
+                "openrouter/b-model"
+            ]
+        );
+        assert_eq!(
+            rows_after_group(&text, "missing tools"),
+            vec!["copilot/z-no-tools", "openrouter/a-no-tools"]
+        );
+        assert!(text.contains("$0.0600/$0.2400 per Mtok"), "{text}");
+        assert!(text.contains("16384 < 65536"), "{text}");
+
+        // Every row is printed exactly once; nothing is truncated.
+        for id in [
+            "openrouter/b-model",
+            "opencode/c-model",
+            "openrouter/a-model",
+            "copilot/unpriced",
+            "copilot/z-no-tools",
+            "openrouter/a-no-tools",
+            "acme/tiny",
+            "acme/audio",
+            "copilot/flaky",
+            "opencode/spent",
+        ] {
+            assert_eq!(text.matches(id).count(), 1, "{id} in {text}");
         }
     }
 

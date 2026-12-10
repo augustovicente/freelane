@@ -66,9 +66,9 @@ treat metered models normally, and `free` still never selects a priced model.
 copilot: metered (51/200 this month)
 ```
 
-`lanemux models` keeps the metered candidate in the ranked list and marks it
-with one `metered` token in the state/why output, so a lower-ranked row that
-still has a finite allowance is visible.
+`lanemux models` keeps metered candidates in the score-ranked list and marks
+each with one `metered` token in the `why` output, so a row that has a finite
+allowance is visible even when it is not the endpoint `free` selects.
 
 ### Compression
 
@@ -307,13 +307,14 @@ applied.
 
 `lanemux models` asks for the same breakdown before dispatch. It reads
 `GET /_system/route?model=auto`, which runs the eligibility filter, the
-degradation ladder and the sort for a request with no body, then stops: no
+degradation ladder and the scorer for a request with no body, then stops: no
 upstream call, no quota or spend row, no breaker update, no sticky entry. The
-reply lists every candidate ranked 1..N with `score`, `terms` and `why`, and
-every exclusion with the router's own reason — the complete set, never a
-sample. Proven candidates sort above unproven ones before the score is
-compared, so a lower score can legitimately outrank a higher one; the `why`
-line says which side of that line each candidate is on.
+reply lists every candidate ranked 1..N by descending score, with `score`,
+`terms` and `why`, and every exclusion grouped by reason with a count in the
+text view — the complete set, never a sample. The router's selection still
+prefers proven endpoints before comparing scores; that preference is why the
+chosen endpoint and the top-scoring endpoint can differ, and rank is explicitly
+the score-order position, not a claim about the selection order.
 
 ## 3b. Response normalisation
 

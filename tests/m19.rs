@@ -146,6 +146,36 @@ fn catalog() -> Catalog {
     }
 }
 
+/// The exact shape of the real catalog that produced the rank-8 report: a
+/// proven Copilot search model with a low score, and a higher-scoring unproven
+/// OpenCode model. Selection puts proven first; the preview must still be
+/// globally descending by score.
+fn reported_catalog() -> Catalog {
+    let free = Some(price(0.0, 0.0));
+    let mut endpoints = vec![
+        endpoint(
+            "copilot",
+            upstream_model("gpt-4.1", 128_000, free, true, true),
+        ),
+        endpoint(
+            "copilot",
+            upstream_model("copilot-search-a", 128_000, free, true, true),
+        ),
+        endpoint(
+            "opencode",
+            upstream_model("deepseek-v4.1-flash-free", 128_000, free, true, true),
+        ),
+    ];
+    endpoints[0].provider_index = 0;
+    endpoints[1].provider_index = 0;
+    endpoints[2].provider_index = 1;
+    endpoints[2].admission = AdmissionStatus::Unproven("not probed yet".to_owned());
+    Catalog {
+        endpoints,
+        providers: vec![provider("copilot", true, 2), provider("opencode", true, 1)],
+    }
+}
+
 fn modes() -> Vec<Mode> {
     let cheap = Mode {
         id: "cheap".to_owned(),
@@ -242,6 +272,60 @@ fn the_ranked_first_candidate_is_the_router_choice() {
         assert!(top.why.iter().any(|phrase| phrase.starts_with("quality ")));
         assert!(top.why.iter().any(|phrase| phrase.starts_with("health ")));
     }
+}
+
+/// 1b. Rank is the true position in a globally descending score order, over
+/// the real catalog shape that produced the rank-8 report. Provenance still
+/// drives selection; it no longer reorders the reported list.
+#[test]
+fn the_reported_rank_8_case_is_now_globally_descending() {
+    let catalog = reported_catalog();
+    let router = router();
+    let preview = router
+        .route_preview("auto", &catalog, &OpenState)
+        .expect("preview");
+
+    let scores = preview
+        .candidates
+        .iter()
+        .map(|candidate| candidate.score)
+        .collect::<Vec<_>>();
+    let mut descending = scores.clone();
+    descending.sort_by(|left, right| right.total_cmp(left));
+    assert_eq!(scores, descending, "scores are not globally descending");
+
+    for (index, candidate) in preview.candidates.iter().enumerate() {
+        assert_eq!(candidate.rank, index + 1, "rank gap at {index}");
+    }
+
+    // The exact inversion from the report: the proven search model (0.583)
+    // must sit below the unproven model (0.690), not above it.
+    let position = |model: &str| {
+        preview
+            .candidates
+            .iter()
+            .position(|candidate| candidate.model == model)
+            .unwrap_or_else(|| panic!("{model} missing"))
+    };
+    let search = position("copilot-search-a");
+    let deepseek = position("deepseek-v4.1-flash-free");
+    assert!(deepseek < search, "{:?}", preview.candidates);
+    assert!(
+        preview.candidates[deepseek].score > preview.candidates[search].score,
+        "lower score still ranked above a higher one"
+    );
+    assert!(preview.candidates[search].score < 0.60);
+    assert!(preview.candidates[deepseek].score > 0.65);
+
+    // The top is still the endpoint the router actually chooses.
+    let request = router
+        .request("auto", None, &json!({}))
+        .expect("route request");
+    let decision = router
+        .choose_with(&request, &catalog, &OpenState)
+        .expect("decision");
+    assert_eq!(preview.candidates[0].provider, decision.provider_id);
+    assert_eq!(preview.candidates[0].model, decision.model_id);
 }
 
 /// 2. One target per documented exclusion reason, with the router's wording.
@@ -548,6 +632,69 @@ async fn provider_and_limit_filters_only_remove_rows() {
     assert!(text.contains("EXCLUDED"), "{text}");
 }
 
+/// The grouping is presentation-only, but its arithmetic has to be exact:
+/// the header total, the group counts and the printed rows are one number.
+#[tokio::test]
+async fn grouped_exclusions_add_up_and_are_ordered() {
+    let gateway = Gateway::start("m19-grouped").await;
+    let body = gateway.route("auto").await;
+    let excluded = body["excluded"].as_array().expect("excluded").len();
+
+    let output = run_cli(&gateway.config, &[], |_| {}).await;
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains(&format!("EXCLUDED ({excluded})")), "{text}");
+
+    let groups = group_headers(&text);
+    assert!(!groups.is_empty(), "{text}");
+    assert_eq!(
+        groups.iter().map(|(_, count)| count).sum::<usize>(),
+        excluded,
+        "group counts do not sum to the header total\n{text}"
+    );
+    assert!(
+        groups.windows(2).all(|pair| pair[0].1 >= pair[1].1),
+        "groups are not in descending count: {groups:?}\n{text}"
+    );
+
+    let rows = text.lines().filter(|line| line.starts_with("    ")).count();
+    assert_eq!(
+        rows, excluded,
+        "row count disagrees with the header\n{text}"
+    );
+
+    for (label, count) in &groups {
+        let ids = rows_after_group(&text, label);
+        assert_eq!(ids.len(), *count, "{label}\n{text}");
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted, "{label} rows are not alphabetical\n{text}");
+    }
+}
+
+fn group_headers(text: &str) -> Vec<(String, usize)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("  ")?;
+            if line.starts_with(' ') {
+                return None;
+            }
+            let (label, count) = line.rsplit_once(" — ")?;
+            Some((label.to_owned(), count.parse().ok()?))
+        })
+        .collect()
+}
+
+fn rows_after_group<'a>(text: &'a str, label: &str) -> Vec<&'a str> {
+    let marker = format!("  {label} — ");
+    let mut lines = text.lines().skip_while(|line| !line.starts_with(&marker));
+    let _ = lines.next();
+    lines
+        .take_while(|line| line.starts_with("    "))
+        .map(|line| line.split_whitespace().next().unwrap_or(""))
+        .collect()
+}
+
 fn count(count: usize, noun: &str) -> String {
     if count == 1 {
         format!("{count} {noun}")
@@ -750,9 +897,10 @@ fn class_ids_are_honoured() {
     assert_eq!(smart.model, "free-smart");
 }
 
-/// A metered candidate keeps its place in the list but carries the one-token
-/// `metered` marker, and `free` ranks it below every unmetered zero-price
-/// model even when its quality is much higher.
+/// A metered candidate keeps its score position — the M19b list is globally
+/// descending — and carries the one-token `metered` marker. The actual `free`
+/// decision still prefers the unmetered model, so the marker is the piece that
+/// explains why rank 1 is not the chosen endpoint in this case.
 #[test]
 fn a_metered_candidate_is_listed_with_the_metered_marker() {
     let free = Some(price(0.0, 0.0));
@@ -773,15 +921,16 @@ fn a_metered_candidate_is_listed_with_the_metered_marker() {
             provider("openrouter", true, 1),
         ],
     };
+    let router = router();
 
-    let preview = router()
+    let preview = router
         .route_preview("free", &catalog, &OpenState)
         .expect("free preview");
     assert_eq!(
         candidate_ids(&preview),
         vec![
-            ("openrouter".to_owned(), "gemma-7b".to_owned()),
             ("copilot".to_owned(), "gpt-4.1".to_owned()),
+            ("openrouter".to_owned(), "gemma-7b".to_owned()),
         ]
     );
     let metered = preview
@@ -799,4 +948,13 @@ fn a_metered_candidate_is_listed_with_the_metered_marker() {
         !unmetered.why.contains(&"metered".to_owned()),
         "{unmetered:?}"
     );
+
+    let request = router
+        .request("free", None, &json!({}))
+        .expect("free request");
+    let decision = router
+        .choose_with(&request, &catalog, &OpenState)
+        .expect("free decision");
+    assert_eq!(decision.provider_id, "openrouter");
+    assert_eq!(decision.model_id, "gemma-7b");
 }

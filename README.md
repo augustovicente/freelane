@@ -236,23 +236,50 @@ auto  →  mode free  ·  42 candidates  ·  644 excluded
    1  copilot/gpt-4.1                           copilot     0.867  quality 0.94 · health 1.00 · scarcity 0.60 · proven
    2  copilot/gpt-4o                            copilot     0.856  quality 0.92 · health 1.00 · scarcity 0.60 · proven
    …
+   8  opencode/deepseek-v4.1-flash-free         opencode    0.690  quality 0.84 · health 1.00 · scarcity 0.80 · unproven 0.85
+   9  opencode-go/deepseek-v4.1-flash-free      opencode-go  0.690  quality 0.84 · health 1.00 · scarcity 0.80 · unproven 0.85
+   …
+  20  copilot/copilot-search-a                  copilot     0.583  quality 0.52 · health 1.00 · scarcity 0.60 · role 0.92 · proven
 
-EXCLUDED
-  opencode/claude-sonnet-5                      price $2.0000/Mtok input, $10.0000/Mtok output exceeds mode `free` ceiling $0.0000/$0.0000
-  copilot/gpt-4o-mini                           context 32768 < class minimum 65536
-  …
+EXCLUDED (644)
+
+  over free ceiling — 508
+    opencode-go/claude-opus-5                 $5.0000/$25.0000 per Mtok
+    opencode-go/deepseek-v4.1-flash           $0.1200/$0.4800 per Mtok
+    …
+
+  missing tools — 66
+    copilot/copilot-search-b
+    opencode-go/gpt-transcribe
+    …
+
+  audio modality — 50
+  context too small — 13
+  admission failed — 7
 
 SCORE is the mode's objective score, not a quality number: it weighs the mode's primary term, health and any scarcity or confidence penalty.
 Candidates plus exclusions are the complete set the router considered; nothing is capped or sampled.
 ```
 
-Every candidate is ranked and every exclusion is listed with one reason, in
-the router's own words; nothing is truncated by default. `--limit N` is the
-explicit opt-in for a shorter list. `--provider acme` restricts both sections
-to one provider, and `--json` prints the endpoint shape unchanged: `{ model,
-mode, candidates: [{ rank, provider, model, score, terms, why }], excluded: [{
-provider, model, reason }] }`. A `-raw` id (for example `auto-raw`) notes that
-compression is off for the request while the candidate set is identical.
+Every candidate is ranked 1..N strictly by descending score, with the router's
+deterministic tie-breaks (cheaper, more headroom, fewer switches, then id); a
+lower score can never appear above a higher one. Selection still applies its
+provenance and `free`/metered preferences, so the chosen endpoint can be a row
+other than 1; the `why` column carries `proven`/`unproven` and `metered` so
+that difference is explainable. In the golden table, where every endpoint is
+proven and unmetered, rank 1 is the chosen endpoint.
+
+Every exclusion is kept. The text view groups them by reason, largest group
+first, with counts in the header and alphabetical rows inside each group; each
+row carries the detail behind its reason where there is one (price pair,
+context gap, breaker or quota window). The group counts always sum to the
+`EXCLUDED (N)` total, and nothing is truncated by default. `--limit N` is the
+explicit opt-in for a shorter candidate list; exclusions are never limited. `--provider acme`
+restricts both sections, and `--json` prints the endpoint shape unchanged: `{
+model, mode, candidates: [{ rank, provider, model, score, terms, why }],
+excluded: [{ provider, model, reason }] }`. A `-raw` id (for example
+`auto-raw`) notes that compression is off for the request while the candidate
+set is identical.
 
 The endpoint is a dry run. It reuses the router's eligibility filter,
 degradation ladder and sort for a request with no body, then stops before

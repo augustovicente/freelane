@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `lanemux models` ranks every candidate by descending score, so a lower-scored
+  model can no longer appear above a higher-scored one. Provenance still drives
+  the real routing selection; `rank` is now the true position in the reported
+  score order, with the router's deterministic tie-breaks (cheaper, more
+  headroom, fewer switches, then id). The text view also groups exclusions by
+  reason — largest group first, alphabetical rows, a count in the
+  `EXCLUDED (N)` header and one in each group — instead of printing one flat
+  wall. Counts always sum to the total and nothing is dropped; `--json` keeps
+  the endpoint shape.
 - `free` mode no longer drains a provider's finite allowance. A provider can
   now declare `metered = true`: zero price per token, but a bounded pool.
   Only the `copilot` preset sets it. `free` prefers any unmetered zero-price
