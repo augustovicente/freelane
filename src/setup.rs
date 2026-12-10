@@ -1118,6 +1118,252 @@ fn escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// The fields an existing config's provider blocks are missing from their
+/// presets, and the config text with those assignments inserted.
+#[derive(Debug, Clone)]
+pub struct PresetPatch {
+    pub text: String,
+    pub additions: Vec<(String, crate::presets::PresetAddition)>,
+}
+
+/// Add the preset fields a provider block does not state, without
+/// re-serializing the file. Lines are inserted at the end of the existing
+/// `[providers.<id>]` table, so comments, ordering and unrelated tables are
+/// untouched. Returns `None` when every block is already current.
+pub fn patch_preset_fields(text: &str) -> Result<Option<PresetPatch>, String> {
+    let document: toml::Value =
+        toml::from_str(text).map_err(|error| format!("not valid TOML: {error}"))?;
+    let Some(providers) = document.get("providers").and_then(toml::Value::as_table) else {
+        return Ok(None);
+    };
+
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
+    let trailing_newline = text.ends_with('\n');
+    let mut edits = Vec::new();
+    let mut additions = Vec::new();
+
+    for (id, block) in providers {
+        let Some(table) = block.as_table() else {
+            continue;
+        };
+        let preset = table
+            .get("preset")
+            .and_then(toml::Value::as_str)
+            .and_then(crate::presets::get)
+            .or_else(|| crate::presets::get(id));
+        let Some(preset) = preset else {
+            continue;
+        };
+
+        let mut stated = crate::presets::StatedFields::default();
+        if table.contains_key("base_url") {
+            stated.insert("base_url");
+        }
+        if table.contains_key("auth") || table.contains_key("key") {
+            stated.insert("auth");
+        }
+        if table.contains_key("free") {
+            stated.insert("free");
+        }
+        if table.contains_key("limits") {
+            stated.insert("limits");
+        }
+        if table.contains_key("pricing") {
+            stated.insert("pricing");
+        }
+        if table.contains_key("metered") {
+            stated.insert("metered");
+        }
+
+        let missing = crate::presets::additions(preset, &stated);
+        if missing.is_empty() {
+            continue;
+        }
+        let Some(header) = provider_header_index(&lines, id) else {
+            continue;
+        };
+        let end = provider_block_end(&lines, header);
+        let insert_at = insertion_index(&lines, header, end);
+        let assignments = missing
+            .iter()
+            .map(crate::presets::PresetAddition::assignment)
+            .collect::<Vec<_>>();
+        additions.extend(missing.into_iter().map(|addition| (id.clone(), addition)));
+        edits.push((insert_at, assignments));
+    }
+
+    if edits.is_empty() {
+        return Ok(None);
+    }
+
+    // Apply from the bottom so earlier line numbers stay valid.
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+    for (index, assignments) in edits {
+        lines.splice(index..index, assignments);
+    }
+
+    let mut output = lines.join(newline);
+    if trailing_newline {
+        output.push_str(newline);
+    }
+
+    // The patch must remain valid TOML and must actually contain every field.
+    let patched: toml::Value =
+        toml::from_str(&output).map_err(|error| format!("patched config is invalid: {error}"))?;
+    let patched_providers = patched.get("providers").and_then(toml::Value::as_table);
+    for (id, addition) in &additions {
+        let present = patched_providers
+            .and_then(|providers| providers.get(id))
+            .and_then(toml::Value::as_table)
+            .is_some_and(|table| table.contains_key(addition.field));
+        if !present {
+            return Err(format!(
+                "could not add {} to provider `{id}` without moving it",
+                addition.field
+            ));
+        }
+    }
+
+    Ok(Some(PresetPatch {
+        text: output,
+        additions,
+    }))
+}
+
+fn provider_header_index(lines: &[String], id: &str) -> Option<usize> {
+    let mut found = None;
+    for (index, line) in lines.iter().enumerate() {
+        if provider_table_id(line).as_deref() == Some(id) {
+            if found.is_some() {
+                // The same header text appears twice; do not guess which table
+                // the patch belongs to.
+                return None;
+            }
+            found = Some(index);
+        }
+    }
+    found
+}
+
+fn provider_table_id(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let body = trimmed.strip_prefix('[')?;
+    if body.starts_with('[') {
+        return None;
+    }
+    let close = body.find(']')?;
+    let rest = body[close + 1..].trim();
+    if !rest.is_empty() && !rest.starts_with('#') {
+        return None;
+    }
+    let inner = &body[..close];
+    let mut parts = inner.split('.');
+    if parts.next()? != "providers" {
+        return None;
+    }
+    let id = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(id.trim().trim_matches('"').trim_matches('\'').to_owned())
+}
+
+fn provider_block_end(lines: &[String], header: usize) -> usize {
+    for (index, line) in lines.iter().enumerate().skip(header + 1) {
+        if is_table_header(line) {
+            return index;
+        }
+    }
+    lines.len()
+}
+
+fn is_table_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return false;
+    }
+    let Some(close) = trimmed.rfind(']') else {
+        return false;
+    };
+    let rest = trimmed[close + 1..].trim();
+    rest.is_empty() || rest.starts_with('#')
+}
+
+/// Insert after the last key/value line, leaving trailing blank lines and
+/// comments where they were (comments usually introduce the next table).
+fn insertion_index(lines: &[String], header: usize, end: usize) -> usize {
+    let mut index = end;
+    while index > header + 1 {
+        let trimmed = lines[index - 1].trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            index -= 1;
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+fn backup_config(path: &Path) -> anyhow::Result<PathBuf> {
+    let backup = backup_path(path);
+    std::fs::copy(path, &backup)
+        .map_err(|error| anyhow::anyhow!("failed to back up {}: {error}", path.display()))?;
+    Ok(backup)
+}
+
+/// True when `existing` already carries everything `rendered` would write.
+/// Extra user fields, comments and field order do not matter. Inside a
+/// provider block an explicit value wins for every preset-defined field, so
+/// `metered = false` is not "drift" just because the preset says true.
+fn config_reconciled(existing: &toml::Value, rendered: &toml::Value) -> bool {
+    let (Some(existing), Some(rendered)) = (existing.as_table(), rendered.as_table()) else {
+        return existing == rendered;
+    };
+    rendered.iter().all(|(key, value)| {
+        let Some(current) = existing.get(key) else {
+            return false;
+        };
+        if key == "providers" {
+            providers_reconciled(current, value)
+        } else {
+            current == value
+        }
+    })
+}
+
+fn providers_reconciled(existing: &toml::Value, rendered: &toml::Value) -> bool {
+    let (Some(existing), Some(rendered)) = (existing.as_table(), rendered.as_table()) else {
+        return existing == rendered;
+    };
+    rendered.iter().all(|(id, block)| {
+        let Some(current) = existing.get(id).and_then(toml::Value::as_table) else {
+            return false;
+        };
+        let Some(block) = block.as_table() else {
+            return false;
+        };
+        let delegates_to_preset = current.contains_key("preset");
+        block.iter().all(|(field, value)| match current.get(field) {
+            Some(explicit) => is_preset_field(field) || explicit == value,
+            None => delegates_to_preset && is_preset_field(field),
+        })
+    })
+}
+
+fn is_preset_field(field: &str) -> bool {
+    matches!(
+        field,
+        "base_url" | "key" | "auth" | "free" | "limits" | "pricing" | "metered"
+    )
+}
+
 fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2463,6 +2709,9 @@ pub struct InitOutcome {
     pub smoked: Option<SmokeResult>,
     pub healthy: bool,
     pub notes: Vec<String>,
+    /// Exact `provider <id>: added <field> = <value> (preset)` lines, also
+    /// printed, so a test can assert what an upgrade made visible.
+    pub preset_additions: Vec<String>,
     /// What init did (or could not do) about reaching the CLI from a shell.
     pub cli: Option<CliPathOutcome>,
 }
@@ -2536,6 +2785,19 @@ pub async fn run_init_with_compression(
     // `true` is preserved so a re-run without the flag never silently disables
     // a deliberate opt-in; a `false` can never become `true` without the flag.
     let existing_config = std::fs::read_to_string(&config_path).ok();
+    // Preset fields the file predates. Computed once, before detection can
+    // change anything, and applied as a plain additive patch so comments and
+    // user overrides survive.
+    let preset_patch =
+        existing_config
+            .as_deref()
+            .and_then(|text| match patch_preset_fields(text) {
+                Ok(patch) => patch,
+                Err(error) => {
+                    notes.push(format!("preset reconciliation skipped: {error}"));
+                    None
+                }
+            });
     let copilot_direct = options.copilot_direct
         || existing_config
             .as_deref()
@@ -2599,6 +2861,7 @@ pub async fn run_init_with_compression(
             smoked: None,
             healthy: false,
             notes,
+            preset_additions: Vec::new(),
             cli: cli.clone(),
         });
     }
@@ -2680,6 +2943,7 @@ pub async fn run_init_with_compression(
             smoked: None,
             healthy: usable > 0,
             notes,
+            preset_additions: Vec::new(),
             cli: cli.clone(),
         });
     }
@@ -2700,6 +2964,7 @@ pub async fn run_init_with_compression(
             smoked: None,
             healthy: false,
             notes,
+            preset_additions: Vec::new(),
             cli: cli.clone(),
         });
     }
@@ -2811,6 +3076,22 @@ pub async fn run_init_with_compression(
         } else {
             None
         };
+        let preset_additions = preset_patch
+            .as_ref()
+            .map(|patch| {
+                patch
+                    .additions
+                    .iter()
+                    .map(|(id, addition)| addition.log_line(id))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !preset_additions.is_empty() {
+            println!("\n  preset reconciliation (would add):");
+            for line in &preset_additions {
+                println!("  {line}");
+            }
+        }
         println!("  dry run: nothing written");
         return Ok(InitOutcome {
             verified,
@@ -2826,6 +3107,7 @@ pub async fn run_init_with_compression(
             smoked,
             healthy: usable > 0,
             notes,
+            preset_additions,
             cli: cli.clone(),
         });
     }
@@ -2860,6 +3142,7 @@ pub async fn run_init_with_compression(
             smoked: None,
             healthy: false,
             notes,
+            preset_additions: Vec::new(),
             cli: cli.clone(),
         });
     }
@@ -2871,10 +3154,57 @@ pub async fn run_init_with_compression(
         compression_default,
     );
 
+    let rendered_value: toml::Value = toml::from_str(&config)?;
+    let mut preset_additions = Vec::new();
+    let mut preset_applied = false;
+    if let Some(patch) = &preset_patch {
+        preset_additions = patch
+            .additions
+            .iter()
+            .map(|(id, addition)| addition.log_line(id))
+            .collect();
+        let patched_value: toml::Value = toml::from_str(&patch.text)?;
+        if config_reconciled(&patched_value, &rendered_value) {
+            // The additions are the only difference. Keep the user's text,
+            // comments and ordering, and back the file up first.
+            println!("\n  preset reconciliation ({}):", config_path.display());
+            for line in &preset_additions {
+                println!("  {line}");
+            }
+            let backup = backup_config(&config_path)?;
+            write_private(&config_path, &patch.text)?;
+            println!(
+                "  ✓ wrote {} (0600; backup {})",
+                config_path.display(),
+                backup.display()
+            );
+            preset_applied = true;
+        } else {
+            // Something else also drifted (a new provider, a changed table).
+            // The full render below applies the whole change and already
+            // contains these fields.
+            for line in &preset_additions {
+                println!("  {line}");
+            }
+        }
+    }
+
     let existing = std::fs::read_to_string(&config_path).ok();
-    let changed = existing.as_deref() != Some(config.as_str());
-    let mut config_ready = !changed;
-    if changed {
+    // Compare semantics, not text: a hand-maintained file may order fields
+    // differently or carry extra tables, and a preset patch deliberately
+    // leaves those alone. A missing field or a changed value is real drift.
+    let existing_value = existing
+        .as_deref()
+        .and_then(|text| toml::from_str::<toml::Value>(text).ok());
+    let up_to_date = existing_value.is_some_and(|value| config_reconciled(&value, &rendered_value));
+    let changed = preset_applied || !up_to_date;
+    let mut config_ready = !changed || preset_applied;
+    if preset_applied {
+        println!(
+            "  ✓ config reconciled ({} preset field(s))",
+            preset_additions.len()
+        );
+    } else if changed {
         if let Some(existing) = &existing {
             println!("\n  proposed config diff ({}):", config_path.display());
             print!("{}", jsonc_diff(existing, &config));
@@ -2914,6 +3244,7 @@ pub async fn run_init_with_compression(
             smoked: None,
             healthy: false,
             notes,
+            preset_additions,
             cli: cli.clone(),
         });
     }
@@ -3005,6 +3336,7 @@ pub async fn run_init_with_compression(
         smoked,
         healthy,
         notes,
+        preset_additions,
         cli,
     })
 }

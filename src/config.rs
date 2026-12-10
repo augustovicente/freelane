@@ -421,6 +421,32 @@ fn build_provider(
     }
 
     let direct_token_fallback = raw.direct_token_fallback.unwrap_or(false);
+    // Which preset-defined fields this block states itself. Everything else
+    // comes from the preset; a field the preset gained after the block was
+    // written is added here, and explicitly stated values are never touched.
+    let mut stated = presets::StatedFields::default();
+    if raw.base_url.is_some() {
+        stated.insert("base_url");
+    }
+    if raw.auth.is_some() || raw.key.is_some() {
+        stated.insert("auth");
+    }
+    if raw.free.is_some() {
+        stated.insert("free");
+    }
+    if raw.limits.is_some() {
+        stated.insert("limits");
+    }
+    if raw.pricing.is_some() {
+        stated.insert("pricing");
+    }
+    if raw.metered.is_some() {
+        stated.insert("metered");
+    }
+    // A generated block materializes the preset's fields instead of keeping a
+    // `preset` reference. The table id is the remaining evidence of which
+    // preset it came from, so an old generated config reconciles just like an
+    // explicit `preset = "..."` one. Explicit values still win.
     let preset = match raw.preset.as_deref() {
         Some(name) => Some(
             presets::get(name).ok_or_else(|| ConfigError::UnknownPreset {
@@ -428,7 +454,7 @@ fn build_provider(
                 available: presets::names().collect::<Vec<_>>().join(", "),
             })?,
         ),
-        None => None,
+        None => table_id.or(raw.id.as_deref()).and_then(presets::get),
     };
     // A preset may declare the "zero price, finite allowance" shape; an
     // explicit `metered` in the provider block always wins.
@@ -454,6 +480,14 @@ fn build_provider(
                 "provider needs an id (use `[providers.<id>]` or `id = \"...\"`)".to_owned(),
             )
         })?;
+
+    // Effective for this process immediately, but the file is not rewritten on
+    // load; `init` is the writer.
+    if let Some(preset) = preset {
+        for addition in presets::additions(preset, &stated) {
+            tracing::info!("{}", addition.log_line(&id));
+        }
+    }
 
     let base_url = raw
         .base_url

@@ -157,6 +157,14 @@ A rejected credential is loud: one WARN with the stable text `provider credentia
 
 `init` is a reconciler, not a generator: it reads existing config, diffs against what it would write, and proposes. Running it on a configured machine adds newly found providers and reports drift — it does not reset quotas, breakers, or evidence.
 
+Preset fields a block predates are patched in place rather than re-rendered. The
+patch inserts only the missing assignments into the existing
+`[providers.<id>]` table, keeps comments and field order, prints one
+`provider copilot: added metered = true (preset)` line per addition, and writes
+`lanemux.toml.bak` first. Explicit values are never changed, and a second run
+reports `config unchanged`. A provider block with only `preset = "..."`
+inherits new fields automatically and is left untouched.
+
 ## `doctor`
 
 The recovery path when something is wrong. No arguments, one page, exits non-zero if unhealthy:
