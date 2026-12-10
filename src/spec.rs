@@ -164,6 +164,10 @@ pub struct ProviderSpec {
     pub headers: HeaderMap,
     /// Price trust preference and any provider-local overrides.
     pub pricing: ProviderPricing,
+    /// Zero price per token, but a finite allowance. `free` mode prefers an
+    /// unmetered zero-price model and only falls back to this provider when
+    /// nothing unmetered can serve the request. Off by default.
+    pub metered: bool,
     /// GitHub Copilot only: allow the GitHub token to be used as the API
     /// credential when the exchange is unavailable. Off by default because it
     /// presents the credential as the VS Code Copilot client.

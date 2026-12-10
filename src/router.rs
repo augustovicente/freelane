@@ -809,6 +809,8 @@ struct Candidate {
     quality_known: bool,
     family: Option<String>,
     role: Option<Role>,
+    /// Zero price per token, but a finite provider allowance.
+    metered: bool,
     numeric_ready: bool,
     hard_request: bool,
     headroom: f64,
@@ -1506,7 +1508,20 @@ impl Router {
             }
         }
 
-        candidates.sort_by(compare_candidates);
+        // `free` means unbounded, not merely zero-priced. A metered pool is a
+        // finite allowance, so every unmetered zero-price endpoint ranks ahead
+        // of it regardless of the raw score gap; the metered endpoints remain
+        // in the list for visibility and `select` labels the fallback when one
+        // is actually chosen.
+        if mode.prefers_unmetered() {
+            candidates.sort_by(|left, right| {
+                left.metered
+                    .cmp(&right.metered)
+                    .then_with(|| compare_candidates(left, right))
+            });
+        } else {
+            candidates.sort_by(compare_candidates);
+        }
         Attempt {
             candidates,
             excluded,
@@ -1746,6 +1761,7 @@ impl Router {
             quality_known: evaluated.known,
             family,
             role,
+            metered: endpoint.metered,
             numeric_ready,
             hard_request,
             headroom,
@@ -1808,6 +1824,21 @@ impl Router {
         if why.is_empty() {
             why.push(objective_term(mode.objective).to_owned());
         }
+        // Only a `free` mode partitions its candidates, so a metered choice
+        // here means no unmetered endpoint could serve the request. Say so in
+        // both the decision terms and the warning header.
+        let metered_fallback = mode.prefers_unmetered() && chosen.metered;
+        if metered_fallback {
+            why.push("metered-fallback".to_owned());
+        }
+        let mut warnings = Vec::new();
+        if metered_fallback {
+            warnings.push("metered-fallback");
+        }
+        if no_reasoning_capable {
+            warnings.push("arithmetic-request-served-by-non-reasoning-model");
+        }
+        let warning = (!warnings.is_empty()).then(|| warnings.join(","));
 
         let hedge = if pinned_now {
             // A pinned agent loop keeps its endpoint even when it is slow;
@@ -1827,8 +1858,7 @@ impl Router {
             mode_from,
             why,
             degraded,
-            warning: no_reasoning_capable
-                .then(|| "arithmetic-request-served-by-non-reasoning-model".to_owned()),
+            warning,
             price: chosen.price,
             worst_case: chosen.worst_case,
             expected_cost: chosen.expected_cost,
@@ -1859,6 +1889,12 @@ impl Router {
         }
         let runner = runner_up?;
         if runner.score + SCORE_EPSILON < chosen.score * HEDGE_CLOSENESS {
+            return None;
+        }
+        // A hedge is spending too. `free` must not race a metered pool
+        // alongside an unmetered primary; it would drain the allowance for a
+        // duplicate answer.
+        if mode.prefers_unmetered() && !chosen.metered && runner.metered {
             return None;
         }
         if chosen.headroom <= HEDGE_MIN_HEADROOM || runner.headroom <= HEDGE_MIN_HEADROOM {
@@ -2233,12 +2269,18 @@ fn route_candidate(
     class: Class,
 ) -> RouteCandidate {
     let terms = route_terms(mode, class, candidate);
+    let mut why = terms.phrases();
+    // `free` ranks metered candidates below unmetered ones; the table must
+    // show why an otherwise higher-scoring row is not the choice.
+    if candidate.metered {
+        why.push("metered".to_owned());
+    }
     RouteCandidate {
         rank,
         provider: candidate.provider_id.clone(),
         model: candidate.model_id.clone(),
         score: candidate.score,
-        why: terms.phrases(),
+        why,
         terms,
     }
 }

@@ -274,6 +274,14 @@ impl Mode {
             && self.monthly_budget == 0.0
     }
 
+    /// The built-in `free` mode is the one that must mean *unbounded*. A
+    /// metered zero-price pool loses to any unmetered one here; `low`, `best`
+    /// and custom modes are policies the user chose, so they score a metered
+    /// model normally.
+    pub fn prefers_unmetered(&self) -> bool {
+        self.id == "free"
+    }
+
     pub fn model_ids(&self) -> Vec<(String, Class)> {
         Class::ALL
             .into_iter()

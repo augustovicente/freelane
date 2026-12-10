@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `free` mode no longer drains a provider's finite allowance. A provider can
+  now declare `metered = true`: zero price per token, but a bounded pool.
+  Only the `copilot` preset sets it. `free` prefers any unmetered zero-price
+  model regardless of a raw score gap, and falls back to a metered one only
+  when nothing else can serve the request, reporting `metered-fallback` in
+  `why` and `X-Lanemux-Warning`. `low`, `best` and custom modes are unchanged,
+  and a priced model is still never chosen in `free`. `doctor` prints the
+  allowance (`copilot: metered (51/200 this month)`), and `lanemux models`
+  marks metered candidates in its state output.
 - `init` now checks the shell the user actually types into, not the caller's
   `PATH`: it runs `$SHELL -lc` and `$SHELL -ic 'command -v lanemux'`, and when
   the CLI is invisible in an interactive shell it symlinks the installed

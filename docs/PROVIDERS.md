@@ -36,6 +36,29 @@ Every provider defines "free" differently, so it is data:
 
 `pricing_zero` is the most robust because it survives renaming, and it is why the catalog is re-synced rather than cached forever: a model that moves from `$0` to `$0.20/M` is evicted on the next sync with no human involved.
 
+### Metered allowance
+
+A provider may cost nothing per token and still be finite. Copilot is the
+canonical case: its monthly allowance covers every model the account can use,
+and once it is gone the mode name `free` would be a lie if it kept spending
+it. Say so as data, not as a vendor special case:
+
+```toml
+[providers.copilot]
+preset = "copilot"
+metered = true        # zero price per token, but a finite allowance
+```
+
+`metered` defaults to `false`, and only the `copilot` preset sets it. In
+`free` mode a metered model loses to any unmetered zero-price model of
+comparable capability, whatever the raw score gap; it is used only when no
+unmetered endpoint can serve the request, and that choice is reported as
+`metered-fallback` in the decision terms, `X-Lanemux-Warning` and (when known)
+in `doctor` as `copilot: metered (51/200 this month)`; `lanemux models` marks
+the metered rows with a single `metered` token. `low`, `best` and
+non-free custom modes are unaffected: there, a zero-price model with a finite
+allowance is simply a good deal. `free` still never selects a priced model.
+
 ## Presets
 
 | Preset | Base URL | Auth | Free rule | Notes |
@@ -43,7 +66,7 @@ Every provider defines "free" differently, so it is data:
 | `openrouter` | `https://openrouter.ai/api/v1` | bearer | `pricing_zero` | widest free pool; `/models` is public so sync costs nothing |
 | `opencode` | `https://opencode.ai/zen/v1` | `x-api-key` header | `pricing_zero` | Zen rejects bearer auth; `/models` cost is nested per-Mtok; promotions rotate out without notice |
 | `opencode-go` | `https://opencode.ai/zen/v1` | `x-api-key` header | `pricing_zero` | same endpoint/header as `opencode`; plan windows differ |
-| `copilot` | account host from `/copilot_internal/user` (this account: `https://api.individual.githubcopilot.com`) | `github_copilot` | `all` | monthly allowance, not a rate limit; token refresh 5 min before expiry; direct fallback opt-in |
+| `copilot` | account host from `/copilot_internal/user` (this account: `https://api.individual.githubcopilot.com`) | `github_copilot` | `all` | monthly allowance (metered), not a rate limit; token refresh 5 min before expiry; direct fallback opt-in |
 | `apple` | `http://127.0.0.1:8790/v1` | none | `all` | on-device, 3800-token context, no tools/vision, last resort |
 | `groq` | `https://api.groq.com/openai/v1` | bearer | `pricing_zero` | very fast; free tier is per-model |
 | `cerebras` | `https://api.cerebras.ai/v1` | bearer | `pricing_zero` | fast |

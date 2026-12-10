@@ -57,6 +57,7 @@ fn endpoint(
             capabilities,
         },
         free: pricing.is_some_and(|pricing| pricing.is_zero()),
+        metered: false,
         price: pricing.map(|pricing| ResolvedPrice {
             pricing,
             source: PriceSource::Provider,
@@ -75,6 +76,7 @@ fn provider(id: &str, reachable: bool, models: usize) -> ProviderStatus {
         free_count: 0,
         error: (!reachable).then(|| "connection refused".to_owned()),
         free_rule: FreeRule::None,
+        metered: false,
     }
 }
 

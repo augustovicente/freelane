@@ -42,6 +42,34 @@ on_budget_end    = "degrade"                          # degrade | fail
 
 `min_quality` is what separates "cheap" from "false economy". A $0.10/Mtok model that cannot emit a valid tool call costs more than a $0.30 one that can. It only applies to models with quality **evidence**. `unknown_quality = "allow"` (the default) admits a model with no evidence under a confidence penalty; `"strict"` restores the old behaviour and excludes it. A model is not unknown just because its family is unfamiliar: a reported parameter count is evidence, and a context window is a weak seed (still `unproven`, still excluded by `strict`).
 
+### Metered providers
+
+Zero price per token does not always mean unbounded. Copilot's monthly
+allowance is free to call but finite, so deletion of the mode name would be a
+lie if `free` spent it. A provider may declare that shape:
+
+```toml
+[providers.copilot]
+preset = "copilot"
+metered = true        # zero price per token, but a finite allowance
+```
+
+`metered` defaults to `false`; only the `copilot` preset sets it. It changes
+one thing: `free` prefers any unmetered zero-price model, regardless of a raw
+score gap, and falls back to a metered one only when nothing else can serve the
+request. That fallback is visible as `why=….metered-fallback` and
+`X-Lanemux-Warning: metered-fallback`. `low`, `best` and non-free custom modes
+treat metered models normally, and `free` still never selects a priced model.
+`doctor` prints the allowance:
+
+```
+copilot: metered (51/200 this month)
+```
+
+`lanemux models` keeps the metered candidate in the ranked list and marks it
+with one `metered` token in the state/why output, so a lower-ranked row that
+still has a finite allowance is visible.
+
 ### Compression
 
 Compression is one global setting that applies to every mode — `free`, `low`, `best` and any custom mode. No mode opts in or out, and `caveman` is no longer a mode:
