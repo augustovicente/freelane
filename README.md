@@ -233,13 +233,11 @@ $ lanemux models
 auto  →  mode free  ·  42 candidates  ·  644 excluded
 
    #  MODEL                                     PROVIDER    SCORE  WHY
-   1  copilot/gpt-4.1                           copilot     0.867  quality 0.94 · health 1.00 · scarcity 0.60 · proven
-   2  copilot/gpt-4o                            copilot     0.856  quality 0.92 · health 1.00 · scarcity 0.60 · proven
+   1  opencode/deepseek-v4.1-flash-free         opencode    0.690  quality 0.84 · health 1.00 · scarcity 0.80 · unproven 0.85
+   2  opencode-go/deepseek-v4.1-flash-free      opencode-go  0.690  quality 0.84 · health 1.00 · scarcity 0.80 · unproven 0.85
    …
-   8  opencode/deepseek-v4.1-flash-free         opencode    0.690  quality 0.84 · health 1.00 · scarcity 0.80 · unproven 0.85
-   9  opencode-go/deepseek-v4.1-flash-free      opencode-go  0.690  quality 0.84 · health 1.00 · scarcity 0.80 · unproven 0.85
-   …
-  20  copilot/copilot-search-a                  copilot     0.583  quality 0.52 · health 1.00 · scarcity 0.60 · role 0.92 · proven
+  35  copilot/gpt-4.1                           copilot     0.867  quality 0.94 · health 1.00 · scarcity 0.60 · proven · metered · deprioritised
+  36  copilot/gpt-4o                            copilot     0.856  quality 0.92 · health 1.00 · scarcity 0.60 · proven · metered · deprioritised
 
 EXCLUDED (644)
 
@@ -261,13 +259,15 @@ SCORE is the mode's objective score, not a quality number: it weighs the mode's 
 Candidates plus exclusions are the complete set the router considered; nothing is capped or sampled.
 ```
 
-Every candidate is ranked 1..N strictly by descending score, with the router's
-deterministic tie-breaks (cheaper, more headroom, fewer switches, then id); a
-lower score can never appear above a higher one. Selection still applies its
-provenance and `free`/metered preferences, so the chosen endpoint can be a row
-other than 1; the `why` column carries `proven`/`unproven` and `metered` so
-that difference is explainable. In the golden table, where every endpoint is
-proven and unmetered, rank 1 is the chosen endpoint.
+Rank is the position in the router's effective order, and the dry run and the
+live choice read that one order. Outside `free` it is descending score with
+the deterministic tie-breaks (cheaper, more headroom, fewer switches, then id).
+In `free`, a metered provider is a documented first key: every unmetered
+candidate sorts before every metered one, then each side descends by score.
+That is why a `0.867` row can sit below a `0.690` one — the `why` says
+`metered · deprioritised`, and rank 1 is exactly the endpoint the live router
+picks. When no unmetered endpoint is eligible, the metered model is rank 1 and
+carries `metered-fallback`, matching the live decision.
 
 Every exclusion is kept. The text view groups them by reason, largest group
 first, with counts in the header and alphabetical rows inside each group; each
