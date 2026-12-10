@@ -11,6 +11,17 @@
   non-zero instead of claiming success. `doctor` reports
   `cli on PATH: /opt/homebrew/bin/lanemux` or `cli not on PATH (add …)` and
   names the login/interactive divergence when that is the cause.
+- `lanemux models` shows the candidate set `auto` (or any mode / `<mode>-<class>`)
+  would actually route over: every candidate ranked 1..N with the mode's
+  objective score and the terms behind it, and every excluded model with the
+  router's own single reason. It reads a new `GET /_system/route?model=…`, a dry
+  run that reuses the router's eligibility filter, degradation ladder and sort
+  without dispatching: no upstream request, no quota taken, no spend row, no
+  breaker update, no sticky entry. A test snapshots the store and live state
+  before and after and asserts equality. `--json` is the endpoint shape,
+  `--provider` restricts both sections, `--limit` is opt-in (nothing is
+  truncated by default), a `-raw` id notes that only compression changed, and a
+  gateway that is down prints `not serving (<reason>)` and exits non-zero.
 - `lanemux dashboard` now renders under a pty that reports a zero-size window
   (`script` and other automation harnesses do), and paints `not serving` on the
   first frame instead of waiting for a successful fetch. A zero window size

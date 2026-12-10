@@ -275,6 +275,7 @@ pub fn build_router(state: AppState) -> AxumRouter {
         .route("/_system/health", get(health))
         .route("/_system/catalog", get(catalog))
         .route("/_system/decisions", get(decisions))
+        .route("/_system/route", get(route_preview))
         .route("/_system/stats", get(stats))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -1422,6 +1423,41 @@ fn quota_rank(kind: &str) -> u8 {
     }
 }
 
+/// `GET /_system/route?model=auto`: the dry run behind `lanemux models`.
+///
+/// The router computes the same ranked candidate set a real request would get,
+/// but nothing is dispatched: no upstream request, no quota or spend row, no
+/// breaker update, no sticky entry. Only the mode, candidates and exclusions
+/// are returned; this endpoint must not mutate what it reports on.
+async fn route_preview(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers)?;
+    let model = params
+        .get("model")
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("auto");
+    let catalog = state.catalog();
+    let preview = state
+        .router
+        .route_preview(model, &catalog, state.runtime.as_ref())
+        .map_err(ApiError::from_route)?;
+
+    Ok(respond(
+        Json(json!({
+            "model": preview.model,
+            "mode": preview.mode,
+            "candidates": preview.candidates,
+            "excluded": preview.excluded,
+        }))
+        .into_response(),
+        "none/none why=route",
+    ))
+}
+
 async fn decisions(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
@@ -1903,6 +1939,16 @@ impl ApiError {
                 "unknown_mode",
                 format!("unknown mode `{name}`; available modes: {available}"),
                 "none/none why=unknown-mode",
+            ),
+            RouteError::NotAMode(model) => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "not_a_mode",
+                format!(
+                    "`{model}` is a pinned model, not a mode; only `auto`, a mode id or \
+                     `<mode>-<class>` has a candidate set to rank"
+                ),
+                "none/none why=not-a-mode",
             ),
             RouteError::NoEligible {
                 model,

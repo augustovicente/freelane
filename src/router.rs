@@ -547,11 +547,116 @@ pub struct DecisionRecord {
     pub compression: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Excluded {
     pub provider: String,
     pub model: Option<String>,
     pub reason: String,
+}
+
+/// One candidate in `/_system/route`, already ranked as the router would rank
+/// it. `score` is the mode's objective score (what `compare_candidates` sorts
+/// on), never a quality number; `terms` and `why` explain how it was built.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RouteCandidate {
+    pub rank: usize,
+    pub provider: String,
+    pub model: String,
+    pub score: f64,
+    pub terms: RouteTerms,
+    /// One phrase per material term, for a one-line `WHY` column.
+    pub why: Vec<String>,
+}
+
+/// The terms that produced a candidate's score, with the weights applied.
+/// Every multiplicative factor is a separate field, so a surprising winner can
+/// be explained without re-deriving the router in the reader's head.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RouteTerms {
+    /// The mode's objective: `quality`, `cost` or `value`.
+    pub objective: String,
+    /// The primary term after the objective is applied.
+    pub primary: f64,
+    /// Effective quality: the curated score times the unknown-quality penalty.
+    pub quality: f64,
+    /// The cost term before the objective consumes it.
+    pub cost: f64,
+    /// The class-weighted health term (`reliability`, `latency`, `headroom`).
+    pub health: f64,
+    pub reliability: f64,
+    pub latency: f64,
+    pub headroom: f64,
+    /// How scarce the provider's tightest window is, in `0..=1`.
+    pub scarcity: f64,
+    /// The multiplicative scarcity reduction derived from `scarcity`.
+    pub scarcity_factor: f64,
+    pub affinity: f64,
+    pub confidence: f64,
+    pub reasoning_penalty: f64,
+    pub numeric_factor: f64,
+    pub role_factor: f64,
+    /// Proven models outrank unproven ones before the score is compared, so
+    /// this is part of the ordering explanation even when it is not a factor.
+    pub proven: bool,
+    pub weights: ScoreWeights,
+}
+
+impl RouteTerms {
+    /// The `WHY` column: the primary term, health, and every factor that
+    /// actually moved the score. Terms that are exactly neutral stay out.
+    fn phrases(&self) -> Vec<String> {
+        let mut why = vec![format!("{} {:.2}", self.objective, self.primary)];
+        if self.objective != "quality" {
+            why.push(format!("quality {:.2}", self.quality));
+        }
+        why.push(format!("health {:.2}", self.health));
+        if self.scarcity < 1.0 - SCORE_EPSILON {
+            why.push(format!("scarcity {:.2}", self.scarcity));
+        }
+        if self.confidence < 1.0 - SCORE_EPSILON {
+            why.push(format!("unproven {:.2}", self.confidence));
+        }
+        if self.reasoning_penalty < 1.0 - SCORE_EPSILON {
+            why.push(format!("reasoning {:.2}", self.reasoning_penalty));
+        }
+        if self.numeric_factor < 1.0 - SCORE_EPSILON {
+            why.push(format!("numeric {:.2}", self.numeric_factor));
+        }
+        if self.role_factor < 1.0 - SCORE_EPSILON {
+            why.push(format!("role {:.2}", self.role_factor));
+        }
+        if self.affinity > SCORE_EPSILON {
+            why.push("affinity".to_owned());
+        }
+        if self.proven {
+            // The sort puts proven above unproven before comparing scores, so
+            // a lower score can legitimately outrank a higher one. Say which
+            // side of that line this candidate is on.
+            why.push("proven".to_owned());
+        }
+        why
+    }
+}
+
+/// A dry run of one mode's selection: the same candidate set, order and score
+/// the router would use, with no dispatch and no write of any kind.
+#[derive(Debug, Clone)]
+pub struct RoutePreview {
+    /// The model id exactly as requested (`auto`, `low-smart`, `low-raw`).
+    pub model: String,
+    /// The mode whose candidate set is ranked (the cheaper mode when the
+    /// budget ladder moved the request).
+    pub mode: String,
+    /// Set when the budget ladder moved the request to a cheaper mode.
+    pub mode_from: Option<String>,
+    pub class: Class,
+    /// True when the id ended in `-raw`: compression is off for the request,
+    /// but the candidate set and order are identical.
+    pub raw: bool,
+    /// The ladder steps a real request would take (`vision`, `tools`, `budget`).
+    pub degraded: Vec<String>,
+    pub candidates: Vec<RouteCandidate>,
+    pub excluded: Vec<Excluded>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -563,6 +668,12 @@ pub enum RouteError {
 
     #[error("unknown mode `{name}`; available modes: {available}")]
     UnknownMode { name: String, available: String },
+
+    #[error(
+        "`{0}` is a pinned model, not a mode; only `auto`, a mode id or `<mode>-<class>` has a \
+         candidate set to rank"
+    )]
+    NotAMode(String),
 
     #[error("no eligible model for `{model}` in mode `{mode}`")]
     NoEligible {
@@ -712,6 +823,16 @@ struct Candidate {
 struct Attempt {
     candidates: Vec<Candidate>,
     excluded: Vec<Excluded>,
+}
+
+/// The output of the degradation ladder, shared verbatim by a real decision
+/// and the side-effect-free dry run.
+struct Selection {
+    mode: Mode,
+    mode_from: Option<String>,
+    degraded: Vec<String>,
+    requirements: Requirements,
+    attempt: Attempt,
 }
 
 pub struct Router {
@@ -957,6 +1078,72 @@ impl Router {
         }
     }
 
+    /// Rank the candidate set one mode would route over, without dispatching
+    /// or writing anything. This is the body of `GET /_system/route`.
+    pub fn route_preview(
+        &self,
+        model: &str,
+        catalog: &Catalog,
+        live: &dyn AdmissionState,
+    ) -> Result<RoutePreview, RouteError> {
+        self.route_preview_with_body(model, &Value::Object(Default::default()), catalog, live)
+    }
+
+    /// The same preview for an explicit request body. The endpoint sends an
+    /// empty body (class requirements only); tests pass the body a real
+    /// request would send to prove the ranking matches the decision.
+    pub fn route_preview_with_body(
+        &self,
+        model: &str,
+        body: &Value,
+        catalog: &Catalog,
+        live: &dyn AdmissionState,
+    ) -> Result<RoutePreview, RouteError> {
+        let request = self.request(model, None, body)?;
+        let (mode_id, class) = match &request.target {
+            RouteTarget::Mode { mode, class } => (mode.clone(), *class),
+            RouteTarget::Pinned { .. } => {
+                return Err(RouteError::NotAMode(request.raw_model.clone()));
+            }
+        };
+        let mode = self
+            .mode(&mode_id)
+            .cloned()
+            .ok_or_else(|| RouteError::UnknownMode {
+                name: mode_id.clone(),
+                available: self.available_modes(),
+            })?;
+
+        // Rehearsal: the ladder is the real one, but nothing is recorded. The
+        // once-per-family log line is skipped too, and the decision log,
+        // switch memory, quota, spend, breakers and stickiness are untouched.
+        let selection = self.selection(&mode, class, &request, catalog, live, None, true);
+        let mut candidates = Vec::with_capacity(selection.attempt.candidates.len());
+        for (index, candidate) in selection.attempt.candidates.iter().enumerate() {
+            candidates.push(route_candidate(
+                index + 1,
+                candidate,
+                &selection.mode,
+                class,
+            ));
+        }
+
+        // The dry run answers for models. A provider that is down or exposes
+        // no models contributes no endpoint and is reported by health/catalog;
+        // inventing a pseudo-model row here would break the one-row-per-model
+        // guarantee.
+        Ok(RoutePreview {
+            model: request.raw_model,
+            mode: selection.mode.id,
+            mode_from: selection.mode_from,
+            class,
+            raw: request.raw,
+            degraded: selection.degraded,
+            candidates,
+            excluded: selection.attempt.excluded,
+        })
+    }
+
     fn choose_pinned(
         &self,
         provider: &str,
@@ -1048,86 +1235,21 @@ impl Router {
         live: &dyn AdmissionState,
     ) -> Result<Decision, RouteError> {
         let pin = self.pinned_endpoint(request.normalized.session_key.as_deref());
-        let base_requirements = merge_requirements(class.requirements(), &request.normalized);
-        let mut degraded: Vec<String> = Vec::new();
+        let selection = self.selection(mode, class, request, catalog, live, pin.as_ref(), false);
+        let Selection {
+            mode: selected_mode,
+            mode_from,
+            degraded,
+            requirements,
+            attempt,
+        } = selection;
 
-        // Step 4 can pre-empt the ladder: a mode whose budget is already gone
-        // degrades first rather than selecting a zero-priced endpoint under
-        // the exhausted mode and hiding the fact.
-        let budget_exhausted = mode.on_budget_end == crate::mode::OnBudgetEnd::Degrade
-            && budget_is_exhausted(mode, live);
-        if budget_exhausted {
-            if let Some((cheaper, attempt, steps)) = self.try_cheaper_ladder(
-                mode,
-                base_requirements,
-                request,
-                catalog,
-                live,
-                pin.as_ref(),
-            ) {
-                degraded.extend(steps);
-                return Ok(self.select(
-                    &cheaper,
-                    Some(mode.id.clone()),
-                    degraded,
-                    attempt,
-                    request,
-                    pin,
-                    live,
-                ));
-            }
-        }
-
-        // Step 1: exact mode and class.
-        let mut requirements = base_requirements;
-        let mut current = self.attempt(mode, requirements, request, catalog, live, pin.as_ref());
-        let mut selected_mode = mode.clone();
-        let mut mode_from = None;
-        if budget_exhausted {
-            current.candidates.clear();
-        }
-
-        // Step 2: drop vision, answer in text.
-        if !budget_exhausted && current.candidates.is_empty() && requirements.vision {
-            requirements.vision = false;
-            degraded.push("vision".to_owned());
-            current = self.attempt(mode, requirements, request, catalog, live, pin.as_ref());
-        }
-
-        // Step 3: drop tools, but never mid-tool-loop.
-        if !budget_exhausted
-            && current.candidates.is_empty()
-            && requirements.tools
-            && !request.normalized.tools
-            && !request.normalized.tool_history
-        {
-            requirements.tools = false;
-            degraded.push("tools".to_owned());
-            current = self.attempt(mode, requirements, request, catalog, live, pin.as_ref());
-        }
-
-        // Step 4: budget exhausted -> the next cheaper mode.
-        if !budget_exhausted
-            && current.candidates.is_empty()
-            && mode.on_budget_end == crate::mode::OnBudgetEnd::Degrade
-            && budget_tripped(mode, &current, live)
-        {
-            if let Some((cheaper, attempt, steps)) =
-                self.try_cheaper_ladder(mode, requirements, request, catalog, live, pin.as_ref())
-            {
-                current = attempt;
-                selected_mode = cheaper;
-                mode_from = Some(mode.id.clone());
-                degraded.extend(steps);
-            }
-        }
-
-        if !current.candidates.is_empty() {
+        if !attempt.candidates.is_empty() {
             return Ok(self.select(
                 &selected_mode,
                 mode_from,
                 degraded,
-                current,
+                attempt,
                 request,
                 pin,
                 live,
@@ -1143,7 +1265,7 @@ impl Router {
         }
 
         // Step 6: 503 with every endpoint's single reason.
-        let mut excluded = current.excluded;
+        let mut excluded = attempt.excluded;
         for status in &catalog.providers {
             if status.reachable && status.model_count == 0 {
                 excluded.push(Excluded {
@@ -1170,6 +1292,102 @@ impl Router {
         })
     }
 
+    /// The degradation ladder and the candidate set for one mode, before any
+    /// selection-side effect. `choose_mode` and `/_system/route` both call
+    /// this, so the dry run cannot drift from the real decision.
+    #[allow(clippy::too_many_arguments)]
+    fn selection(
+        &self,
+        mode: &Mode,
+        class: Class,
+        request: &RouteRequest,
+        catalog: &Catalog,
+        live: &dyn AdmissionState,
+        pin: Option<&(String, String)>,
+        rehearsing: bool,
+    ) -> Selection {
+        let base_requirements = merge_requirements(class.requirements(), &request.normalized);
+        let mut degraded: Vec<String> = Vec::new();
+
+        // Step 4 can pre-empt the ladder: a mode whose budget is already gone
+        // degrades first rather than selecting a zero-priced endpoint under
+        // the exhausted mode and hiding the fact.
+        let budget_exhausted = mode.on_budget_end == crate::mode::OnBudgetEnd::Degrade
+            && budget_is_exhausted(mode, live);
+        if budget_exhausted {
+            if let Some((cheaper, attempt, steps)) = self.try_cheaper_ladder(
+                mode,
+                base_requirements,
+                request,
+                catalog,
+                live,
+                pin,
+                rehearsing,
+            ) {
+                return Selection {
+                    mode: cheaper,
+                    mode_from: Some(mode.id.clone()),
+                    degraded: steps,
+                    requirements: base_requirements,
+                    attempt,
+                };
+            }
+        }
+
+        // Step 1: exact mode and class.
+        let mut requirements = base_requirements;
+        let mut current = self.attempt(mode, requirements, request, catalog, live, pin, rehearsing);
+        let mut selected_mode = mode.clone();
+        let mut mode_from = None;
+        if budget_exhausted {
+            current.candidates.clear();
+        }
+
+        // Step 2: drop vision, answer in text.
+        if !budget_exhausted && current.candidates.is_empty() && requirements.vision {
+            requirements.vision = false;
+            degraded.push("vision".to_owned());
+            current = self.attempt(mode, requirements, request, catalog, live, pin, rehearsing);
+        }
+
+        // Step 3: drop tools, but never mid-tool-loop.
+        if !budget_exhausted
+            && current.candidates.is_empty()
+            && requirements.tools
+            && !request.normalized.tools
+            && !request.normalized.tool_history
+        {
+            requirements.tools = false;
+            degraded.push("tools".to_owned());
+            current = self.attempt(mode, requirements, request, catalog, live, pin, rehearsing);
+        }
+
+        // Step 4: budget exhausted -> the next cheaper mode.
+        if !budget_exhausted
+            && current.candidates.is_empty()
+            && mode.on_budget_end == crate::mode::OnBudgetEnd::Degrade
+            && budget_tripped(mode, &current, live)
+        {
+            if let Some((cheaper, attempt, steps)) =
+                self.try_cheaper_ladder(mode, requirements, request, catalog, live, pin, rehearsing)
+            {
+                current = attempt;
+                selected_mode = cheaper;
+                mode_from = Some(mode.id.clone());
+                degraded.extend(steps);
+            }
+        }
+
+        Selection {
+            mode: selected_mode,
+            mode_from,
+            degraded,
+            requirements,
+            attempt: current,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_cheaper_ladder(
         &self,
         mode: &Mode,
@@ -1178,15 +1396,32 @@ impl Router {
         catalog: &Catalog,
         live: &dyn AdmissionState,
         pin: Option<&(String, String)>,
+        rehearsing: bool,
     ) -> Option<(Mode, Attempt, Vec<String>)> {
         for cheaper in self.cheaper_modes(mode) {
             let mut requirements = requirements;
             let mut steps = vec!["budget".to_owned()];
-            let mut attempt = self.attempt(&cheaper, requirements, request, catalog, live, pin);
+            let mut attempt = self.attempt(
+                &cheaper,
+                requirements,
+                request,
+                catalog,
+                live,
+                pin,
+                rehearsing,
+            );
             if attempt.candidates.is_empty() && requirements.vision {
                 requirements.vision = false;
                 steps.push("vision".to_owned());
-                attempt = self.attempt(&cheaper, requirements, request, catalog, live, pin);
+                attempt = self.attempt(
+                    &cheaper,
+                    requirements,
+                    request,
+                    catalog,
+                    live,
+                    pin,
+                    rehearsing,
+                );
             }
             if attempt.candidates.is_empty()
                 && requirements.tools
@@ -1195,7 +1430,15 @@ impl Router {
             {
                 requirements.tools = false;
                 steps.push("tools".to_owned());
-                attempt = self.attempt(&cheaper, requirements, request, catalog, live, pin);
+                attempt = self.attempt(
+                    &cheaper,
+                    requirements,
+                    request,
+                    catalog,
+                    live,
+                    pin,
+                    rehearsing,
+                );
             }
             if !attempt.candidates.is_empty() {
                 return Some((cheaper, attempt, steps));
@@ -1205,6 +1448,7 @@ impl Router {
     }
 
     /// The full hard filter plus scoring for one mode/requirement set.
+    #[allow(clippy::too_many_arguments)]
     fn attempt(
         &self,
         mode: &Mode,
@@ -1213,6 +1457,7 @@ impl Router {
         catalog: &Catalog,
         live: &dyn AdmissionState,
         pin: Option<&(String, String)>,
+        rehearsing: bool,
     ) -> Attempt {
         let mut candidates = Vec::new();
         let mut excluded = Vec::new();
@@ -1226,7 +1471,7 @@ impl Router {
                 });
                 continue;
             }
-            match self.candidate(mode, requirements, request, live, pin, endpoint) {
+            match self.candidate(mode, requirements, request, live, pin, endpoint, rehearsing) {
                 Ok(candidate) => candidates.push(candidate),
                 Err(reason) => excluded.push(Excluded {
                     provider: endpoint.provider_id.clone(),
@@ -1268,6 +1513,7 @@ impl Router {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn candidate(
         &self,
         mode: &Mode,
@@ -1276,6 +1522,7 @@ impl Router {
         live: &dyn AdmissionState,
         pin: Option<&(String, String)>,
         endpoint: &Endpoint,
+        rehearsing: bool,
     ) -> Result<Candidate, String> {
         if crate::catalog::is_meta_router(&endpoint.provider_id, &endpoint.model.id) {
             return Err("meta-router is not a model".to_owned());
@@ -1365,7 +1612,7 @@ impl Router {
         let quality = evaluated.score;
         let family = evaluated.family.clone();
         let role = evaluated.role;
-        if family.is_none() {
+        if family.is_none() && !rehearsing {
             self.warn_unknown_family(&endpoint.provider_id, &model.id, None);
         }
         if evaluated.known {
@@ -1767,6 +2014,12 @@ impl Router {
         }
     }
 
+    /// The number of live session pins. Exposed so tests can prove a dry run
+    /// reads no stickiness into existence.
+    pub fn sticky_count(&self) -> usize {
+        self.sticky.lock().expect("sticky lock").entries.len()
+    }
+
     fn note_switch(&self, provider: &str, model: &str) {
         let now = self.clock.now_ms();
         let mut switches = self.switches.lock().expect("switches lock");
@@ -1957,14 +2210,65 @@ fn objective_score(
     affinity: f64,
 ) -> f64 {
     let (primary_weight, health_weight, affinity_weight) = objective_weights(class);
-    let primary = match objective {
+    let primary = primary_score(objective, quality, cost_score);
+    primary_weight * primary + health_weight * health + affinity_weight * affinity
+}
+
+/// The objective's primary term before the class weights. Kept separate so the
+/// preview can report the exact number the score was built from.
+fn primary_score(objective: Objective, quality: f64, cost_score: f64) -> f64 {
+    match objective {
         Objective::Quality => quality,
         Objective::Cost => {
             cost_score * (COST_QUALITY_TIEBREAK + (1.0 - COST_QUALITY_TIEBREAK) * quality)
         }
         Objective::Value => (quality * cost_score).max(0.0).sqrt(),
-    };
-    primary_weight * primary + health_weight * health + affinity_weight * affinity
+    }
+}
+
+fn route_candidate(
+    rank: usize,
+    candidate: &Candidate,
+    mode: &Mode,
+    class: Class,
+) -> RouteCandidate {
+    let terms = route_terms(mode, class, candidate);
+    RouteCandidate {
+        rank,
+        provider: candidate.provider_id.clone(),
+        model: candidate.model_id.clone(),
+        score: candidate.score,
+        why: terms.phrases(),
+        terms,
+    }
+}
+
+fn route_terms(mode: &Mode, class: Class, candidate: &Candidate) -> RouteTerms {
+    let quality = candidate.quality * candidate.breakdown.quality_confidence;
+    RouteTerms {
+        objective: objective_term(mode.objective).to_owned(),
+        primary: primary_score(mode.objective, quality, candidate.cost_score),
+        quality,
+        cost: candidate.cost_score,
+        health: health_score(
+            class,
+            candidate.breakdown.reliability,
+            candidate.breakdown.latency,
+            candidate.breakdown.headroom,
+        ),
+        reliability: candidate.breakdown.reliability,
+        latency: candidate.breakdown.latency,
+        headroom: candidate.breakdown.headroom,
+        scarcity: candidate.breakdown.scarcity,
+        scarcity_factor: candidate.breakdown.scarcity_factor,
+        affinity: candidate.breakdown.affinity,
+        confidence: candidate.breakdown.confidence,
+        reasoning_penalty: candidate.breakdown.reasoning_penalty,
+        numeric_factor: candidate.breakdown.numeric_factor,
+        role_factor: candidate.breakdown.role_factor,
+        proven: candidate.proven,
+        weights: candidate.breakdown.weights.clone(),
+    }
 }
 
 fn reasoning_penalty(class: Class, model_id: &str) -> f64 {

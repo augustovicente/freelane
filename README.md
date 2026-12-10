@@ -221,6 +221,48 @@ Both keys are optional. The data comes from `GET /_system/stats` and `GET /_syst
 
 `lanemux dashboard --once` (alias `--snapshot`) is the same renderer without a terminal loop: it fetches once, prints one frame and exits 0, so it fits in a log, a CI job or a cron health line. `--width` overrides the detected width when there is no tty (the default is 120), and a gateway that is down still prints the `not serving` frame.
 
+## Candidate list
+
+`lanemux models` answers the question a decision log plus a catalog dump only
+answer by hand: when `auto` routes, what is in the running, in what order, with
+what score, and what was excluded and why. It reads `GET
+/_system/route?model=auto`, authenticated with the client key.
+
+```
+$ lanemux models
+auto  →  mode free  ·  42 candidates  ·  644 excluded
+
+   #  MODEL                                     PROVIDER    SCORE  WHY
+   1  copilot/gpt-4.1                           copilot     0.867  quality 0.94 · health 1.00 · scarcity 0.60 · proven
+   2  copilot/gpt-4o                            copilot     0.856  quality 0.92 · health 1.00 · scarcity 0.60 · proven
+   …
+
+EXCLUDED
+  opencode/claude-sonnet-5                      price $2.0000/Mtok input, $10.0000/Mtok output exceeds mode `free` ceiling $0.0000/$0.0000
+  copilot/gpt-4o-mini                           context 32768 < class minimum 65536
+  …
+
+SCORE is the mode's objective score, not a quality number: it weighs the mode's primary term, health and any scarcity or confidence penalty.
+Candidates plus exclusions are the complete set the router considered; nothing is capped or sampled.
+```
+
+Every candidate is ranked and every exclusion is listed with one reason, in
+the router's own words; nothing is truncated by default. `--limit N` is the
+explicit opt-in for a shorter list. `--provider acme` restricts both sections
+to one provider, and `--json` prints the endpoint shape unchanged: `{ model,
+mode, candidates: [{ rank, provider, model, score, terms, why }], excluded: [{
+provider, model, reason }] }`. A `-raw` id (for example `auto-raw`) notes that
+compression is off for the request while the candidate set is identical.
+
+The endpoint is a dry run. It reuses the router's eligibility filter,
+degradation ladder and sort for a request with no body, then stops before
+dispatch: no upstream request is made, no quota is taken, no spend row is
+written, no breaker is updated and no session is pinned. A test snapshots the
+store and the live state (quota, spend, breakers, decisions, stickiness) before
+and after the call and asserts they are equal. When the gateway is not
+answering, the command prints the same `not serving (<reason>)` line as
+`doctor` and exits non-zero instead of rendering a stale table.
+
 ## Docs
 
 - [`docs/DESIGN.md`](docs/DESIGN.md) — components, lifecycle, failure semantics, cost model

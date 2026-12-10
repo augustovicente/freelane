@@ -683,6 +683,62 @@ fn golden_routing_table_covers_twenty_shapes_across_three_modes() {
     assert_eq!(checked, 60, "20 shapes x 3 modes");
 }
 
+/// M19: the dry run must rank exactly what the real decision picks. The same
+/// golden table and the same request bodies are used, so a drift in either the
+/// ladder or the sort fails here, not just in the new command's tests.
+#[test]
+fn route_preview_ranks_the_golden_choice() {
+    let catalog = standard_catalog();
+    let live = TestLive::default();
+
+    let mut checked = 0;
+    for shape in shapes() {
+        if shape.pin || shape.name == "empty-pool" {
+            continue;
+        }
+        for mode in ["free", "low", "best"] {
+            let model = if shape.class_long {
+                format!("{mode}-long")
+            } else {
+                mode.to_owned()
+            };
+            let label = format!("{}/{model}", shape.name);
+            // A fresh router keeps the switch memory equal for both calls.
+            let router = standard_router();
+            let preview = router
+                .route_preview_with_body(&model, &shape.body, &catalog, &live)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let result = choose(&router, &live, &catalog, &model, None, &shape.body);
+            match result {
+                Ok(decision) => {
+                    let top = preview
+                        .candidates
+                        .first()
+                        .unwrap_or_else(|| panic!("{label}: no candidate"));
+                    assert_eq!(top.rank, 1, "{label}");
+                    assert_eq!(
+                        (top.provider.as_str(), top.model.as_str()),
+                        (decision.provider_id.as_str(), decision.model_id.as_str()),
+                        "{label}"
+                    );
+                    assert!(
+                        (top.score - decision.score).abs() < 1e-12,
+                        "{label}: preview {} vs decision {}",
+                        top.score,
+                        decision.score
+                    );
+                }
+                Err(_) => assert!(
+                    preview.candidates.is_empty(),
+                    "{label}: preview found candidates for a 503"
+                ),
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 54, "18 non-pin, non-empty shapes x 3 modes");
+}
+
 #[test]
 fn free_never_selects_a_paid_model_even_when_it_scores_higher() {
     let catalog = standard_catalog();

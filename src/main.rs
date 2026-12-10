@@ -57,6 +57,32 @@ enum Command {
     },
 
     ///
+    /// Show the ranked candidate set a mode would route over, and why every
+    /// other model is excluded. Reads the running gateway; nothing is
+    /// dispatched upstream.
+    Models {
+        /// Mode or `<mode>-<class>` id (defaults to `auto`).
+        #[arg(value_name = "MODEL")]
+        model: Option<String>,
+
+        /// Only this provider's candidates and exclusions.
+        #[arg(long, value_name = "ID")]
+        provider: Option<String>,
+
+        /// Machine-readable output: the `/_system/route` shape, unmodified.
+        #[arg(long)]
+        json: bool,
+
+        /// Show at most N candidates. Absent by default: nothing is truncated.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+
+        /// Config path (defaults to ./lanemux.toml, then ~/.config).
+        #[arg(long, short, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+
+    ///
     /// Show this month's spend per mode and provider, and how much is estimated.
     Spend {
         /// State database (defaults to the platform state directory).
@@ -332,6 +358,22 @@ async fn main() -> anyhow::Result<()> {
                 history,
                 once,
                 width,
+            })
+            .await?;
+        }
+        Command::Models {
+            model,
+            provider,
+            json,
+            limit,
+            config,
+        } => {
+            lanemux::models::run(lanemux::models::ModelsOptions {
+                config_path: config,
+                model,
+                provider,
+                json,
+                limit,
             })
             .await?;
         }
