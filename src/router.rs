@@ -1120,8 +1120,15 @@ impl Router {
         // once-per-family log line is skipped too, and the decision log,
         // switch memory, quota, spend, breakers and stickiness are untouched.
         let selection = self.selection(&mode, class, &request, catalog, live, None, true);
-        let mut candidates = Vec::with_capacity(selection.attempt.candidates.len());
-        for (index, candidate) in selection.attempt.candidates.iter().enumerate() {
+        // `attempt` sorts for selection, where a proven endpoint outranks an
+        // unproven one before the score is compared. The preview reports a
+        // true score order instead: rank 8 must never claim to beat rank 9
+        // while scoring lower. Routing still uses the selection order and is
+        // unchanged.
+        let mut ordered = selection.attempt.candidates;
+        ordered.sort_by(compare_preview_candidates);
+        let mut candidates = Vec::with_capacity(ordered.len());
+        for (index, candidate) in ordered.iter().enumerate() {
             candidates.push(route_candidate(
                 index + 1,
                 candidate,
@@ -2369,6 +2376,25 @@ fn compare_candidates(left: &Candidate, right: &Candidate) -> std::cmp::Ordering
     score
         // At equal scores, proven quality outranks unknown quality.
         .then(right.quality_known.cmp(&left.quality_known))
+        .then(left.expected_cost.total_cmp(&right.expected_cost))
+        .then(right.headroom.total_cmp(&left.headroom))
+        .then(left.switches.cmp(&right.switches))
+        .then(left.provider_id.cmp(&right.provider_id))
+        .then(left.model_id.cmp(&right.model_id))
+}
+
+/// Preview order: descending by the score the router reports, with the same
+/// deterministic tie-breaks `compare_candidates` applies after the score.
+/// Provenance is deliberately not a primary key here: `rank` is the true
+/// position in a globally descending score order, so a higher score can never
+/// sit below a lower one. Selection still uses `compare_candidates`.
+fn compare_preview_candidates(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
+    let score = if (left.score - right.score).abs() <= SCORE_EPSILON {
+        std::cmp::Ordering::Equal
+    } else {
+        right.score.total_cmp(&left.score)
+    };
+    score
         .then(left.expected_cost.total_cmp(&right.expected_cost))
         .then(right.headroom.total_cmp(&left.headroom))
         .then(left.switches.cmp(&right.switches))

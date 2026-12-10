@@ -710,6 +710,17 @@ fn route_preview_ranks_the_golden_choice() {
             let preview = router
                 .route_preview_with_body(&model, &shape.body, &catalog, &live)
                 .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let scores = preview
+                .candidates
+                .iter()
+                .map(|candidate| candidate.score)
+                .collect::<Vec<_>>();
+            let mut descending = scores.clone();
+            descending.sort_by(|left, right| right.total_cmp(left));
+            assert_eq!(scores, descending, "{label}: scores not descending");
+            for (index, candidate) in preview.candidates.iter().enumerate() {
+                assert_eq!(candidate.rank, index + 1, "{label}: rank gap");
+            }
             let result = choose(&router, &live, &catalog, &model, None, &shape.body);
             match result {
                 Ok(decision) => {
