@@ -70,8 +70,10 @@ copilot: metered (51/200 this month)
 order, so its rank 1 and the live choice name the same endpoint. Every metered
 row carries `metered` in `why`, plus `deprioritised` when an unmetered
 candidate exists or `metered-fallback` when none does; `terms.demoted` carries
-the same fact for machine readers. `low` and `best` mark the row `metered`
-without a demotion, matching their live selection.
+the same fact for machine readers. In a demoted row `SCORE` prints the
+effective score (projected below the lowest unmetered score) and `why` keeps
+the raw one; `effective_score` is the same value in JSON. `low` and `best`
+mark the row `metered` without a demotion, so `SCORE` and `score` stay equal.
 
 ### Compression
 
@@ -312,13 +314,15 @@ applied.
 `GET /_system/route?model=auto`, which runs the eligibility filter, the
 degradation ladder and the scorer for a request with no body, then stops: no
 upstream call, no quota or spend row, no breaker update, no sticky entry. The
-reply lists every candidate in the router's effective order, with `score`,
-`terms` and `why`, and every exclusion grouped by reason with a count in the
-text view — the complete set, never a sample. `free`'s metered demotion is the
-first key of that order (unmetered before metered, then descending score), so
-rank 1 is the endpoint a live `free` request chooses; `low` and `best` do not
-demote. Selection also prefers an endpoint whose admission probe passed; the
-`proven`/`unproven` token in `why` marks that when it matters.
+reply lists every candidate in the router's effective order, with `score`
+(raw), `effective_score` (the value `SCORE` prints), `terms` and `why`, and
+every exclusion grouped by reason with a count in the text view — the complete
+set, never a sample. `free`'s metered demotion is the first key of that order
+(unmetered before metered, then descending score), so rank 1 is the endpoint a
+live `free` request chooses and its printed score is the live decision score;
+`low` and `best` do not demote. Selection also prefers an endpoint whose
+admission probe passed; the `proven`/`unproven` token in `why` marks that when
+it matters.
 
 ## 3b. Response normalisation
 

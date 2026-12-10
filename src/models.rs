@@ -50,7 +50,12 @@ struct CandidateView {
     rank: usize,
     provider: String,
     model: String,
+    /// The raw objective score.
     score: f64,
+    /// The ordered score to print. Older gateways omit it; fall back to
+    /// `score`.
+    #[serde(default)]
+    effective_score: Option<f64>,
     #[serde(default)]
     why: Vec<String>,
 }
@@ -214,7 +219,7 @@ fn render(response: &RouteResponse, limit: Option<usize>) -> String {
             candidate.rank,
             format!("{}/{}", candidate.provider, candidate.model),
             candidate.provider,
-            candidate.score,
+            candidate.effective_score.unwrap_or(candidate.score),
             candidate.why.join(" · ")
         ));
     }
@@ -249,8 +254,9 @@ fn render(response: &RouteResponse, limit: Option<usize>) -> String {
 
     out.push('\n');
     out.push_str(
-        "SCORE is the mode's objective score, not a quality number: it weighs the mode's \
-         primary term, health and any scarcity or confidence penalty.\n",
+        "SCORE is the ordered score the mode used, not a quality number: it weighs the mode's \
+         primary term, health and any scarcity or confidence penalty, and applies the metered \
+         demotion where `free` does.\n",
     );
     if response.model.ends_with("-raw") && response.model != response.mode {
         out.push_str(
@@ -484,6 +490,7 @@ mod tests {
                     provider: "copilot".to_owned(),
                     model: "gpt-4.1".to_owned(),
                     score: 0.895,
+                    effective_score: None,
                     why: vec![
                         "quality 0.94".to_owned(),
                         "health 0.97".to_owned(),
@@ -495,6 +502,7 @@ mod tests {
                     provider: "openrouter".to_owned(),
                     model: "nvidia/nemotron-3-ultra:free".to_owned(),
                     score: 0.842,
+                    effective_score: None,
                     why: vec!["quality 0.71".to_owned(), "health 0.80".to_owned()],
                 },
             ],
@@ -642,6 +650,69 @@ mod tests {
         }
     }
 
+    fn printed_scores(text: &str) -> Vec<f64> {
+        text.lines()
+            .filter_map(|line| {
+                let tokens = line.split_whitespace().collect::<Vec<_>>();
+                if tokens.len() > 4 && tokens[0].parse::<usize>().is_ok() {
+                    tokens[3].parse().ok()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_printed_score_is_the_ordered_score_and_never_ascends() {
+        let mut response = response();
+        response.candidates = vec![
+            CandidateView {
+                rank: 1,
+                provider: "openrouter".to_owned(),
+                model: "nvidia/nemotron-3-nano:free".to_owned(),
+                score: 0.647,
+                effective_score: Some(0.647),
+                why: vec!["quality 0.76".to_owned(), "health 1.00".to_owned()],
+            },
+            CandidateView {
+                rank: 2,
+                provider: "copilot".to_owned(),
+                model: "gpt-4.1".to_owned(),
+                score: 0.867,
+                effective_score: Some(0.612),
+                why: vec![
+                    "quality 0.94".to_owned(),
+                    "metered".to_owned(),
+                    "deprioritised (raw 0.867, effective 0.612)".to_owned(),
+                ],
+            },
+            CandidateView {
+                rank: 3,
+                provider: "copilot".to_owned(),
+                model: "gpt-4o".to_owned(),
+                score: 0.856,
+                effective_score: Some(0.604),
+                why: vec![
+                    "quality 0.92".to_owned(),
+                    "metered".to_owned(),
+                    "deprioritised (raw 0.856, effective 0.604)".to_owned(),
+                ],
+            },
+        ];
+
+        let text = render(&response, None);
+        let scores = printed_scores(&text);
+        assert_eq!(scores, vec![0.647, 0.612, 0.604], "{text}");
+        assert!(
+            scores.windows(2).all(|pair| pair[0] >= pair[1]),
+            "SCORE ascends: {scores:?}"
+        );
+        assert!(text.contains("raw 0.867"), "{text}");
+        assert!(text.contains("effective 0.612"), "{text}");
+        assert!(text.contains("ordered score"), "{text}");
+    }
+
     #[test]
     fn the_table_is_ranked_and_the_footer_separates_score_from_quality() {
         let text = render(&response(), None);
@@ -650,7 +721,7 @@ mod tests {
         assert!(text.contains("0.895"));
         assert!(text.contains("quality 0.94 · health 0.97 · scarcity 0.57"));
         assert!(text.contains("openrouter/amazon/nova-lite-v1"));
-        assert!(text.contains("SCORE is the mode's objective score, not a quality number"));
+        assert!(text.contains("SCORE is the ordered score the mode used, not a quality number"));
         assert!(text.contains("complete set"));
     }
 

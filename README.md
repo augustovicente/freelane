@@ -236,8 +236,8 @@ auto  →  mode free  ·  42 candidates  ·  644 excluded
    1  opencode/deepseek-v4.1-flash-free         opencode    0.690  quality 0.84 · health 1.00 · scarcity 0.80 · unproven 0.85
    2  opencode-go/deepseek-v4.1-flash-free      opencode-go  0.690  quality 0.84 · health 1.00 · scarcity 0.80 · unproven 0.85
    …
-  35  copilot/gpt-4.1                           copilot     0.867  quality 0.94 · health 1.00 · scarcity 0.60 · proven · metered · deprioritised
-  36  copilot/gpt-4o                            copilot     0.856  quality 0.92 · health 1.00 · scarcity 0.60 · proven · metered · deprioritised
+  35  copilot/gpt-4.1                           copilot     0.492  quality 0.94 · health 1.00 · scarcity 0.60 · proven · metered · deprioritised (raw 0.867, effective 0.492)
+  36  copilot/gpt-4o                            copilot     0.485  quality 0.92 · health 1.00 · scarcity 0.60 · proven · metered · deprioritised (raw 0.856, effective 0.485)
 
 EXCLUDED (644)
 
@@ -255,7 +255,7 @@ EXCLUDED (644)
   context too small — 13
   admission failed — 7
 
-SCORE is the mode's objective score, not a quality number: it weighs the mode's primary term, health and any scarcity or confidence penalty.
+SCORE is the ordered score the mode used, not a quality number: it weighs the mode's primary term, health and any scarcity or confidence penalty, and applies the metered demotion where `free` does.
 Candidates plus exclusions are the complete set the router considered; nothing is capped or sampled.
 ```
 
@@ -264,10 +264,12 @@ live choice read that one order. Outside `free` it is descending score with
 the deterministic tie-breaks (cheaper, more headroom, fewer switches, then id).
 In `free`, a metered provider is a documented first key: every unmetered
 candidate sorts before every metered one, then each side descends by score.
-That is why a `0.867` row can sit below a `0.690` one — the `why` says
-`metered · deprioritised`, and rank 1 is exactly the endpoint the live router
-picks. When no unmetered endpoint is eligible, the metered model is rank 1 and
-carries `metered-fallback`, matching the live decision.
+`SCORE` prints the ordered value, so the metered row is projected below the
+last unmetered score and the column never ascends; the raw value stays in
+`WHY` (`deprioritised (raw 0.867, effective 0.492)`) and in `--json`'s `score`,
+next to `effective_score`. When no unmetered endpoint is eligible, the metered
+model is rank 1 at its raw score and carries `metered-fallback`, matching the
+live decision.
 
 Every exclusion is kept. The text view groups them by reason, largest group
 first, with counts in the header and alphabetical rows inside each group; each
@@ -276,10 +278,10 @@ context gap, breaker or quota window). The group counts always sum to the
 `EXCLUDED (N)` total, and nothing is truncated by default. `--limit N` is the
 explicit opt-in for a shorter candidate list; exclusions are never limited. `--provider acme`
 restricts both sections, and `--json` prints the endpoint shape unchanged: `{
-model, mode, candidates: [{ rank, provider, model, score, terms, why }],
-excluded: [{ provider, model, reason }] }`. A `-raw` id (for example
-`auto-raw`) notes that compression is off for the request while the candidate
-set is identical.
+model, mode, candidates: [{ rank, provider, model, score, effective_score,
+terms, why }], excluded: [{ provider, model, reason }] }`. A `-raw` id (for
+example `auto-raw`) notes that compression is off for the request while the
+candidate set is identical.
 
 The endpoint is a dry run. It reuses the router's eligibility filter,
 degradation ladder and sort for a request with no body, then stops before

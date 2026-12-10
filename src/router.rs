@@ -38,6 +38,10 @@ pub const DEFAULT_HEDGE_AFTER_MS: u64 = 900;
 pub const DEFAULT_STICKY_TTL_MINUTES: u64 = 30;
 const SWITCH_WINDOW_MS: i64 = 5 * 60 * 1_000;
 const SCORE_EPSILON: f64 = 1e-12;
+/// The printed score of a demoted metered candidate stops this fraction below
+/// the lowest unmetered one, so `SCORE` is strictly non-increasing across the
+/// demotion boundary.
+const METERED_DISPLAY_HEADROOM: f64 = 0.95;
 /// Maximum fraction of a score a nearly-empty metered pool may lose. The
 /// curve is quadratic and starts at `SCARCITY_KNEE`, so a pool with most of
 /// its allowance left keeps its quality advantage.
@@ -555,15 +559,20 @@ pub struct Excluded {
 }
 
 /// One candidate in `/_system/route`, already ranked as the router would rank
-/// it. `score` is the raw objective score, never a quality number; `rank` is
-/// the position in the mode's effective order (the `free`/metered key, then
-/// score) and `terms`/`why` explain how the score was built.
+/// it. `score` is the raw objective score, never a quality number;
+/// `effective_score` is the display value the ordering projects it to (equal
+/// outside `free`'s metered demotion), and `rank` is the position in the mode's
+/// effective order. `terms`/`why` explain how the score was built.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RouteCandidate {
     pub rank: usize,
     pub provider: String,
     pub model: String,
+    /// The raw objective score, also carried in `terms`.
     pub score: f64,
+    /// The score printed in the `SCORE` column: raw except for a demoted
+    /// metered candidate, which is projected below every unmetered one.
+    pub effective_score: f64,
     pub terms: RouteTerms,
     /// One phrase per material term, for a one-line `WHY` column.
     pub why: Vec<String>,
@@ -1143,6 +1152,7 @@ impl Router {
         } else {
             None
         };
+        let effective_scores = display_scores(&selection.mode, &ordered);
         let mut candidates = Vec::with_capacity(ordered.len());
         for (index, candidate) in ordered.iter().enumerate() {
             candidates.push(route_candidate(
@@ -1151,6 +1161,7 @@ impl Router {
                 &selection.mode,
                 class,
                 metered_marker,
+                effective_scores[index],
             ));
         }
 
@@ -2284,16 +2295,25 @@ fn route_candidate(
     mode: &Mode,
     class: Class,
     metered_marker: Option<&str>,
+    effective_score: f64,
 ) -> RouteCandidate {
     let terms = route_terms(mode, class, candidate);
     let mut why = terms.phrases();
     // `free` demotes metered candidates below unmetered ones; the table must
-    // show why an otherwise higher-scoring row is not the choice, and label
-    // the fallback when no unmetered candidate exists.
+    // show why an otherwise higher-scoring row is not the choice, label the
+    // fallback when no unmetered candidate exists, and keep the raw number
+    // inspectable when the printed score is the demoted one.
     if candidate.metered {
         why.push("metered".to_owned());
         if let Some(marker) = metered_marker {
-            why.push(marker.to_owned());
+            if (candidate.score - effective_score).abs() > SCORE_EPSILON {
+                why.push(format!(
+                    "{marker} (raw {:.3}, effective {:.3})",
+                    candidate.score, effective_score
+                ));
+            } else {
+                why.push(marker.to_owned());
+            }
         }
     }
     RouteCandidate {
@@ -2301,9 +2321,67 @@ fn route_candidate(
         provider: candidate.provider_id.clone(),
         model: candidate.model_id.clone(),
         score: candidate.score,
+        effective_score,
         why,
         terms,
     }
+}
+
+/// The value printed in `SCORE`. Outside `free` it is the raw objective score.
+/// In `free`, unmetered rows keep their score; metered rows are projected into
+/// the band ending `METERED_DISPLAY_HEADROOM` below the lowest unmetered score,
+/// proportionally to their raw score so their internal order is preserved.
+/// With no unmetered row the metered fallback keeps its raw score, so rank 1
+/// still matches the live decision. This is presentation only: the order was
+/// already computed and is unchanged.
+fn display_scores(mode: &Mode, ordered: &[Candidate]) -> Vec<f64> {
+    let mut scores = ordered
+        .iter()
+        .map(|candidate| candidate.score)
+        .collect::<Vec<_>>();
+    if !mode.prefers_unmetered() {
+        return scores;
+    }
+    let Some(lowest_unmetered) = ordered
+        .iter()
+        .rev()
+        .find(|candidate| !candidate.metered)
+        .map(|candidate| candidate.score)
+    else {
+        return scores;
+    };
+    // A negative cap can only come from a malformed catalog (a negative
+    // price under a cost objective). Keep the column non-increasing by
+    // pinning every demoted row to the cap rather than inventing a positive
+    // projection above it.
+    if lowest_unmetered <= 0.0 {
+        for (index, candidate) in ordered.iter().enumerate() {
+            if candidate.metered {
+                scores[index] = lowest_unmetered;
+            }
+        }
+        return scores;
+    }
+    let highest_metered = ordered
+        .iter()
+        .filter(|candidate| candidate.metered)
+        .map(|candidate| candidate.score)
+        .fold(0.0, f64::max);
+    if highest_metered <= 0.0 {
+        for (index, candidate) in ordered.iter().enumerate() {
+            if candidate.metered {
+                scores[index] = lowest_unmetered * METERED_DISPLAY_HEADROOM;
+            }
+        }
+        return scores;
+    }
+    let scale = lowest_unmetered * METERED_DISPLAY_HEADROOM / highest_metered;
+    for (index, candidate) in ordered.iter().enumerate() {
+        if candidate.metered {
+            scores[index] = (candidate.score * scale).max(0.0);
+        }
+    }
+    scores
 }
 
 fn route_terms(mode: &Mode, class: Class, candidate: &Candidate) -> RouteTerms {

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `lanemux models` prints the ordered score in `SCORE`: outside `free` it is
+  the raw objective score, and a `free`-demoted metered row is projected below
+  the lowest unmetered score so the column never ascends. The raw value stays
+  in `why` (`deprioritised (raw 0.867, effective 0.492)`) and in JSON as
+  `score`, next to `effective_score`. `low` and `best` print exactly the old
+  numbers.
 - `lanemux models` and the live router now read one candidate order, so the
   dry run's rank 1 is the endpoint the running gateway actually chooses. In
   `free`, the metered demotion is the first key of that shared order instead of
@@ -9,8 +15,7 @@
   score with the deterministic tie-breaks, and `low`/`best` do not demote.
   Metered rows say `metered · deprioritised` when an unmetered candidate is
   present and `metered-fallback` when they are rank 1 because nothing else is
-  eligible. Live routing is unchanged; the score column stays the raw objective
-  score.
+  eligible. Live routing is unchanged.
 - `lanemux models` reports a single deterministic candidate order instead of
   inheriting provider/provenance grouping: rank is the router's order
   position, with the deterministic tie-breaks (cheaper, more headroom, fewer

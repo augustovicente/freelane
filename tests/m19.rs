@@ -271,6 +271,12 @@ fn the_ranked_first_candidate_is_the_router_choice() {
             top.score,
             decision.score
         );
+        assert!(
+            (top.effective_score - decision.score).abs() < 1e-12,
+            "{mode}: printed {} vs decision {}",
+            top.effective_score,
+            decision.score
+        );
         // The terms describe the same score the router used, not a re-round.
         assert!(top.why.iter().any(|phrase| phrase.starts_with("quality ")));
         assert!(top.why.iter().any(|phrase| phrase.starts_with("health ")));
@@ -538,10 +544,19 @@ async fn json_output_parses_and_contains_both_arrays() {
     assert!(!excluded.is_empty(), "{body}");
 
     let first = &candidates[0];
-    for field in ["rank", "provider", "model", "score", "terms", "why"] {
+    for field in [
+        "rank",
+        "provider",
+        "model",
+        "score",
+        "effective_score",
+        "terms",
+        "why",
+    ] {
         assert!(!first[field].is_null(), "missing {field}: {first}");
     }
     assert_eq!(first["rank"], 1);
+    assert!(first["score"].is_number() && first["effective_score"].is_number());
     assert!(first["terms"]["objective"].is_string());
     for field in ["primary", "quality", "cost", "health", "scarcity"] {
         assert!(first["terms"][field].is_number(), "missing terms.{field}");
@@ -604,10 +619,7 @@ async fn every_known_model_appears_once_and_the_counts_agree() {
         )),
         "{text}"
     );
-    assert!(
-        text.contains("SCORE is the mode's objective score"),
-        "{text}"
-    );
+    assert!(text.contains("SCORE is the ordered score"), "{text}");
     assert!(
         text.contains("complete set the router considered"),
         "{text}"
@@ -928,14 +940,14 @@ fn metered_catalog(include_unmetered: bool) -> Catalog {
     }
 }
 
-fn selected_by(router: &Router, mode: &str, catalog: &Catalog) -> (String, String) {
+fn live_decision(router: &Router, mode: &str, catalog: &Catalog) -> (String, String, f64) {
     let request = router
         .request(mode, None, &json!({}))
         .expect("route request");
     let decision = router
         .choose_with(&request, catalog, &OpenState)
         .expect("routing decision");
-    (decision.provider_id, decision.model_id)
+    (decision.provider_id, decision.model_id, decision.score)
 }
 
 /// M19c: rank 1 is the endpoint the live router picks, even when a metered
@@ -949,7 +961,7 @@ fn free_preview_rank_one_is_the_live_choice_with_a_metered_decoy() {
         .expect("free preview");
 
     let top = &preview.candidates[0];
-    let (provider, model) = selected_by(&router, "free", &catalog);
+    let (provider, model, decision_score) = live_decision(&router, "free", &catalog);
     assert_eq!(
         (top.provider.as_str(), top.model.as_str()),
         (provider.as_str(), model.as_str())
@@ -957,6 +969,8 @@ fn free_preview_rank_one_is_the_live_choice_with_a_metered_decoy() {
     assert_eq!(top.provider, "openrouter");
     assert!(!top.terms.demoted);
     assert_eq!(top.model, "gemma-7b");
+    assert!((top.effective_score - top.score).abs() < 1e-12);
+    assert!((top.effective_score - decision_score).abs() < 1e-12);
 
     let metered = preview
         .candidates
@@ -967,9 +981,20 @@ fn free_preview_rank_one_is_the_live_choice_with_a_metered_decoy() {
         metered.score > top.score,
         "the metered decoy must score higher"
     );
+    assert!(
+        metered.effective_score < top.effective_score,
+        "the printed score must be below the unmetered winner"
+    );
+    assert!(
+        metered.effective_score < metered.score,
+        "the printed score must be the demoted one"
+    );
     assert!(metered.why.contains(&"metered".to_owned()), "{metered:?}");
     assert!(
-        metered.why.contains(&"deprioritised".to_owned()),
+        metered
+            .why
+            .iter()
+            .any(|term| term.starts_with("deprioritised (raw ")),
         "{metered:?}"
     );
     assert_eq!(metered.rank, 2);
@@ -987,13 +1012,15 @@ fn free_preview_rank_one_is_a_metered_fallback_when_nothing_else_serves() {
 
     assert_eq!(preview.candidates.len(), 1);
     let top = &preview.candidates[0];
-    let (provider, model) = selected_by(&router, "free", &catalog);
+    let (provider, model, decision_score) = live_decision(&router, "free", &catalog);
     assert_eq!(
         (top.provider.as_str(), top.model.as_str()),
         (provider.as_str(), model.as_str())
     );
     assert_eq!(top.provider, "copilot");
     assert!(top.terms.demoted);
+    assert!((top.effective_score - top.score).abs() < 1e-12);
+    assert!((top.effective_score - decision_score).abs() < 1e-12);
     assert!(top.why.contains(&"metered".to_owned()), "{top:?}");
     assert!(top.why.contains(&"metered-fallback".to_owned()), "{top:?}");
     assert!(!top.why.contains(&"deprioritised".to_owned()), "{top:?}");
@@ -1012,12 +1039,17 @@ fn low_and_best_do_not_demote_metered_models() {
             .route_preview(mode, &catalog, &OpenState)
             .expect("preview");
         let top = &preview.candidates[0];
-        let (provider, model) = selected_by(&router, mode, &catalog);
+        let (provider, model, decision_score) = live_decision(&router, mode, &catalog);
         assert_eq!(
             (top.provider.as_str(), top.model.as_str()),
             (provider.as_str(), model.as_str())
         );
         assert_eq!(top.provider, "copilot", "{mode}");
+        assert!((top.effective_score - top.score).abs() < 1e-12, "{mode}");
+        assert!(
+            (top.effective_score - decision_score).abs() < 1e-12,
+            "{mode}"
+        );
         assert!(top.why.contains(&"metered".to_owned()), "{mode}: {top:?}");
         assert!(
             !top.why.contains(&"deprioritised".to_owned()),
@@ -1036,6 +1068,12 @@ fn low_and_best_do_not_demote_metered_models() {
         let mut descending = scores.clone();
         descending.sort_by(|left, right| right.total_cmp(left));
         assert_eq!(scores, descending, "{mode}: not score-descending");
+        for candidate in &preview.candidates {
+            assert!(
+                (candidate.effective_score - candidate.score).abs() < 1e-12,
+                "{mode}: nothing is demoted, so SCORE must equal the raw score"
+            );
+        }
     }
 }
 
@@ -1115,9 +1153,22 @@ free = {{ kind = "all" }}
         .find(|candidate| candidate["provider"] == "copilot")
         .expect("metered candidate");
     assert_eq!(metered["rank"], 2);
+    assert!(top["score"].is_number() && top["effective_score"].is_number());
+    let top_score = top["effective_score"].as_f64().expect("top effective");
+    let raw = metered["score"].as_f64().expect("metered raw");
+    let effective = metered["effective_score"]
+        .as_f64()
+        .expect("metered effective");
+    assert!(raw > effective, "{metered}");
+    assert!(effective < top_score, "{metered}");
     let why = metered["why"].as_array().expect("why");
     assert!(why.iter().any(|term| term == "metered"), "{metered}");
-    assert!(why.iter().any(|term| term == "deprioritised"), "{metered}");
+    assert!(
+        why.iter().any(|term| term
+            .as_str()
+            .is_some_and(|term| term.starts_with("deprioritised (raw "))),
+        "{metered}"
+    );
 
     let response = client
         .post(format!("{base}/chat/completions"))
@@ -1142,9 +1193,9 @@ free = {{ kind = "all" }}
     handle.abort();
 }
 
-/// M19c: in `free` the effective order is (unmetered before metered, then
-/// descending score), which is the same key selection uses; the raw score is
-/// descending inside each side of the demotion.
+/// M19c/M19d: in `free` the effective order is (unmetered before metered,
+/// then descending score), and the printed `effective_score` is globally
+/// non-increasing with that order.
 #[test]
 fn free_rank_order_is_descending_under_the_effective_order() {
     let catalog = metered_catalog(true);
@@ -1159,11 +1210,25 @@ fn free_rank_order_is_descending_under_the_effective_order() {
             !left_demoted || right_demoted,
             "an unmetered row must not follow a metered one"
         );
+        assert!(
+            pair[0].effective_score >= pair[1].effective_score,
+            "printed SCORE ascends: {:?} then {:?}",
+            pair[0].effective_score,
+            pair[1].effective_score
+        );
         if left_demoted == right_demoted {
             assert!(
                 pair[0].score >= pair[1].score,
                 "raw score must descend within a metered partition"
             );
         }
+        if !left_demoted {
+            assert!((pair[0].effective_score - pair[0].score).abs() < 1e-12);
+        }
     }
+    let last = preview.candidates.last().expect("candidate");
+    assert!(
+        (last.effective_score - last.score).abs() < 1e-12 || last.terms.demoted,
+        "only a metered row may print a different score"
+    );
 }
