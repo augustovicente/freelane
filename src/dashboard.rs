@@ -738,7 +738,7 @@ fn money(usd: f64) -> String {
 
 /// Host formatting shared with `doctor`: `0.0.0.0` is printed as loopback, an
 /// IPv6 literal keeps its brackets.
-fn origin(bind: &str, port: u16) -> String {
+pub(crate) fn origin(bind: &str, port: u16) -> String {
     let host = match bind {
         "0.0.0.0" => "127.0.0.1".to_owned(),
         "::" | "[::]" => "[::1]".to_owned(),

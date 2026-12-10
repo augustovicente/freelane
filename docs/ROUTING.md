@@ -277,6 +277,16 @@ Every scored decision records the full breakdown in `/_system/decisions`:
 `latency`, `headroom`, `scarcity`, `affinity`, the final score and the weights
 applied.
 
+`lanemux models` asks for the same breakdown before dispatch. It reads
+`GET /_system/route?model=auto`, which runs the eligibility filter, the
+degradation ladder and the sort for a request with no body, then stops: no
+upstream call, no quota or spend row, no breaker update, no sticky entry. The
+reply lists every candidate ranked 1..N with `score`, `terms` and `why`, and
+every exclusion with the router's own reason — the complete set, never a
+sample. Proven candidates sort above unproven ones before the score is
+compared, so a lower score can legitimately outrank a higher one; the `why`
+line says which side of that line each candidate is on.
+
 ## 3b. Response normalisation
 
 Some model families wrap the settled answer in pseudo-XML (`<final_answer>`,

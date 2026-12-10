@@ -14,6 +14,7 @@ pub mod copilot;
 pub mod dashboard;
 pub mod mode;
 pub mod model;
+pub mod models;
 pub mod presets;
 pub mod pricing;
 pub mod provider;
