@@ -349,6 +349,7 @@ mod tests {
                 preference,
                 overrides: HashMap::new(),
             },
+            metered: false,
             direct_token_fallback: false,
         }
     }

@@ -678,6 +678,7 @@ mod tests {
             limits: Default::default(),
             headers: HeaderMap::new(),
             pricing: Default::default(),
+            metered: false,
             direct_token_fallback: false,
         };
         let error = map_provider_error(
@@ -707,6 +708,7 @@ mod tests {
             limits: Default::default(),
             headers: HeaderMap::new(),
             pricing: Default::default(),
+            metered: false,
             direct_token_fallback: false,
         };
         let message = map_provider_error(

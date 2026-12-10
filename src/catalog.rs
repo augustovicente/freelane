@@ -50,6 +50,9 @@ pub struct Endpoint {
     pub provider_id: String,
     pub model: UpstreamModel,
     pub free: bool,
+    /// Zero price per token, but a finite allowance. `free` mode prefers any
+    /// unmetered zero-price endpoint over this one.
+    pub metered: bool,
     /// The price that admission and spend actually use, with provenance.
     pub price: Option<ResolvedPrice>,
     /// Admission gate state. M4 refuses to route models that have not passed
@@ -73,6 +76,8 @@ pub struct ProviderStatus {
     pub free_count: usize,
     pub error: Option<String>,
     pub free_rule: FreeRule,
+    /// The provider's `metered` attribute, surfaced to `models` and `doctor`.
+    pub metered: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -372,6 +377,7 @@ fn assemble(
                 provider_id: provider.id.clone(),
                 model: resolved_model,
                 free,
+                metered: spec.is_some_and(|spec| spec.metered),
                 price,
                 admission: AdmissionStatus::Pending,
                 observed: None,
@@ -386,6 +392,7 @@ fn assemble(
             free_count,
             error: provider.error,
             free_rule: provider.free_rule,
+            metered: spec.is_some_and(|spec| spec.metered),
         });
     }
 
@@ -444,6 +451,7 @@ mod tests {
             limits: Default::default(),
             headers: HeaderMap::new(),
             pricing: Default::default(),
+            metered: false,
             direct_token_fallback: false,
         }))
     }
@@ -535,6 +543,7 @@ mod tests {
                 capabilities: Capabilities::default(),
             },
             free: true,
+            metered: false,
             price: None,
             admission: AdmissionStatus::Pending,
             observed: None,

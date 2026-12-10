@@ -430,6 +430,11 @@ fn build_provider(
         ),
         None => None,
     };
+    // A preset may declare the "zero price, finite allowance" shape; an
+    // explicit `metered` in the provider block always wins.
+    let metered = raw
+        .metered
+        .unwrap_or_else(|| preset.is_some_and(|preset| preset.metered));
 
     if let (Some(table), Some(explicit)) = (table_id, raw.id.as_deref()) {
         if table != explicit {
@@ -635,6 +640,7 @@ fn build_provider(
         limits,
         headers,
         pricing,
+        metered,
         direct_token_fallback,
     }))
 }
@@ -1127,6 +1133,9 @@ struct RawProvider {
     headers: Option<BTreeMap<String, String>>,
     pricing: Option<RawProviderPricing>,
     enabled: Option<bool>,
+    /// Zero price per token, but a finite allowance. Defaults to the preset's
+    /// value; only the Copilot preset sets it.
+    metered: Option<bool>,
     /// GitHub Copilot only, default false. Never read from the environment.
     direct_token_fallback: Option<bool>,
 }

@@ -242,6 +242,8 @@ pub struct DetectedProvider {
     pub free: FreeRule,
     pub limits: Limits,
     pub pricing: PricePreference,
+    /// Zero price per token, but a finite allowance (the Copilot preset).
+    pub metered: bool,
     pub preset: Option<String>,
 }
 
@@ -257,6 +259,7 @@ impl std::fmt::Debug for DetectedProvider {
             .field("free", &self.free)
             .field("limits", &self.limits)
             .field("pricing", &self.pricing)
+            .field("metered", &self.metered)
             .field("preset", &self.preset)
             .finish()
     }
@@ -385,6 +388,7 @@ fn detect_auth_store(env: &SetupEnv, notes: &mut Vec<String>) -> Vec<DetectedPro
             free: free_rule(preset),
             limits: limits(preset),
             pricing: preset.pricing,
+            metered: preset.metered,
             preset: Some(preset.name.to_owned()),
         });
     }
@@ -417,6 +421,7 @@ fn detect_env(env: &SetupEnv, notes: &mut Vec<String>) -> Vec<DetectedProvider> 
                 free: free_rule(preset),
                 limits: limits(preset),
                 pricing: preset.pricing,
+                metered: preset.metered,
                 preset: Some(preset.name.to_owned()),
             });
         } else if *id == "openai" {
@@ -429,6 +434,7 @@ fn detect_env(env: &SetupEnv, notes: &mut Vec<String>) -> Vec<DetectedProvider> 
                 free: FreeRule::None,
                 limits: Limits::default(),
                 pricing: PricePreference::Provider,
+                metered: false,
                 preset: None,
             });
         }
@@ -484,6 +490,7 @@ fn local_provider(
         free: free_rule(preset),
         limits: limits(preset),
         pricing: preset.pricing,
+        metered: preset.metered,
         preset: Some(preset.name.to_owned()),
     }
 }
@@ -505,6 +512,7 @@ fn detect_copilot(env: &SetupEnv) -> Option<DetectedProvider> {
         free: free_rule(preset),
         limits: limits(preset),
         pricing: preset.pricing,
+        metered: preset.metered,
         preset: Some(preset.name.to_owned()),
     })
 }
@@ -537,6 +545,7 @@ async fn detect_apple(env: &SetupEnv) -> Option<DetectedProvider> {
         free: free_rule(preset),
         limits: limits(preset),
         pricing: preset.pricing,
+        metered: preset.metered,
         preset: Some(preset.name.to_owned()),
     })
 }
@@ -819,6 +828,7 @@ async fn verify_one(
             preference: detected.pricing,
             overrides: HashMap::new(),
         },
+        metered: detected.metered,
         direct_token_fallback: copilot_direct && detected.id == "copilot",
     };
     let provider = HttpProvider::new(spec, client);
@@ -1055,6 +1065,11 @@ pub fn render_config_with_compression(
             DetectedAuth::None => out.push_str("auth = { type = \"none\" }\n"),
         }
         out.push_str(&format!("free = {}\n", render_free(&detected.free)));
+        // Zero price per token, finite allowance. Written explicitly because
+        // the generated block does not keep the preset reference.
+        if detected.metered {
+            out.push_str("metered = true\n");
+        }
         let limits = render_limits(&detected.limits);
         if !limits.is_empty() {
             out.push_str(&format!("limits = {{ {limits} }}\n"));
@@ -3039,6 +3054,7 @@ fn prompt_missing(_env: &SetupEnv, detection: &mut DetectReport, filter: &[Strin
             free: free_rule(preset),
             limits: limits(preset),
             pricing: preset.pricing,
+            metered: preset.metered,
             preset: Some(preset.name.to_owned()),
         });
     }
@@ -3133,6 +3149,7 @@ fn build_runtime_providers(
                     limits: detected.limits.clone(),
                     headers: Default::default(),
                     pricing: Default::default(),
+                    metered: detected.metered,
                     direct_token_fallback: false,
                 };
                 return Arc::new(UnavailableProvider::new(
@@ -3151,6 +3168,7 @@ fn build_runtime_providers(
                     preference: detected.pricing,
                     overrides: HashMap::new(),
                 },
+                metered: detected.metered,
                 direct_token_fallback: copilot_direct && detected.id == "copilot",
             };
             Arc::new(HttpProvider::new(spec, client.clone())) as Arc<dyn Provider>
@@ -3616,6 +3634,15 @@ pub async fn run_doctor(env: &SetupEnv) -> anyhow::Result<DoctorReport> {
         if let Some(error) = auth_error {
             report.lines.push(format!("  {}: {}", spec.id, error));
         }
+        // A metered provider is zero-price but not unbounded; doctor shows the
+        // allowance so `free` falling back to it is never a surprise.
+        if spec.metered {
+            report.lines.push(format!(
+                "  {}: metered ({})",
+                spec.id,
+                metered_summary(&db_path, &spec.id, env.clock.now_ms())
+            ));
+        }
         if spec.id == "copilot" {
             report.lines.push(format!(
                 "  copilot: direct_token_fallback = {}",
@@ -3743,6 +3770,30 @@ fn admission_summary(records: &[store::EvidenceRecord], provider: &str) -> Strin
         rows.len() - passed,
         reason.unwrap_or_else(|| "not probed".to_owned())
     )
+}
+
+/// The provider's own monthly allowance, for the `metered` doctor line. The
+/// seeded Copilot window carries its limit even when the config declares none.
+/// A window whose reset already passed is last month's, not this month's.
+fn metered_summary(database_path: &Path, provider: &str, now: i64) -> String {
+    let Ok(database) = store::Database::open_readonly(database_path) else {
+        return "allowance unknown this month".to_owned();
+    };
+    let Ok(rows) = database.load_quota() else {
+        return "allowance unknown this month".to_owned();
+    };
+    let Some(row) = rows.iter().find(|row| {
+        row.provider == provider
+            && row.kind == "monthly"
+            && row.window_start <= now
+            && now < row.reset_at
+    }) else {
+        return "allowance unknown this month".to_owned();
+    };
+    match row.limit {
+        Some(limit) => format!("{}/{} this month", row.used, limit),
+        None => format!("{} used this month", row.used),
+    }
 }
 
 fn quota_summary(database_path: &Path, limits: &crate::spec::Limits, provider: &str) -> String {
@@ -4134,6 +4185,55 @@ limits = { monthly = 200 }
         assert!(
             summary.contains("monthly"),
             "configured monthly hidden: {summary}"
+        );
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn doctor_reads_the_metered_monthly_allowance() {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        std::fs::create_dir_all(&directory).expect("test tmp");
+        let path = directory.join(format!("m20-doctor-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+
+        let config = Config::parse(
+            r#"
+[router]
+default_mode = "free"
+
+[providers.copilot]
+base_url = "http://127.0.0.1:9/v1"
+auth = { type = "none" }
+free = { kind = "all" }
+metered = true
+"#,
+        )
+        .expect("config");
+        let clock = Arc::new(crate::clock::ManualClock::new(1_767_225_600_000));
+        {
+            let state =
+                crate::state::RuntimeState::open(&path, &config, clock.clone()).expect("state");
+            state.seed_monthly_quota("copilot", 200, 51, 1_769_000_000_000);
+            state.flush();
+        }
+
+        let now = clock.now_ms();
+        assert_eq!(metered_summary(&path, "copilot", now), "51/200 this month");
+        assert_eq!(
+            metered_summary(&path, "other", now),
+            "allowance unknown this month"
+        );
+        // A window that already reset is last month's number, not this one.
+        assert_eq!(
+            metered_summary(&path, "copilot", 1_769_500_000_000),
+            "allowance unknown this month"
         );
 
         for suffix in ["", "-wal", "-shm"] {

@@ -239,6 +239,7 @@ fn provider(base: &str, auth: Arc<CopilotAuth>) -> HttpProvider {
         limits: Limits::default(),
         headers: Default::default(),
         pricing: ProviderPricing::default(),
+        metered: false,
         direct_token_fallback: false,
     };
     HttpProvider::with_copilot(
@@ -1142,6 +1143,7 @@ async fn the_provider_factory_no_longer_reports_copilot_as_unimplemented() {
         limits: Limits::default(),
         headers: Default::default(),
         pricing: ProviderPricing::default(),
+        metered: false,
         direct_token_fallback: false,
     };
     let provider =

@@ -341,6 +341,7 @@ async fn list_models(
                 "provider": &endpoint.provider_id,
                 "upstream_id": &endpoint.model.id,
                 "free": endpoint.free,
+                "metered": endpoint.metered,
                 "context_length": endpoint.model.context_length,
                 "capabilities": capabilities_json(endpoint.model.capabilities),
                 "admission": endpoint.admission.as_str(),
@@ -1104,6 +1105,7 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
                 "reachable": provider.reachable,
                 "models": provider.model_count,
                 "free_models": provider.free_count,
+                "metered": provider.metered,
                 "error": provider.error,
             })
         })
@@ -1263,6 +1265,7 @@ async fn catalog(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
                 "id": &endpoint.model.id,
                 "pinned_id": format!("{}/{}", endpoint.provider_id, endpoint.model.id),
                 "free": endpoint.free,
+                "metered": endpoint.metered,
                 "context_length": endpoint.model.context_length,
                 "capabilities": capabilities_json(endpoint.model.capabilities),
                 "pricing": price.map(|price| json!({

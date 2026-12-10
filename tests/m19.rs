@@ -72,6 +72,7 @@ fn endpoint(provider: &str, model: UpstreamModel) -> Endpoint {
         provider_index: 0,
         provider_id: provider.to_owned(),
         free: pricing.is_some_and(|pricing| pricing.is_zero()),
+        metered: false,
         price: pricing.map(|pricing| ResolvedPrice {
             pricing,
             source: PriceSource::Provider,
@@ -91,6 +92,7 @@ fn provider(id: &str, reachable: bool, models: usize) -> ProviderStatus {
         free_count: 0,
         error: (!reachable).then(|| "connection refused".to_owned()),
         free_rule: FreeRule::None,
+        metered: false,
     }
 }
 
@@ -746,4 +748,55 @@ fn class_ids_are_honoured() {
     assert_eq!(plain.mode, smart.mode);
     assert_eq!(smart.class, Class::Smart);
     assert_eq!(smart.model, "free-smart");
+}
+
+/// A metered candidate keeps its place in the list but carries the one-token
+/// `metered` marker, and `free` ranks it below every unmetered zero-price
+/// model even when its quality is much higher.
+#[test]
+fn a_metered_candidate_is_listed_with_the_metered_marker() {
+    let free = Some(price(0.0, 0.0));
+    let mut metered = endpoint(
+        "copilot",
+        upstream_model("gpt-4.1", 128_000, free, true, true),
+    );
+    metered.metered = true;
+    let mut unmetered = endpoint(
+        "openrouter",
+        upstream_model("gemma-7b", 128_000, free, true, true),
+    );
+    unmetered.provider_index = 1;
+    let catalog = Catalog {
+        endpoints: vec![metered, unmetered],
+        providers: vec![
+            provider("copilot", true, 1),
+            provider("openrouter", true, 1),
+        ],
+    };
+
+    let preview = router()
+        .route_preview("free", &catalog, &OpenState)
+        .expect("free preview");
+    assert_eq!(
+        candidate_ids(&preview),
+        vec![
+            ("openrouter".to_owned(), "gemma-7b".to_owned()),
+            ("copilot".to_owned(), "gpt-4.1".to_owned()),
+        ]
+    );
+    let metered = preview
+        .candidates
+        .iter()
+        .find(|candidate| candidate.provider == "copilot")
+        .expect("metered candidate");
+    assert!(metered.why.contains(&"metered".to_owned()), "{metered:?}");
+    let unmetered = preview
+        .candidates
+        .iter()
+        .find(|candidate| candidate.provider == "openrouter")
+        .expect("unmetered candidate");
+    assert!(
+        !unmetered.why.contains(&"metered".to_owned()),
+        "{unmetered:?}"
+    );
 }

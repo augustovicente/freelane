@@ -45,6 +45,8 @@ pub struct Preset {
     pub free: PresetFree,
     pub limits: PresetLimits,
     pub pricing: PricePreference,
+    /// Zero price per token, but a finite allowance. Only Copilot sets this.
+    pub metered: bool,
     /// M0 quirks live next to the value that needs them.
     pub notes: &'static str,
 }
@@ -72,6 +74,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::PricingZero,
         pricing: PricePreference::Provider,
         limits: limits(20, 50),
+        metered: false,
         notes: "widest free pool; /models is public so sync costs nothing",
     },
     Preset {
@@ -84,6 +87,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::PricingZero,
         pricing: PricePreference::Provider,
         limits: limits(20, 100),
+        metered: false,
         notes: "Zen reads x-api-key, not Authorization; /models prices are nested per Mtok; \
                 promotions rotate out without notice; 402 means evict, do not retry",
     },
@@ -97,6 +101,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::PricingZero,
         pricing: PricePreference::Provider,
         limits: limits(20, 100),
+        metered: false,
         notes: "same endpoint and x-api-key header as opencode; plan windows differ",
     },
     Preset {
@@ -115,6 +120,7 @@ pub const PRESETS: &[Preset] = &[
         // Verified 2026-12-07: /user reports the account host; individual
         // accounts use api.individual.githubcopilot.com and answer /models
         // with `Authorization: Bearer <github oauth token>`.
+        metered: true,
         notes: "monthly allowance, not a rate limit; token refresh 5 min before expiry",
     },
     Preset {
@@ -124,6 +130,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::All,
         pricing: PricePreference::AllFree,
         limits: NO_LIMITS,
+        metered: false,
         notes: "on-device floor: 3800-token context, no tools, no vision; needs lanemux-apple",
     },
     Preset {
@@ -133,6 +140,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::PricingZero,
         pricing: PricePreference::Provider,
         limits: limits(30, 1_000),
+        metered: false,
         notes: "very fast; free tier is per-model",
     },
     Preset {
@@ -142,6 +150,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::PricingZero,
         pricing: PricePreference::Provider,
         limits: limits(30, 1_000),
+        metered: false,
         notes: "fast",
     },
     Preset {
@@ -151,6 +160,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::Allow(&[]),
         pricing: PricePreference::Provider,
         limits: limits(20, 50),
+        metered: false,
         notes: "free list is explicit; list the models you can use",
     },
     Preset {
@@ -160,6 +170,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::Allow(&[]),
         pricing: PricePreference::Provider,
         limits: limits(20, 50),
+        metered: false,
         notes: "free list is explicit",
     },
     Preset {
@@ -169,6 +180,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::Allow(&[]),
         pricing: PricePreference::Provider,
         limits: limits(20, 50),
+        metered: false,
         notes: "free list is explicit",
     },
     Preset {
@@ -178,6 +190,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::PricingZero,
         pricing: PricePreference::Provider,
         limits: limits(15, 1_000),
+        metered: false,
         notes: "OpenAI-compatible path; pricing metadata varies by model",
     },
     Preset {
@@ -187,6 +200,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::All,
         pricing: PricePreference::AllFree,
         limits: NO_LIMITS,
+        metered: false,
         notes: "auto-detected local runtime",
     },
     Preset {
@@ -196,6 +210,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::All,
         pricing: PricePreference::AllFree,
         limits: NO_LIMITS,
+        metered: false,
         notes: "auto-detected local runtime",
     },
     Preset {
@@ -205,6 +220,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::All,
         pricing: PricePreference::AllFree,
         limits: NO_LIMITS,
+        metered: false,
         notes: "auto-detected local runtime",
     },
     Preset {
@@ -214,6 +230,7 @@ pub const PRESETS: &[Preset] = &[
         free: PresetFree::All,
         pricing: PricePreference::AllFree,
         limits: NO_LIMITS,
+        metered: false,
         notes: "auto-detected local runtime",
     },
 ];

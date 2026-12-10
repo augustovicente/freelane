@@ -427,6 +427,7 @@ free = {{ kind = "all" }}
         limits: Limits::default(),
         headers: Default::default(),
         pricing: Default::default(),
+        metered: false,
         direct_token_fallback: false,
     };
     let provider: Arc<dyn Provider> =
@@ -929,6 +930,7 @@ fn detected(id: &str, base_url: &str) -> DetectedProvider {
         free: FreeRule::PricingZero,
         limits: Limits::default(),
         pricing: lanemux::pricing::PricePreference::Provider,
+        metered: false,
         preset: None,
     }
 }
@@ -1050,6 +1052,7 @@ free = {{ kind = "all" }}
         limits: Limits::default(),
         headers: Default::default(),
         pricing: Default::default(),
+        metered: false,
         direct_token_fallback: false,
     };
     let provider: Arc<dyn Provider> =
