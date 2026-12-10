@@ -117,7 +117,7 @@ auth     = { type = "none" }
 pricing  = { source = "all_free" }
 ```
 
-Presets: OpenRouter, OpenCode Zen, OpenCode Go, GitHub Copilot, Anthropic, OpenAI, Gemini, Groq, Cerebras, Together, Mistral, DeepSeek, Fireworks, xAI, Ollama, LM Studio, vLLM, llama.cpp, Apple Intelligence.
+Presets: OpenRouter, OpenCode Zen, OpenCode Go, GitHub Copilot, Apple Intelligence, Groq, Cerebras, Together, Mistral, DeepSeek, Gemini, Ollama, LM Studio, vLLM, llama.cpp. Anything else that speaks OpenAI is four lines of TOML — no preset required.
 
 **Prices come from three places, in order:** the provider's own `/models` response when it publishes one, [models.dev](https://models.dev) (9,898 models, 327 providers) when it does not, and your config as override. A model with no known price is **ineligible in any cost-capped mode** — you cannot promise a ceiling on a number you do not know. It stays usable in `best`.
 
