@@ -32,15 +32,16 @@ use lanemux::spec::FreeRule;
 const NOW: i64 = 1_767_225_600_000;
 
 /// The owner's block before M20: every preset field is materialized and there
-/// is no `preset` reference to inherit from.
+/// is no `preset` reference to inherit from. The auth strategy is `none` in
+/// the fixture only because parsing `gh:cli` requires `gh` to be logged in;
+/// the shape that matters is a materialized block without `preset`.
 const OLD_COPILOT_BLOCK: &str = r#"
 [router]
 default_mode = "free"
 
 [providers.copilot]
 base_url = "https://api.individual.githubcopilot.com"
-auth = { type = "github_copilot", token = "gh:cli" }
-direct_token_fallback = true
+auth = { type = "none" }
 free = { kind = "all" }
 limits = { monthly = 200 }
 "#;
@@ -83,8 +84,10 @@ fn an_old_block_inherits_a_preset_field_and_the_patch_writes_it() {
         patch.text
     );
     assert!(
-        patch.text.contains("direct_token_fallback = true"),
-        "explicit fallback survives: {}",
+        patch
+            .text
+            .contains("base_url = \"https://api.individual.githubcopilot.com\""),
+        "explicit base_url survives: {}",
         patch.text
     );
 
@@ -102,7 +105,7 @@ default_mode = "free"
 
 [providers.copilot]
 base_url = "https://api.individual.githubcopilot.com"
-auth = { type = "github_copilot", token = "gh:cli" }
+auth = { type = "none" }
 free = { kind = "none" }
 metered = false
 "#;
@@ -126,6 +129,7 @@ default_mode = "free"
 [providers.copilot]
 preset = "copilot"
 base_url = "https://proxy.example/v1"
+auth = { type = "none" }
 metered = false
 "#;
     let config = Config::parse(text).expect("override config parses");
@@ -135,15 +139,16 @@ metered = false
 
     let patch = patch_preset_fields(text)
         .expect("patchable")
-        .expect("auth is missing");
+        .expect("free is missing");
     let fields = patch
         .additions
         .iter()
         .map(|(_, addition)| addition.field)
         .collect::<Vec<_>>();
-    assert!(fields.contains(&"auth"), "{fields:?}");
+    assert!(fields.contains(&"free"), "{fields:?}");
     assert!(!fields.contains(&"metered"), "{fields:?}");
     assert!(!fields.contains(&"base_url"), "{fields:?}");
+    assert!(!fields.contains(&"auth"), "{fields:?}");
     assert!(
         patch.text.contains("preset = \"copilot\""),
         "{}",
@@ -164,11 +169,17 @@ fn a_preset_only_block_keeps_delegating() {
 [router]
 default_mode = "free"
 
-[providers.copilot]
-preset = "copilot"
+[providers.ollama]
+preset = "ollama"
 "#;
     let config = Config::parse(text).expect("preset-only config");
-    assert!(copilot_spec(&config).metered);
+    let ollama = config
+        .providers
+        .iter()
+        .find(|provider| provider.id == "ollama")
+        .expect("ollama");
+    assert_eq!(ollama.free, FreeRule::All);
+    assert!(ollama.base_url.starts_with("http://127.0.0.1:11434"));
     assert!(patch_preset_fields(text).expect("patchable").is_none());
 }
 
