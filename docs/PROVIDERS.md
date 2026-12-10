@@ -59,6 +59,21 @@ the metered rows with a single `metered` token. `low`, `best` and
 non-free custom modes are unaffected: there, a zero-price model with a finite
 allowance is simply a good deal. `free` still never selects a priced model.
 
+Preset fields added after a block was written are reconciled, not ignored. A
+block that states fields (as generated blocks do, even though they carry no
+`preset` line) gains the fields it does not state; the provider id identifies
+the preset. Explicit values always win: `metered = false` stays false. The
+running process inherits the addition immediately and logs it:
+
+```
+provider copilot: added metered = true (preset)
+```
+
+`init` prints the same line and writes the assignment into the existing block
+in place, preserving comments and order and saving `lanemux.toml.bak` first.
+A block that only says `preset = "..."` delegates every field, so it already
+inherits anything the preset gains and needs no patch.
+
 ## Presets
 
 | Preset | Base URL | Auth | Free rule | Notes |

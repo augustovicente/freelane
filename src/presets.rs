@@ -243,6 +243,174 @@ pub fn names() -> impl Iterator<Item = &'static str> {
     PRESETS.iter().map(|preset| preset.name)
 }
 
+/// The preset-defined fields a provider block states for itself.
+///
+/// A block that only says `preset = "..."` delegating everything is *not*
+/// stale when the preset gains a field: the missing field is already inherited
+/// by definition. Only a block that pins some fields can lag behind, so the
+/// reconciler adds fields only when at least one is stated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatedFields {
+    names: std::collections::BTreeSet<&'static str>,
+}
+
+impl StatedFields {
+    pub fn insert(&mut self, field: &'static str) {
+        self.names.insert(field);
+    }
+
+    pub fn contains(&self, field: &str) -> bool {
+        self.names.contains(field)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+}
+
+/// One preset value that a provider block does not state. `value` is TOML,
+/// exactly as it is written to the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetAddition {
+    pub field: &'static str,
+    pub value: String,
+}
+
+impl PresetAddition {
+    pub fn assignment(&self) -> String {
+        format!("{} = {}", self.field, self.value)
+    }
+
+    /// The load-time and `init` log line, identical in both places.
+    pub fn log_line(&self, provider: &str) -> String {
+        format!(
+            "provider {provider}: added {} = {} (preset)",
+            self.field, self.value
+        )
+    }
+}
+
+/// Every field a preset defines that is not already the provider default.
+///
+/// This is the one list the reconciler iterates. A future preset field is
+/// reconciled by adding its value here; no call site knows about `metered` in
+/// particular. Fields whose preset value is the provider default are omitted
+/// because writing them would add noise without changing behaviour.
+pub fn defined_fields(preset: &Preset) -> Vec<PresetAddition> {
+    let mut fields = vec![
+        PresetAddition {
+            field: "base_url",
+            value: toml_string(preset.base_url),
+        },
+        PresetAddition {
+            field: "auth",
+            value: auth_value(preset.auth),
+        },
+        PresetAddition {
+            field: "free",
+            value: free_value(preset.free),
+        },
+    ];
+    if let Some(value) = limits_value(preset.limits) {
+        fields.push(PresetAddition {
+            field: "limits",
+            value,
+        });
+    }
+    if let Some(value) = pricing_value(preset.pricing) {
+        fields.push(PresetAddition {
+            field: "pricing",
+            value,
+        });
+    }
+    if preset.metered {
+        fields.push(PresetAddition {
+            field: "metered",
+            value: "true".to_owned(),
+        });
+    }
+    fields
+}
+
+/// The additive merge: preset fields the block does not state. Explicit
+/// values are never returned, so they always win.
+pub fn additions(preset: &Preset, stated: &StatedFields) -> Vec<PresetAddition> {
+    if stated.is_empty() {
+        return Vec::new();
+    }
+    defined_fields(preset)
+        .into_iter()
+        .filter(|addition| !stated.contains(addition.field))
+        .collect()
+}
+
+fn toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn auth_value(auth: PresetAuth) -> String {
+    match auth {
+        PresetAuth::None => "{ type = \"none\" }".to_owned(),
+        PresetAuth::Env(variable) => {
+            format!("{{ type = \"bearer\", key = \"env:{variable}\" }}")
+        }
+        PresetAuth::Header { header, env } => {
+            format!("{{ type = \"header\", header = \"{header}\", key = \"env:{env}\" }}")
+        }
+        PresetAuth::GitHubCopilot => "{ type = \"github_copilot\", token = \"gh:cli\" }".to_owned(),
+    }
+}
+
+fn free_value(free: PresetFree) -> String {
+    match free {
+        PresetFree::PricingZero => "{ kind = \"pricing_zero\" }".to_owned(),
+        PresetFree::All => "{ kind = \"all\" }".to_owned(),
+        PresetFree::None => "{ kind = \"none\" }".to_owned(),
+        PresetFree::Allow(models) => format!(
+            "{{ kind = \"allow\", models = [{}] }}",
+            models
+                .iter()
+                .map(|model| toml_string(model))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn limits_value(limits: PresetLimits) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(rpm) = limits.rpm {
+        parts.push(format!("rpm = {rpm}"));
+    }
+    if let Some(rpd) = limits.rpd {
+        parts.push(format!("rpd = {rpd}"));
+    }
+    if let Some(monthly) = limits.monthly {
+        parts.push(format!("monthly = {monthly}"));
+    }
+    (!parts.is_empty()).then(|| format!("{{ {} }}", parts.join(", ")))
+}
+
+fn pricing_value(pricing: PricePreference) -> Option<String> {
+    match pricing {
+        PricePreference::Provider => None,
+        other => Some(format!("{{ source = \"{}\" }}", other.as_str())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,6 +11,16 @@
   `EXCLUDED (N)` header and one in each group — instead of printing one flat
   wall. Counts always sum to the total and nothing is dropped; `--json` keeps
   the endpoint shape.
+- Existing configs now converge on preset fields added in a later version.
+  A provider block that pins fields — including a generated block with no
+  `preset` reference, recognized by its provider id — gains only the fields
+  it does not state; explicit values, including `metered = false`, always win.
+  The load path logs each addition and makes it effective for the running
+  process (`provider copilot: added metered = true (preset)`), and `init`
+  prints the same line per provider and writes the assignment into the
+  existing block, preserving comments and order and backing the file up to
+  `.bak`. A block that only says `preset = "..."` already inherits new fields
+  and is left untouched.
 - `free` mode no longer drains a provider's finite allowance. A provider can
   now declare `metered = true`: zero price per token, but a bounded pool.
   Only the `copilot` preset sets it. `free` prefers any unmetered zero-price
