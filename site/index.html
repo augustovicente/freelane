@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lanemux — one local endpoint for every model you already have</title>
+<meta name="description" content="lanemux is a local OpenAI-compatible gateway that routes each request to the best model that is actually up, for the cost mode you asked for.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1113" media="(prefers-color-scheme: dark)">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<div class="wrap">
+  <header class="hero">
+    <p class="eyebrow"><span class="pip" aria-hidden="true"></span>v0.1.0 &middot; MIT &middot; runs on localhost</p>
+    <h1>lanemux</h1>
+    <p class="tagline">One local endpoint. Every model you already have. <strong>Pick the mode, it picks the model.</strong></p>
+
+    <div class="install">
+      <div class="install-bar">
+        <span class="install-label">install</span>
+        <button class="copy" type="button" hidden data-copy="brew install augustovicente/tap/lanemux
+lanemux init">Copy</button>
+      </div>
+      <pre tabindex="0" aria-label="Install commands"><code>brew install augustovicente/tap/lanemux
+lanemux init</code></pre>
+    </div>
+
+    <p class="after">Then point any OpenAI-compatible client at
+      <code>http://127.0.0.1:8787/v1</code>. <code>lanemux init</code> finds the
+      credentials you already have, verifies them, prices the catalog and writes
+      the config.</p>
+  </header>
+
+  <main id="main">
+    <section aria-labelledby="what">
+      <h2 id="what">What it is</h2>
+      <ul class="lines">
+        <li>A local, OpenAI-compatible gateway.</li>
+        <li>It aggregates the providers you already have: hosted keys, free tiers, local runtimes.</li>
+        <li>It routes each request to the best model that is actually up, for the cost mode you asked for.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="modes">
+      <h2 id="modes">Modes</h2>
+      <p class="lead">A mode is a policy, not a model. Same gateway, same URL; change the model id and the cost rules change.</p>
+
+      <div class="table-wrap">
+        <table>
+          <caption class="visually-hidden">Cost and selection rules for each mode</caption>
+          <thead>
+            <tr>
+              <th scope="col">Mode</th>
+              <th scope="col">Chooses</th>
+              <th scope="col">Cost rule</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><code>free</code></th>
+              <td data-label="Chooses">The best free model that is up right now.</td>
+              <td data-label="Cost rule">Priced models are never eligible. A zero-priced model with a finite allowance (Copilot) is used only when nothing unmetered can serve the request, and the decision says <code>metered-fallback</code>.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>low</code></th>
+              <td data-label="Chooses">The cheapest model above a 0.55 quality floor.</td>
+              <td data-label="Cost rule">A hard ceiling of $0.50/Mtok input and $1.50/Mtok output, $0.02 worst case per request, and a $10/month budget.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>best</code></th>
+              <td data-label="Chooses">The highest-quality model that is up.</td>
+              <td data-label="Cost rule">No price ceiling and no monthly cap, so a model with an unknown price stays reachable here.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>-raw</code> twins</th>
+              <td data-label="Chooses"><code>free-raw</code>, <code>low-raw</code>, <code>best-raw</code> and the class ids such as <code>low-smart-raw</code>.</td>
+              <td data-label="Cost rule">Identical routing policy and spend ledger, with request compression off. They exist for clients that cannot set a header per request.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>Modes degrade downward rather than failing. When <code>low</code>'s
+      budget is gone the router steps to <code>free</code>; if nothing remote
+      can answer, it tries the on-device Apple model when the request is
+      text-only and fits; only then does it return <code>503</code> with a
+      <code>Retry-After</code> naming the soonest quota reset. The response
+      says which step it took:</p>
+
+      <pre class="snippet"><code>X-Lanemux-Decision: openrouter/mistral-small mode=low-&gt;free degraded=budget</code></pre>
+    </section>
+
+    <section aria-labelledby="routing">
+      <h2 id="routing">How it routes</h2>
+      <p class="lead">Four gates, then a score, a pin, and one race that ends at the first byte.</p>
+
+      <ol class="steps">
+        <li>
+          <strong>Filter.</strong> Capability first (tools, vision, JSON schema,
+          input modality), then context (estimated input tokens plus
+          <code>max_tokens</code> must fit the window), then the price ceiling
+          and worst-case request cost, then the monthly budget. A model with no
+          known price is excluded from every capped mode.
+        </li>
+        <li>
+          <strong>Score.</strong> Survivors are ranked by health, which is 0.40
+          reliability plus 0.30 latency plus 0.30 quota headroom, with the
+          mode's objective weighting quality, cost or value on top. Scarcity and
+          evidence confidence multiply the score: an almost-empty pool loses to
+          a full one of similar quality.
+        </li>
+        <li>
+          <strong>Stick.</strong> A session keeps its model for 30 minutes,
+          keyed by <code>X-Session-Id</code> or by a hash of the system prompt
+          and first user message. Agent loops do not switch models between tool
+          steps.
+        </li>
+        <li>
+          <strong>Hedge.</strong> If no first token arrives within 900 ms, one
+          second arm may start when both arms clear the score, headroom and cost
+          gates. The first byte wins and the loser is aborted. This happens only
+          before the first token.
+        </li>
+        <li>
+          <strong>Stop.</strong> After the first byte there is no retry.
+          Restarting a stream duplicates output, corrupts tool-call state and
+          double-charges quota, so a truncated stream is reported as an error
+          instead of being silently re-run.
+        </li>
+      </ol>
+    </section>
+
+    <section aria-labelledby="providers">
+      <h2 id="providers">Providers</h2>
+      <p class="lead">Presets are configuration, pre-filled. <code>init</code> detects local runtimes on their standard ports.</p>
+
+      <ul class="chips">
+        <li>OpenRouter</li>
+        <li>OpenCode Zen</li>
+        <li>OpenCode Go</li>
+        <li>GitHub Copilot</li>
+        <li>Apple Intelligence</li>
+        <li>Groq</li>
+        <li>Cerebras</li>
+        <li>Together</li>
+        <li>Mistral</li>
+        <li>DeepSeek</li>
+        <li>Gemini</li>
+        <li>Ollama</li>
+        <li>LM Studio</li>
+        <li>vLLM</li>
+        <li>llama.cpp</li>
+      </ul>
+
+      <p>Anything OpenAI-compatible is a block of TOML. No release needed:</p>
+
+      <pre class="snippet"><code>[providers.myllm]
+base_url = "http://localhost:8081/v1"
+auth = { type = "none" }
+free = { kind = "all" }</code></pre>
+    </section>
+
+    <section aria-labelledby="dashboard">
+      <h2 id="dashboard">Dashboard</h2>
+      <p class="lead">The gateway is observable while it runs. A real <code>lanemux dashboard --once</code> frame<span class="narrow-note">, wider than a phone screen: scroll it sideways</span>:</p>
+
+      <pre class="dash" tabindex="0" role="region" aria-label="lanemux dashboard capture"><code> lanemux ─ 127.0.0.1:8787 ─ up 7h20m ─ 14 req/min ─ p50 780ms p95 2.4s ─ $0.0621 today
+PROVIDER       STATE   QUOTA                                   RPM     ERR LAST ERROR
+openrouter     ok      daily 118/200 ▰▰▱▱▱                 ▂▂▂▂▂ 6    1.0% —
+opencode       ok      —                                   ▁▁▁▁▁ 3    1.2% —
+copilot        metered monthly 51/200 ▰▰▰▰▱                ▁▁▁▁▁ 1    1.1% —
+groq           ok      —                                   ▁▁▁▁▁ 4    1.2% —
+ollama         up      —                                   ▁▁▁▁▁ 0    0.0% —
+────────────────────────────────────────────────────────────────────────────────────────────────────
+MODE           REQ         SPEND  COMPRESSED   SAVED TOKENS   AVG LATENCY
+free          1104     $0.000000         61%         141.0k         870ms
+low            592       $0.0621         54%          68.0k          1.0s
+best           145     $0.000000         41%           5.0k          1.3s
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ 15:21:04  free   openrouter/glm-4.5-air:free  0.842  quality,headroom            —  ✓
+ 15:20:51  low    groq/llama-3.3-70b-versatile 0.791  cost,latency                —  ✓
+ 15:20:38  free   copilot/gpt-4.1              0.702  quality,metered-fallback      —  ✓
+ 15:20:12  low→free openrouter/mistral-small     0.664  cost,headroom               —  !
+ q quit · space pause · f filter provider · m filter mode · ? help</code></pre>
+
+      <p class="fine">Every decision, exclusion reason and spend row also exists as JSON under <code>/_system/</code>.</p>
+    </section>
+
+    <section aria-labelledby="compression">
+      <h2 id="compression">Compression</h2>
+      <p>Caveman is one <code>[compression]</code> setting applied to every
+      mode, not a mode of its own. It is a deterministic in-process rewrite of
+      prose in <code>user</code> and <code>assistant</code> messages: it drops
+      articles, redundant politeness and filler without touching code, JSON,
+      tool definitions, tool results, URLs, identifiers, numbers or quoted
+      literals, and it drops a rewrite rather than touch a negation or a modal
+      verb, since that is how an instruction gets inverted. A rewrite that
+      saves less than 15%, or that is
+      longer than the input, is discarded and the original prompt is sent. The
+      response reports the real numbers in
+      <code>X-Lanemux-Compression: caveman before=1240 after=780 saved=37%</code>,
+      and <code>enabled = false</code> is the one-line off switch.</p>
+    </section>
+
+    <section aria-labelledby="limits">
+      <h2 id="limits">Honest limits</h2>
+      <p class="lead">This is 0.1.0. What that means in practice:</p>
+      <ul class="limits">
+        <li><strong>macOS and Linux only.</strong> Release builds cover both architectures on each; there is no Windows build.</li>
+        <li><strong>Apple Intelligence needs macOS 26+</strong> and an eligible Mac. Linux archives ship no on-device bridge, so that step of the ladder is simply unavailable there.</li>
+        <li><strong><code>low</code> can spend money.</strong> The defaults are a $0.50/$1.50 per-Mtok ceiling, $0.02 worst case per request and a $10 monthly budget. Lower the budget if that is not what you want.</li>
+        <li><strong><code>free</code> is only as good as this week's free pool.</strong> Free models are promotional and rotate out; the catalog sync evicts one when it stops being free, so quality moves without warning.</li>
+        <li><strong>It is not a provider.</strong> You bring at least one hosted key or local runtime; the router makes what you have go further.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    <p>
+      <span>MIT licensed</span>
+      <span aria-hidden="true">·</span>
+      <a href="https://github.com/augustovicente/lanemux">github.com/augustovicente/lanemux</a>
+      <span aria-hidden="true">·</span>
+      <span>Issues and PRs welcome.</span>
+    </p>
+  </footer>
+</div>
+
+<script>
+(() => {
+  const buttons = document.querySelectorAll("button[data-copy]");
+  if (!navigator.clipboard) return;
+  buttons.forEach((button) => {
+    button.hidden = false;
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(button.dataset.copy);
+        button.textContent = "Copied";
+      } catch {
+        button.textContent = "Select to copy";
+      }
+      setTimeout(() => {
+        button.textContent = "Copy";
+      }, 1600);
+    });
+  });
+})();
+</script>
+</body>
+</html>
