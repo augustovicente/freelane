@@ -2,15 +2,22 @@
 
 ## Unreleased
 
-- `lanemux models` ranks every candidate by descending score, so a lower-scored
-  model can no longer appear above a higher-scored one. Provenance still drives
-  the real routing selection; `rank` is now the true position in the reported
-  score order, with the router's deterministic tie-breaks (cheaper, more
-  headroom, fewer switches, then id). The text view also groups exclusions by
-  reason — largest group first, alphabetical rows, a count in the
-  `EXCLUDED (N)` header and one in each group — instead of printing one flat
-  wall. Counts always sum to the total and nothing is dropped; `--json` keeps
-  the endpoint shape.
+- `lanemux models` and the live router now read one candidate order, so the
+  dry run's rank 1 is the endpoint the running gateway actually chooses. In
+  `free`, the metered demotion is the first key of that shared order instead of
+  a selection-only pre-sort: unmetered candidates sort first, then descending
+  score with the deterministic tie-breaks, and `low`/`best` do not demote.
+  Metered rows say `metered · deprioritised` when an unmetered candidate is
+  present and `metered-fallback` when they are rank 1 because nothing else is
+  eligible. Live routing is unchanged; the score column stays the raw objective
+  score.
+- `lanemux models` reports a single deterministic candidate order instead of
+  inheriting provider/provenance grouping: rank is the router's order
+  position, with the deterministic tie-breaks (cheaper, more headroom, fewer
+  switches, then id). The text view also groups exclusions by reason — largest
+  group first, alphabetical rows, a count in the `EXCLUDED (N)` header and one
+  in each group — instead of printing one flat wall. Counts always sum to the
+  total and nothing is dropped; `--json` keeps the endpoint shape.
 - Existing configs now converge on preset fields added in a later version.
   A provider block that pins fields — including a generated block with no
   `preset` reference, recognized by its provider id — gains only the fields

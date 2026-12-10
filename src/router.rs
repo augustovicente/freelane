@@ -555,8 +555,9 @@ pub struct Excluded {
 }
 
 /// One candidate in `/_system/route`, already ranked as the router would rank
-/// it. `score` is the mode's objective score (what `compare_candidates` sorts
-/// on), never a quality number; `terms` and `why` explain how it was built.
+/// it. `score` is the raw objective score, never a quality number; `rank` is
+/// the position in the mode's effective order (the `free`/metered key, then
+/// score) and `terms`/`why` explain how the score was built.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RouteCandidate {
     pub rank: usize,
@@ -598,6 +599,10 @@ pub struct RouteTerms {
     /// Proven models outrank unproven ones before the score is compared, so
     /// this is part of the ordering explanation even when it is not a factor.
     pub proven: bool,
+    /// True when `free` demotes this metered candidate below every unmetered
+    /// one. The raw score is unchanged; this is the first key of the effective
+    /// order, and `why` says `deprioritised` or `metered-fallback`.
+    pub demoted: bool,
     pub weights: ScoreWeights,
 }
 
@@ -1121,12 +1126,23 @@ impl Router {
         // switch memory, quota, spend, breakers and stickiness are untouched.
         let selection = self.selection(&mode, class, &request, catalog, live, None, true);
         // `attempt` sorts for selection, where a proven endpoint outranks an
-        // unproven one before the score is compared. The preview reports a
-        // true score order instead: rank 8 must never claim to beat rank 9
-        // while scoring lower. Routing still uses the selection order and is
-        // unchanged.
+        // unproven one before the score is compared, and `free` demotes a
+        // metered endpoint. The preview reads the same metered key, then the
+        // score order M19b established: a metered row cannot claim to beat an
+        // unmetered one, and rank 1 is the live choice for the same state.
         let mut ordered = selection.attempt.candidates;
-        ordered.sort_by(compare_preview_candidates);
+        ordered.sort_by(|left, right| compare_preview_candidates(&selection.mode, left, right));
+        let prefers_unmetered = selection.mode.prefers_unmetered();
+        let has_unmetered = ordered.iter().any(|candidate| !candidate.metered);
+        let metered_marker = if prefers_unmetered {
+            Some(if has_unmetered {
+                "deprioritised"
+            } else {
+                "metered-fallback"
+            })
+        } else {
+            None
+        };
         let mut candidates = Vec::with_capacity(ordered.len());
         for (index, candidate) in ordered.iter().enumerate() {
             candidates.push(route_candidate(
@@ -1134,6 +1150,7 @@ impl Router {
                 candidate,
                 &selection.mode,
                 class,
+                metered_marker,
             ));
         }
 
@@ -1515,20 +1532,12 @@ impl Router {
             }
         }
 
-        // `free` means unbounded, not merely zero-priced. A metered pool is a
-        // finite allowance, so every unmetered zero-price endpoint ranks ahead
-        // of it regardless of the raw score gap; the metered endpoints remain
-        // in the list for visibility and `select` labels the fallback when one
-        // is actually chosen.
-        if mode.prefers_unmetered() {
-            candidates.sort_by(|left, right| {
-                left.metered
-                    .cmp(&right.metered)
-                    .then_with(|| compare_candidates(left, right))
-            });
-        } else {
-            candidates.sort_by(compare_candidates);
-        }
+        // `free` means unbounded, not merely zero-priced. The metered
+        // demotion is part of `compare_candidates`, the same metered key the
+        // preview reads, so the reported rank cannot demote a candidate the
+        // live order would choose. The metered endpoints remain in the list for
+        // visibility; `select` labels the fallback when one is actually chosen.
+        candidates.sort_by(|left, right| compare_candidates(mode, left, right));
         Attempt {
             candidates,
             excluded,
@@ -2274,13 +2283,18 @@ fn route_candidate(
     candidate: &Candidate,
     mode: &Mode,
     class: Class,
+    metered_marker: Option<&str>,
 ) -> RouteCandidate {
     let terms = route_terms(mode, class, candidate);
     let mut why = terms.phrases();
-    // `free` ranks metered candidates below unmetered ones; the table must
-    // show why an otherwise higher-scoring row is not the choice.
+    // `free` demotes metered candidates below unmetered ones; the table must
+    // show why an otherwise higher-scoring row is not the choice, and label
+    // the fallback when no unmetered candidate exists.
     if candidate.metered {
         why.push("metered".to_owned());
+        if let Some(marker) = metered_marker {
+            why.push(marker.to_owned());
+        }
     }
     RouteCandidate {
         rank,
@@ -2316,6 +2330,7 @@ fn route_terms(mode: &Mode, class: Class, candidate: &Candidate) -> RouteTerms {
         numeric_factor: candidate.breakdown.numeric_factor,
         role_factor: candidate.breakdown.role_factor,
         proven: candidate.proven,
+        demoted: mode.prefers_unmetered() && candidate.metered,
         weights: candidate.breakdown.weights.clone(),
     }
 }
@@ -2362,7 +2377,22 @@ fn costs(
     }
 }
 
-fn compare_candidates(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
+fn compare_candidates(mode: &Mode, left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
+    // In `free`, a metered candidate loses to every unmetered one regardless
+    // of the raw score gap. This is the first key both selection and
+    // `/_system/route` read; it is not a separate pre-sort.
+    compare_metered(mode, left, right).then_with(|| compare_selection_order(left, right))
+}
+
+fn compare_metered(mode: &Mode, left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
+    if mode.prefers_unmetered() {
+        left.metered.cmp(&right.metered)
+    } else {
+        std::cmp::Ordering::Equal
+    }
+}
+
+fn compare_selection_order(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
     // Proven models always outrank unproven ones, however the policy scores.
     let provenance = right.proven.cmp(&left.proven);
     if provenance != std::cmp::Ordering::Equal {
@@ -2383,12 +2413,20 @@ fn compare_candidates(left: &Candidate, right: &Candidate) -> std::cmp::Ordering
         .then(left.model_id.cmp(&right.model_id))
 }
 
-/// Preview order: descending by the score the router reports, with the same
-/// deterministic tie-breaks `compare_candidates` applies after the score.
-/// Provenance is deliberately not a primary key here: `rank` is the true
-/// position in a globally descending score order, so a higher score can never
-/// sit below a lower one. Selection still uses `compare_candidates`.
-fn compare_preview_candidates(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
+/// Preview order: the same metered key `compare_candidates` applies, then
+/// descending by the score the router reports, with the deterministic
+/// tie-breaks. Provenance is deliberately not a preview key (M19b): `rank` is
+/// the effective order position, so a metered demotion is the only key before
+/// score. Selection still uses `compare_candidates`.
+fn compare_preview_candidates(
+    mode: &Mode,
+    left: &Candidate,
+    right: &Candidate,
+) -> std::cmp::Ordering {
+    compare_metered(mode, left, right).then_with(|| compare_preview_order(left, right))
+}
+
+fn compare_preview_order(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
     let score = if (left.score - right.score).abs() <= SCORE_EPSILON {
         std::cmp::Ordering::Equal
     } else {

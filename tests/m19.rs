@@ -12,6 +12,9 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
+use axum::response::Response;
+use axum::routing::post;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
@@ -205,7 +208,7 @@ fn modes() -> Vec<Mode> {
         objective: Objective::Quality,
         on_budget_end: OnBudgetEnd::Fail,
     };
-    vec![Mode::free(), cheap, picky]
+    vec![Mode::free(), cheap, picky, Mode::low(), Mode::best()]
 }
 
 fn router() -> Router {
@@ -897,64 +900,270 @@ fn class_ids_are_honoured() {
     assert_eq!(smart.model, "free-smart");
 }
 
-/// A metered candidate keeps its score position — the M19b list is globally
-/// descending — and carries the one-token `metered` marker. The actual `free`
-/// decision still prefers the unmetered model, so the marker is the piece that
-/// explains why rank 1 is not the chosen endpoint in this case.
-#[test]
-fn a_metered_candidate_is_listed_with_the_metered_marker() {
+/// A high-scoring metered model plus a lower-scoring unmetered one: the exact
+/// shape that used to make the preview say Copilot while `free` chose
+/// OpenRouter.
+fn metered_catalog(include_unmetered: bool) -> Catalog {
     let free = Some(price(0.0, 0.0));
     let mut metered = endpoint(
         "copilot",
         upstream_model("gpt-4.1", 128_000, free, true, true),
     );
     metered.metered = true;
-    let mut unmetered = endpoint(
-        "openrouter",
-        upstream_model("gemma-7b", 128_000, free, true, true),
-    );
-    unmetered.provider_index = 1;
-    let catalog = Catalog {
-        endpoints: vec![metered, unmetered],
+    let mut endpoints = vec![metered];
+    if include_unmetered {
+        let mut unmetered = endpoint(
+            "openrouter",
+            upstream_model("gemma-7b", 128_000, free, true, true),
+        );
+        unmetered.provider_index = 1;
+        endpoints.push(unmetered);
+    }
+    Catalog {
+        endpoints,
         providers: vec![
             provider("copilot", true, 1),
-            provider("openrouter", true, 1),
+            provider("openrouter", true, usize::from(include_unmetered)),
         ],
-    };
-    let router = router();
+    }
+}
 
+fn selected_by(router: &Router, mode: &str, catalog: &Catalog) -> (String, String) {
+    let request = router
+        .request(mode, None, &json!({}))
+        .expect("route request");
+    let decision = router
+        .choose_with(&request, catalog, &OpenState)
+        .expect("routing decision");
+    (decision.provider_id, decision.model_id)
+}
+
+/// M19c: rank 1 is the endpoint the live router picks, even when a metered
+/// model scores higher and an unmetered one is available.
+#[test]
+fn free_preview_rank_one_is_the_live_choice_with_a_metered_decoy() {
+    let catalog = metered_catalog(true);
+    let router = router();
     let preview = router
         .route_preview("free", &catalog, &OpenState)
         .expect("free preview");
+
+    let top = &preview.candidates[0];
+    let (provider, model) = selected_by(&router, "free", &catalog);
     assert_eq!(
-        candidate_ids(&preview),
-        vec![
-            ("copilot".to_owned(), "gpt-4.1".to_owned()),
-            ("openrouter".to_owned(), "gemma-7b".to_owned()),
-        ]
+        (top.provider.as_str(), top.model.as_str()),
+        (provider.as_str(), model.as_str())
     );
+    assert_eq!(top.provider, "openrouter");
+    assert!(!top.terms.demoted);
+    assert_eq!(top.model, "gemma-7b");
+
     let metered = preview
         .candidates
         .iter()
         .find(|candidate| candidate.provider == "copilot")
         .expect("metered candidate");
-    assert!(metered.why.contains(&"metered".to_owned()), "{metered:?}");
-    let unmetered = preview
-        .candidates
-        .iter()
-        .find(|candidate| candidate.provider == "openrouter")
-        .expect("unmetered candidate");
     assert!(
-        !unmetered.why.contains(&"metered".to_owned()),
-        "{unmetered:?}"
+        metered.score > top.score,
+        "the metered decoy must score higher"
     );
+    assert!(metered.why.contains(&"metered".to_owned()), "{metered:?}");
+    assert!(
+        metered.why.contains(&"deprioritised".to_owned()),
+        "{metered:?}"
+    );
+    assert_eq!(metered.rank, 2);
+}
 
-    let request = router
-        .request("free", None, &json!({}))
-        .expect("free request");
-    let decision = router
-        .choose_with(&request, &catalog, &OpenState)
-        .expect("free decision");
-    assert_eq!(decision.provider_id, "openrouter");
-    assert_eq!(decision.model_id, "gemma-7b");
+/// M19c: with no unmetered candidate eligible, the metered model is rank 1,
+/// is the live choice, and says it is the fallback.
+#[test]
+fn free_preview_rank_one_is_a_metered_fallback_when_nothing_else_serves() {
+    let catalog = metered_catalog(false);
+    let router = router();
+    let preview = router
+        .route_preview("free", &catalog, &OpenState)
+        .expect("free preview");
+
+    assert_eq!(preview.candidates.len(), 1);
+    let top = &preview.candidates[0];
+    let (provider, model) = selected_by(&router, "free", &catalog);
+    assert_eq!(
+        (top.provider.as_str(), top.model.as_str()),
+        (provider.as_str(), model.as_str())
+    );
+    assert_eq!(top.provider, "copilot");
+    assert!(top.terms.demoted);
+    assert!(top.why.contains(&"metered".to_owned()), "{top:?}");
+    assert!(top.why.contains(&"metered-fallback".to_owned()), "{top:?}");
+    assert!(!top.why.contains(&"deprioritised".to_owned()), "{top:?}");
+}
+
+/// M19c: `low` and `best` never demote a metered model, so the high-scoring
+/// metered endpoint is rank 1 and the live choice, and the raw score order is
+/// globally descending.
+#[test]
+fn low_and_best_do_not_demote_metered_models() {
+    let catalog = metered_catalog(true);
+    let router = router();
+
+    for mode in ["low", "best"] {
+        let preview = router
+            .route_preview(mode, &catalog, &OpenState)
+            .expect("preview");
+        let top = &preview.candidates[0];
+        let (provider, model) = selected_by(&router, mode, &catalog);
+        assert_eq!(
+            (top.provider.as_str(), top.model.as_str()),
+            (provider.as_str(), model.as_str())
+        );
+        assert_eq!(top.provider, "copilot", "{mode}");
+        assert!(top.why.contains(&"metered".to_owned()), "{mode}: {top:?}");
+        assert!(
+            !top.why.contains(&"deprioritised".to_owned()),
+            "{mode}: {top:?}"
+        );
+        assert!(
+            !top.why.contains(&"metered-fallback".to_owned()),
+            "{mode}: {top:?}"
+        );
+
+        let scores = preview
+            .candidates
+            .iter()
+            .map(|candidate| candidate.score)
+            .collect::<Vec<_>>();
+        let mut descending = scores.clone();
+        descending.sort_by(|left, right| right.total_cmp(left));
+        assert_eq!(scores, descending, "{mode}: not score-descending");
+    }
+}
+
+/// M19c end to end: the HTTP endpoint's rank 1 and the live `x-lanemux-decision`
+/// header name the same endpoint for the same state.
+#[tokio::test]
+async fn route_endpoint_rank_one_matches_the_live_free_choice() {
+    const OK_BODY: &[u8] = br#"{"id":"chatcmpl-m19c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
+    async fn ok_chat() -> Response {
+        common::json_response(Bytes::from_static(OK_BODY))
+    }
+
+    let metered_upstream = models_router(vec![fake_model(
+        "gpt-4.1",
+        128_000,
+        Some((0.0, 0.0)),
+        true,
+        true,
+    )])
+    .route("/v1/chat/completions", post(ok_chat));
+    let (metered_base, _metered) = spawn(metered_upstream).await;
+    let open_upstream = models_router(vec![fake_model(
+        "gemma-7b",
+        128_000,
+        Some((0.0, 0.0)),
+        true,
+        true,
+    )])
+    .route("/v1/chat/completions", post(ok_chat));
+    let (open_base, _open) = spawn(open_upstream).await;
+
+    let config = format!(
+        r#"
+[router]
+default_mode = "free"
+
+[providers.copilot]
+base_url = "{metered_base}/v1"
+auth = {{ type = "none" }}
+free = {{ kind = "all" }}
+metered = true
+
+[providers.openrouter]
+base_url = "{open_base}/v1"
+auth = {{ type = "none" }}
+free = {{ kind = "all" }}
+"#
+    );
+    let options = BootstrapOptions {
+        clock: Arc::new(SystemClock),
+        store_path: Some(unique_store_path("m19c-route-live")),
+        models_dev: None,
+        fetch_models_dev: false,
+        admission: AdmissionMode::Off,
+        notifier: None,
+    };
+    let (base, handle, _state) = start_proxy_with(&config, options).await;
+    let root = base.trim_end_matches("/v1");
+    let client = reqwest::Client::new();
+
+    let route: Value = client
+        .get(format!("{root}/_system/route?model=free"))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .expect("route response")
+        .json()
+        .await
+        .expect("route json");
+    let top = &route["candidates"][0];
+    assert_eq!(top["provider"], "openrouter");
+    assert_eq!(top["model"], "gemma-7b");
+    let metered = route["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .find(|candidate| candidate["provider"] == "copilot")
+        .expect("metered candidate");
+    assert_eq!(metered["rank"], 2);
+    let why = metered["why"].as_array().expect("why");
+    assert!(why.iter().any(|term| term == "metered"), "{metered}");
+    assert!(why.iter().any(|term| term == "deprioritised"), "{metered}");
+
+    let response = client
+        .post(format!("{base}/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "model": "free",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "stream": false
+        }))
+        .send()
+        .await
+        .expect("chat response");
+    let decision = response
+        .headers()
+        .get("x-lanemux-decision")
+        .expect("decision header")
+        .to_str()
+        .expect("decision text");
+    assert!(decision.starts_with("openrouter/gemma-7b "), "{decision}");
+
+    handle.abort();
+}
+
+/// M19c: in `free` the effective order is (unmetered before metered, then
+/// descending score), which is the same key selection uses; the raw score is
+/// descending inside each side of the demotion.
+#[test]
+fn free_rank_order_is_descending_under_the_effective_order() {
+    let catalog = metered_catalog(true);
+    let preview = router()
+        .route_preview("free", &catalog, &OpenState)
+        .expect("free preview");
+
+    for pair in preview.candidates.windows(2) {
+        let left_demoted = pair[0].terms.demoted;
+        let right_demoted = pair[1].terms.demoted;
+        assert!(
+            !left_demoted || right_demoted,
+            "an unmetered row must not follow a metered one"
+        );
+        if left_demoted == right_demoted {
+            assert!(
+                pair[0].score >= pair[1].score,
+                "raw score must descend within a metered partition"
+            );
+        }
+    }
 }
