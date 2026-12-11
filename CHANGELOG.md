@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
+- The Apple Intelligence helper (`lanemux-apple`) now ships inside both darwin
+  archives, next to `lanemux`. The release job stages the bridge before
+  cargo-dist creates the tarball, so the archive and its checksum agree, and
+  the Homebrew formula installs the helper unconditionally: a darwin package
+  without it is a build failure instead of a silent omission. Linux archives
+  are unchanged.
 - `lanemux models` prints the ordered score in `SCORE`: outside `free` it is
   the raw objective score, and a `free`-demoted metered row is projected below
   the lowest unmetered score so the column never ascends. The raw value stays
