@@ -20,3 +20,9 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux
 install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
+# The darwin archives carry the Swift FoundationModels bridge, which needs the
+# macOS 26 SDK. Both darwin jobs build it themselves on a macOS 26 runner, so
+# the release needs no separate bridge job and no extra macOS allocation.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-26"
+x86_64-apple-darwin = "macos-26"

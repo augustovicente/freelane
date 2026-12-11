@@ -115,36 +115,11 @@ jobs:
           path: plan-dist-manifest.json
 
   # Build and packages all the platform-specific things
-  # The Swift bridge needs the macOS 26 SDK, which the cargo-dist macOS 15
-  # runners do not have. Build one universal helper here and hand it to the
-  # darwin artifact jobs.
-  build-apple-bridge:
-    if: ${{ !github.event.pull_request }}
-    runs-on: "macos-26"
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-          submodules: recursive
-      - name: Build universal lanemux-apple
-        run: |
-          swift build -c release --package-path apple --arch arm64 --arch x86_64
-          bin="$(swift build -c release --package-path apple --arch arm64 --arch x86_64 --show-bin-path)"
-          test -x "$bin/lanemux-apple"
-          cp "$bin/lanemux-apple" lanemux-apple
-      - name: Upload the bridge
-        uses: actions/upload-artifact@v7
-        with:
-          name: lanemux-apple
-          path: lanemux-apple
-          if-no-files-found: error
-
   build-local-artifacts:
     name: build-local-artifacts (${{ join(matrix.targets, ', ') }})
     # Let the initial task tell us to not run (currently very blunt)
     needs:
       - plan
-      - build-apple-bridge
     if: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null && (needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload') }}
     strategy:
       fail-fast: false
@@ -191,12 +166,22 @@ jobs:
       - name: Install dependencies
         run: |
           ${{ matrix.packages_install }}
-      - name: Fetch the Apple bridge
+      - name: Add the x86_64 Rust target
+        if: ${{ contains(join(matrix.targets, ','), 'x86_64-apple-darwin') }}
+        run: rustup target add x86_64-apple-darwin
+      # Build the bridge here, where this darwin job already owns a macOS
+      # runner: no extra allocation and no cross-job artifact dependency. The
+      # universal binary runs natively in either darwin archive and under
+      # Rosetta on Intel. It needs the macOS 26 SDK, so both darwin targets
+      # use the macos-26 runner (see github-custom-runners in dist-workspace.toml).
+      - name: Build the Apple bridge
         if: ${{ !github.event.pull_request && contains(join(matrix.targets, ','), 'apple-darwin') }}
-        uses: actions/download-artifact@v8
-        with:
-          name: lanemux-apple
-          path: target/apple-helper
+        run: |
+          swift build -c release --package-path apple --arch arm64 --arch x86_64
+          bin="$(swift build -c release --package-path apple --arch arm64 --arch x86_64 --show-bin-path)"
+          test -x "$bin/lanemux-apple"
+          mkdir -p target/apple-helper
+          cp "$bin/lanemux-apple" target/apple-helper/lanemux-apple
       # Stage the helper before `dist build` so cargo-dist copies it into the
       # archive staging directory and creates the tarball with it inside.
       - name: Stage the Apple bridge for the archive
