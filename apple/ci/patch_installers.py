@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Install both binaries from the darwin archives.
 
-cargo-dist only knows about the Rust binary. The release job adds
-lanemux-apple to the darwin archive after dist builds it; this script teaches
-the generated Homebrew formula and shell installer about it. Linux archives do
-not contain the helper, so only the darwin blocks are changed.
+cargo-dist only knows about the Rust binary. The darwin archives always contain
+lanemux-apple next to lanemux, and this script teaches the generated Homebrew
+formula and shell installer about it. Linux archives do not contain the
+helper, so only the darwin blocks are changed.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ def patch_formula(path: pathlib.Path) -> None:
         new = (
             f"    if OS.mac? && Hardware::CPU.{cpu}?\n"
             '      bin.install "lanemux"\n'
-            '      bin.install "lanemux-apple" if File.exist?("lanemux-apple")\n'
+            '      bin.install "lanemux-apple"\n'
             "    end"
         )
         if old not in text:

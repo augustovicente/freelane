@@ -192,21 +192,23 @@ jobs:
         run: |
           ${{ matrix.packages_install }}
       - name: Fetch the Apple bridge
-        if: ${{ contains(matrix.targets, 'apple-darwin') }}
+        if: ${{ !github.event.pull_request && contains(join(matrix.targets, ','), 'apple-darwin') }}
         uses: actions/download-artifact@v8
         with:
           name: lanemux-apple
           path: target/apple-helper
+      # Stage the helper before `dist build` so cargo-dist copies it into the
+      # archive staging directory and creates the tarball with it inside.
+      - name: Stage the Apple bridge for the archive
+        if: ${{ !github.event.pull_request && contains(join(matrix.targets, ','), 'apple-darwin') }}
+        env:
+          LANEMUX_APPLE_HELPER: target/apple-helper/lanemux-apple
+        run: sh apple/ci/stage_helper.sh
       - name: Build artifacts
         run: |
           # Actually do builds and make zips and whatnot
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
           echo "dist ran successfully"
-      - name: Add the Apple bridge to darwin archives
-        if: ${{ contains(matrix.targets, 'apple-darwin') }}
-        env:
-          LANEMUX_APPLE_HELPER: target/apple-helper/lanemux-apple
-        run: sh apple/ci/package.sh
       - id: cargo-dist
         name: Post-build
         # We force bash here just because github makes it really hard to get values up
