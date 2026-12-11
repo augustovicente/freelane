@@ -19,13 +19,16 @@ built with the bundled SQLite. The release workflow builds with the `dist`
 profile (`inherits = "release"`, thin LTO).
 
 The macOS archives also carry `lanemux-apple`, the Swift
-`FoundationModels` bridge. CI builds it with `swift build -c release` on the
-macOS runners and stages it before `dist build` with
+`FoundationModels` bridge. Each `*-apple-darwin` matrix job builds it itself
+with `swift build -c release` on the `macos-26` runner (the macOS 26 SDK
+provides FoundationModels), then stages it before `dist build` with
 `apple/ci/stage_helper.sh`: the script copies the bridge to `lanemux-apple`
 and writes a temporary `dist.toml` whose `include` list makes cargo-dist place
 it next to `lanemux` in the archive staging directory. The tarball and its
-checksum are therefore created with the helper already inside. Linux archives
-are unchanged and do not contain the helper.
+checksum are therefore created with the helper already inside. There is no
+separate bridge job, so a slow macOS queue delays the darwin archives instead
+of holding the whole release hostage. Linux archives are unchanged and do not
+contain the helper.
 
 ## Secrets
 
